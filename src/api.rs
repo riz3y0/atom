@@ -119,13 +119,17 @@ impl Api {
 
     /// List the provider's models, with context windows where reported.
     pub fn models(&mut self) -> Res<Vec<ModelInfo>> {
+        self.models_within(Duration::from_secs(10))
+    }
+
+    pub fn models_within(&mut self, limit: Duration) -> Res<Vec<ModelInfo>> {
         let base = self.cfg.base_url.clone();
         let url = match self.cfg.auth {
             Auth::OpenAI => format!("{base}/models"),
             _ if base.ends_with("/v1") => format!("{base}/models?limit=1000"),
             _ => format!("{base}/v1/models?limit=1000"),
         };
-        let mut req = self.http.get(&url).timeout(Duration::from_secs(10));
+        let mut req = self.http.get(&url).timeout(limit);
         for (k, v) in self.headers(false)? {
             req = req.set(k, &v);
         }
@@ -159,17 +163,33 @@ impl Api {
         Ok(out)
     }
 
-    /// Ollama reports a model's context length through its native API.
-    pub fn ollama_ctx(&self, model: &str) -> Option<u64> {
+    /// The context a local server actually runs the model with, which its
+    /// OpenAI-style model list doesn't say: Ollama (the loaded size, else the
+    /// model's own), LM Studio, then llama.cpp's server settings.
+    pub fn local_ctx(&self, model: &str) -> Option<u64> {
         let b = &self.cfg.base_url;
-        if self.cfg.auth != Auth::OpenAI || !(b.contains(":11434") || b.contains("ollama")) {
+        let local = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", ".local", "ollama"].iter().any(|h| b.contains(h));
+        if self.cfg.auth != Auth::OpenAI || !local {
             return None;
         }
-        let root = b.trim_end_matches("/v1");
-        let r = self.http.post(&format!("{root}/api/show")).timeout(Duration::from_secs(5));
-        let r = r.send_string(&json!({"model": model}).to_string()).ok()?;
-        let v: Value = serde_json::from_reader(r.into_reader()).ok()?;
-        v["model_info"].as_object()?.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64())
+        let root = b.trim_end_matches('/').trim_end_matches("/v1");
+        let get = |path: &str| -> Option<Value> {
+            let r = self.http.get(&format!("{root}{path}")).timeout(Duration::from_secs(2)).call().ok()?;
+            serde_json::from_reader(r.into_reader()).ok()
+        };
+        if let Some(ps) = get("/api/ps") {
+            let loaded = ps["models"].as_array().into_iter().flatten().find(|m| m["name"] == model || m["model"] == model);
+            if let Some(n) = loaded.and_then(|m| m["context_length"].as_u64()) {
+                return Some(n);
+            }
+            let r = self.http.post(&format!("{root}/api/show")).timeout(Duration::from_secs(2));
+            let v: Value = serde_json::from_reader(r.send_string(&json!({"model": model}).to_string()).ok()?.into_reader()).ok()?;
+            return v["model_info"].as_object()?.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64());
+        }
+        if let Some(m) = get(&format!("/api/v0/models/{model}")) {
+            return m["loaded_context_length"].as_u64().or(m["max_context_length"].as_u64());
+        }
+        get("/props").and_then(|p| p["default_generation_settings"]["n_ctx"].as_u64().or(p["n_ctx"].as_u64()))
     }
 
     fn ping_body(&self, system: &str, tools: &Value, msgs: &mut Vec<Value>) -> String {
@@ -431,6 +451,12 @@ fn run_stream(
     }
 }
 
+/// The host a request went to, for errors: which provider said no.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split('/').next().unwrap_or(rest)
+}
+
 fn post(
     http: &ureq::Agent,
     url: &str,
@@ -450,7 +476,7 @@ fn post(
             Err(ureq::Error::Status(code, r)) => {
                 let after = r.header("retry-after").and_then(|s| s.trim().parse::<u64>().ok());
                 let text = r.into_string().unwrap_or_default();
-                (matches!(code, 408 | 409 | 429 | 500..=599), format!("HTTP {code}: {}", api_error(&text)), after)
+                (matches!(code, 408 | 409 | 429 | 500..=599), format!("HTTP {code}: {} ({})", api_error(&text), host(url)), after)
             }
             Err(e) => (true, e.to_string(), None),
         };
@@ -861,6 +887,7 @@ data: [DONE]
     #[test]
     fn ping_body_keeps_prefix() {
         let mut cfg = crate::config::Config {
+            raw: serde_json::Value::Null,
             auth: Auth::Anthropic,
             base_url: "x".into(),
             api_key: String::new(),

@@ -5,6 +5,8 @@ mod interop;
 mod mcp;
 mod media;
 mod net;
+mod providers;
+mod team;
 mod tools;
 mod tui;
 

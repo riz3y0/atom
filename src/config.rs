@@ -1,9 +1,10 @@
 use crate::Res;
 use crate::api::ModelInfo;
+use crate::providers::Provider;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Public OAuth client id of Claude Code, used to refresh its tokens.
@@ -21,8 +22,21 @@ pub enum Auth {
     OpenAI,
 }
 
+impl Auth {
+    /// The `auth` value in config.json.
+    pub fn name(self) -> &'static str {
+        match self {
+            Auth::Claude => "claude",
+            Auth::Anthropic => "anthropic",
+            Auth::OpenAI => "openai",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
+    /// The config.json this was parsed from (for switching providers).
+    pub raw: Value,
     pub auth: Auth,
     pub base_url: String,
     pub api_key: String,
@@ -50,6 +64,18 @@ pub struct Config {
     pub search_key: Option<String>,
     /// Model for `task` subagents (default: the main model).
     pub subagent_model: Option<String>,
+}
+
+/// Write through a synced temp file and rename, so a crash or power loss
+/// leaves either the old file or the new one, never a torn one.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_data()?;
+    fs::rename(&tmp, path)
 }
 
 pub fn home() -> PathBuf {
@@ -85,6 +111,19 @@ pub fn load() -> Option<Config> {
     parse(&v)
 }
 
+/// The config for another provider: the same settings with its endpoint and key.
+/// Explicit context sizes belong to the default model, so they are dropped.
+pub fn for_provider(raw: &Value, p: &Provider) -> Option<Config> {
+    let mut v = raw.clone();
+    let o = v.as_object_mut()?;
+    o.remove("context_window");
+    o.remove("compact_at");
+    o.insert("auth".into(), p.auth.name().into());
+    o.insert("base_url".into(), p.base_url.clone().into());
+    o.insert("api_key".into(), p.api_key.clone().into());
+    parse(&v)
+}
+
 fn parse(v: &Value) -> Option<Config> {
     let s = |k: &str| v[k].as_str().map(String::from);
     let auth = match s("auth")?.as_str() {
@@ -109,20 +148,25 @@ fn parse(v: &Value) -> Option<Config> {
     let official = auth != Auth::OpenAI && base_url.contains("api.anthropic.com");
     let flag = |k: &str, d: bool| v[k].as_bool().unwrap_or(d);
     let explicit = v["compact_at"].as_u64().or(v["context_window"].as_u64().map(|w| w * 4 / 5));
-    // With no explicit size, model discovery lowers this to 80% of the
-    // model's real context window (and an overflow error teaches it too).
-    let compact_cap = 1_000_000;
+    // The default compaction point: requests carry the whole context, so
+    // their cost grows with it, and models work less reliably deep into huge
+    // windows. With no explicit size, discovery lowers it to 80% of a smaller
+    // window (an overflow error teaches it too).
+    let compact_cap = 256_000;
     let mut search_key = s("brave_api_key").or_else(|| std::env::var("BRAVE_API_KEY").ok());
     if let Some(var) = search_key.clone().and_then(|k| k.strip_prefix('$').map(String::from)) {
         search_key = std::env::var(var).ok();
     }
     Some(Config {
+        raw: v.clone(),
         fallbacks: flag("fallbacks", auth == Auth::Anthropic && official),
         threads: flag("threads", official),
         eager: flag("eager_tools", official),
         fast: flag("fast", false),
         show_thinking: flag("show_thinking", true),
-        keepalive_min: v["keepalive_min"].as_u64().unwrap_or(if official { 30 } else { 0 }),
+        // Off by default: each ping resends the whole context, which counts
+        // against usage limits even when it is a cache hit.
+        keepalive_min: v["keepalive_min"].as_u64().unwrap_or(0),
         max_tokens: v["max_tokens"].as_u64().unwrap_or(if oa { 0 } else { 32_000 }),
         effort: s("effort"),
         compact_at: explicit.unwrap_or(compact_cap),
@@ -156,14 +200,6 @@ const PRESETS: [(&str, &str, &str); 4] = [
     ("OpenAI", "openai", "https://api.openai.com/v1"),
     ("OpenRouter", "openai", "https://openrouter.ai/api/v1"),
 ];
-/// Local OpenAI-compatible servers, probed at login.
-const LOCAL: [(&str, u16); 4] = [("Ollama", 11434), ("LM Studio", 1234), ("llama.cpp server", 8080), ("vLLM", 8000)];
-
-fn running(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
-}
-
 /// Numbered pick from discovered models; a number, a name, or part of a name.
 fn pick_model(list: &[ModelInfo], default: &str) -> Res<String> {
     if list.is_empty() {
@@ -186,24 +222,24 @@ fn pick_model(list: &[ModelInfo], default: &str) -> Res<String> {
 }
 
 pub fn login() -> Res<()> {
-    let probes: Vec<_> = LOCAL.iter().map(|&(_, p)| std::thread::spawn(move || running(p))).collect();
-    let up: Vec<bool> = probes.into_iter().map(|h| h.join().unwrap_or(false)).collect();
-    let mut opts: Vec<(String, &str, String)> =
-        PRESETS.iter().map(|&(l, a, b)| (l.to_string(), a, b.to_string())).collect();
-    for (&(name, port), up) in LOCAL.iter().zip(up) {
-        if up || port == 11434 {
-            let tag = if up { "running" } else { "local" };
-            opts.push((format!("{name} ({tag}, localhost:{port})"), "openai", format!("http://localhost:{port}/v1")));
-        }
-    }
-    opts.push(("other OpenAI-compatible endpoint".into(), "openai", String::new()));
-    opts.push(("other Anthropic-compatible endpoint".into(), "anthropic", String::new()));
+    // (label, wire format, base url, saved key; None = ask)
+    let found = crate::providers::discover(&home(), &|k| std::env::var(k).ok());
+    let mut opts: Vec<(String, &str, String, Option<String>)> = found
+        .into_iter()
+        .map(|p| {
+            let key = p.env_var.as_ref().map_or(p.api_key.clone(), |v| format!("${v}"));
+            (format!("{} ({})", p.name, p.source), p.auth.name(), p.base_url, Some(key))
+        })
+        .collect();
+    opts.extend(PRESETS.iter().map(|&(l, a, b)| (l.to_string(), a, b.to_string(), None)));
+    opts.push(("other OpenAI-compatible endpoint".into(), "openai", String::new(), None));
+    opts.push(("other Anthropic-compatible endpoint".into(), "anthropic", String::new(), None));
     println!("atom login");
-    for (i, (label, _, _)) in opts.iter().enumerate() {
+    for (i, (label, _, _, _)) in opts.iter().enumerate() {
         println!("  {}) {label}", i + 1);
     }
     let c = or(ask("choice [1]: ")?, "1");
-    let (_, auth, base) = c.parse::<usize>().ok().and_then(|n| opts.get(n.wrapping_sub(1))).ok_or("invalid choice")?.clone();
+    let (_, auth, base, saved) = c.parse::<usize>().ok().and_then(|n| opts.get(n.wrapping_sub(1))).ok_or("invalid choice")?.clone();
     if auth == "claude" && !claude_creds().exists() {
         return Err("~/.claude/.credentials.json not found; log in with `claude` first".into());
     }
@@ -214,7 +250,11 @@ pub fn login() -> Res<()> {
         if base.is_empty() {
             return Err("base url is required".into());
         }
-        let key = if local { String::new() } else { ask("api key (or $ENV_VAR, empty for none): ")? };
+        let key = match saved {
+            Some(k) => k,
+            None if local => String::new(),
+            None => ask("api key (or $ENV_VAR, empty for none): ")?,
+        };
         v["base_url"] = base.into();
         v["api_key"] = key.into();
     }
@@ -225,7 +265,7 @@ pub fn login() -> Res<()> {
         vec![]
     });
     let model = pick_model(&list, if auth == "openai" { "" } else { DEFAULT_MODEL })?;
-    let ctx = list.iter().find(|m| m.id == model).and_then(|m| m.ctx).or_else(|| api.ollama_ctx(&model));
+    let ctx = list.iter().find(|m| m.id == model).and_then(|m| m.ctx).or_else(|| api.local_ctx(&model));
     let official = auth == "claude" || v["base_url"].as_str().is_some_and(|b| b.contains("api.anthropic.com"));
     if ctx.is_none() && !official {
         let w = or(ask("context window in tokens [128000]: ")?, "128000");

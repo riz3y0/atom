@@ -4,6 +4,7 @@
 use crate::Res;
 use crate::agent::{Agent, Cmd, Ev, Stats};
 use crate::config::{self, Auth, Config, data_dir};
+use crate::providers::{self, Provider};
 use crate::tools;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
@@ -53,7 +54,7 @@ struct Entry {
 }
 
 /// (name, description, takes an argument)
-const COMMANDS: [(&str, &str, bool); 10] = [
+const COMMANDS: [(&str, &str, bool); 13] = [
     ("help", "keys and commands", false),
     ("clear", "start a new session", false),
     ("compact", "summarize the conversation to free context", false),
@@ -61,11 +62,14 @@ const COMMANDS: [(&str, &str, bool); 10] = [
     ("effort", "low, medium, high, xhigh, max, or default", true),
     ("fast", "toggle fast output mode (supported models, premium price)", false),
     ("resume", "switch to a saved session of this directory", true),
+    ("fork", "branch this session into a new one", false),
     ("mcp", "MCP servers and their tools", false),
+    ("agents", "the agent team: who is doing what", false),
     ("login", "switch provider or account", false),
+    ("providers", "providers found on this machine, with model counts", false),
     ("exit", "quit (resume later with atom -c)", false),
 ];
-const KEYS: &str = "!cmd runs a shell command (its output joins the next turn) · ctrl+o expands reasoning · ctrl+b sends a running command to the background · ctrl+enter sends now (into the running turn, running commands go to the background) · ctrl+v pastes a clipboard image · enter send · shift+enter, alt+enter or ctrl+j newline · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll (shift+drag selects text) · ctrl+l redraw · ctrl+c clear/quit";
+const KEYS: &str = "!cmd runs a shell command (its output joins the next turn) · ctrl+o expands reasoning · ctrl+b sends a running command to the background · enter while busy queues (queued messages go together as one) · ctrl+enter sends everything queued now (a running command goes to the background, a generating model is interrupted) · ctrl+v pastes a clipboard image · enter send · shift+enter, alt+enter or ctrl+j newline · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll (shift+drag selects text) · ctrl+l redraw · ctrl+c clear/quit";
 
 enum Msg {
     Term(Event),
@@ -144,6 +148,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     leave();
     tools::kill_jobs();
     crate::mcp::stop();
+    crate::team::shutdown();
     println!("atom: session saved · resume with `atom -c`");
     Ok(())
 }
@@ -180,6 +185,7 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
                 Cmd::Prompt(t) => a.turn(t, &mut emit),
                 Cmd::Compact => a.compact_now(&mut emit),
                 Cmd::Resume(id) => a.resume(&id, &mut emit),
+                Cmd::Fork => a.fork_session(&mut emit),
                 Cmd::Clear => {
                     if let Err(e) = a.clear() {
                         emit(Ev::Error(e));
@@ -199,7 +205,9 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
                 }
                 Cmd::Config(c) => a.set_config(c, &mut emit),
                 Cmd::SetModels(m) => a.set_models(m, &mut emit),
+                Cmd::Providers(p) => a.set_providers(p),
                 Cmd::Shell(c) => a.shell(c, &mut emit),
+                Cmd::Wake => a.wake(&mut emit),
                 Cmd::Ping => a.ping(&mut emit),
                 Cmd::Warm(cache) => a.warm(cache, &mut emit),
             }
@@ -312,10 +320,14 @@ struct Ui {
     started: Instant,
     status: String,
     ask: Option<(String, mpsc::Sender<char>)>,
+    /// A running command's input prompt, and the message draft set aside for it.
+    reply: Option<(String, mpsc::Sender<Option<String>>)>,
+    set_aside: (Vec<char>, usize),
     queue: VecDeque<String>,
     prev: Vec<String>,
     has_convo: bool,
     models: Vec<(String, Option<u64>)>,
+    providers: Vec<Provider>,
     models_asked: bool,
     session: String,
     /// Streamed text and reasoning this turn, for the live token counter.
@@ -374,10 +386,13 @@ impl Ui {
             started: Instant::now(),
             status: String::new(),
             ask: None,
+            reply: None,
+            set_aside: (vec![], 0),
             queue: VecDeque::new(),
             prev: vec![],
             has_convo: false,
             models: vec![],
+            providers: vec![],
             models_asked: false,
             session: String::new(),
             turn_chars: 0,
@@ -398,15 +413,40 @@ impl Ui {
             let ev = |e| {
                 let _ = tx.send(Msg::Ev(e));
             };
+            // Every other provider lists its models in parallel, with a short timeout.
+            let found = providers::all(&cfg);
+            ev(Ev::Providers(found.clone()));
+            let others: Vec<_> = found
+                .into_iter()
+                .skip(1)
+                .map(|p| {
+                    let raw = cfg.raw.clone();
+                    thread::spawn(move || {
+                        let list = config::for_provider(&raw, &p).and_then(|c| crate::api::Api::new(c).models_within(Duration::from_secs(3)).ok());
+                        (p.name, list.unwrap_or_default())
+                    })
+                })
+                .collect();
+            // The config's own models stay unprefixed, as before.
+            let mut list = vec![];
+            let mut ok = false;
             match crate::api::Api::new(cfg.clone()).models() {
-                Ok(list) => {
-                    if let Some(h) = crate::agent::model_hint(&cfg.model, &list) {
+                Ok(l) => {
+                    if let Some(h) = crate::agent::model_hint(&cfg.model, &l) {
                         ev(Ev::Error(h));
                     }
-                    ev(Ev::Models(list));
+                    list = l;
+                    ok = true;
                 }
                 Err(e) if explicit => ev(Ev::Info(format!("model list unavailable: {e}"))),
                 Err(_) => {}
+            }
+            for h in others {
+                let (name, ms) = h.join().unwrap_or_default();
+                list.extend(ms.into_iter().map(|m| crate::api::ModelInfo { id: format!("{name}:{}", m.id), ctx: m.ctx }));
+            }
+            if ok || !list.is_empty() {
+                ev(Ev::Models(list));
             }
         });
     }
@@ -488,10 +528,24 @@ impl Ui {
         if self.running || self.items.iter().rev().take(20).any(Item::live) {
             return Some(Duration::from_millis(80));
         }
+        if crate::agent::background_running() || crate::agent::news() {
+            return Some(Duration::from_millis(500));
+        }
         self.ping_due().map(|t| t.saturating_duration_since(Instant::now()))
     }
 
     fn tick(&mut self) {
+        // Teammates' messages and reports, one short line each.
+        for n in crate::team::ui_notes() {
+            self.note(n);
+        }
+        // Background work finished while idle: the model goes on with it.
+        if !self.running && self.has_convo && crate::agent::news() {
+            self.note("background work finished; the model continues");
+            self.begin("thinking");
+            self.send(Cmd::Wake);
+            return;
+        }
         if !self.running && self.ping_due().is_some_and(|t| Instant::now() >= t) {
             self.send(Cmd::Ping);
             self.last_cache = Instant::now();
@@ -505,7 +559,7 @@ impl Ui {
         if self.running {
             return;
         }
-        if self.o.anthropic && self.has_convo && self.last_cache.elapsed() > PING_EVERY {
+        if self.o.anthropic && self.o.keepalive_min > 0 && self.has_convo && self.last_cache.elapsed() > PING_EVERY {
             self.send(Cmd::Warm(true));
             self.last_cache = Instant::now();
             self.last_conn = Instant::now();
@@ -598,6 +652,12 @@ impl Ui {
                 self.status = "waiting for approval".into();
                 self.ask = Some((q, tx));
             }
+            Ev::Input(prompt, tx) => {
+                self.status = "waiting for your input".into();
+                self.set_aside = (std::mem::take(&mut self.input), self.cur);
+                self.cur = 0;
+                self.reply = Some((prompt, tx));
+            }
             Ev::Stats(s) => self.stats = s,
             Ev::Session(id, history) => {
                 self.session = id;
@@ -614,6 +674,10 @@ impl Ui {
                     }
                     self.note("resumed session");
                 }
+            }
+            Ev::Providers(list) => {
+                self.providers = list.clone();
+                self.send(Cmd::Providers(list));
             }
             Ev::Models(list) => {
                 self.models = list.iter().map(|m| (m.id.clone(), m.ctx)).collect();
@@ -640,10 +704,12 @@ impl Ui {
                 self.pings = 0;
                 self.last_cache = Instant::now();
                 self.last_conn = Instant::now();
-                // A ctrl+enter message that missed the turn (it ended or was interrupted) goes first.
-                let late = std::mem::take(&mut *self.steer.lock().unwrap());
-                if let Some(q) = (!late.is_empty()).then(|| late.join("\n\n")).or_else(|| self.queue.pop_front()) {
-                    self.start(q);
+                // Everything waiting goes as one message: ctrl+enter messages
+                // that missed the turn (it ended or was interrupted), then the queue.
+                let mut batch = std::mem::take(&mut *self.steer.lock().unwrap());
+                batch.extend(self.queue.drain(..));
+                if !batch.is_empty() {
+                    self.start(batch.join("\n\n"));
                 }
             }
         }
@@ -651,16 +717,21 @@ impl Ui {
 
     /// Popup entries for the input: commands, then model or effort pickers.
     fn menu(&self) -> Vec<Entry> {
-        if self.ask.is_some() || self.input.first() != Some(&'/') {
+        if self.ask.is_some() || self.reply.is_some() || self.input.first() != Some(&'/') {
             return vec![];
         }
         let s: String = self.input.iter().collect();
         let entry = |label: String, desc: String, run| Entry { label, desc, run };
         if let Some(q) = s.strip_prefix("/model ").map(str::trim) {
-            let mut m: Vec<Entry> = self
-                .models
-                .iter()
-                .filter(|(id, _)| id.contains(q))
+            // Grouped by provider, the current one first.
+            let cur = providers::owner(&self.o.model, &self.providers);
+            let mut list: Vec<&(String, Option<u64>)> = self.models.iter().filter(|(id, _)| id.contains(q)).collect();
+            list.sort_by_key(|(id, _)| {
+                let o = providers::owner(id, &self.providers);
+                (o != cur, o.to_string())
+            });
+            let mut m: Vec<Entry> = list
+                .into_iter()
                 .map(|(id, ctx)| {
                     let mut d = ctx.map_or(String::new(), |c| format!("{} context", k(c)));
                     if *id == self.o.model {
@@ -718,6 +789,22 @@ impl Ui {
             }
             return;
         }
+        if self.reply.is_some() {
+            let answer = match k.code {
+                KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => Some(Some(self.input.iter().collect())),
+                KeyCode::Esc => Some(None),
+                KeyCode::Char('c') if ctrl => Some(None),
+                _ => None,
+            };
+            if let Some(a) = answer {
+                if let Some((_, tx)) = self.reply.take() {
+                    let _ = tx.send(a);
+                }
+                (self.input, self.cur) = std::mem::take(&mut self.set_aside);
+                self.status = "running".into();
+                return;
+            }
+        }
         self.prewarm();
         let menu = self.menu();
         if !menu.is_empty() {
@@ -774,16 +861,7 @@ impl Ui {
             KeyCode::Char('j') if ctrl => self.insert('\n'),
             // Send now: the message joins the running turn at its next step,
             // and running commands move to the background so that is soon.
-            KeyCode::Enter if ctrl && self.running && !matches!(self.input.first(), Some('/' | '!')) => {
-                let t = self.input.iter().collect::<String>().trim().to_string();
-                if !t.is_empty() {
-                    self.set_input("");
-                    self.remember(&t);
-                    self.scroll = 0;
-                    self.steer.lock().unwrap().push(t);
-                    self.detach.fetch_add(1, Relaxed);
-                }
-            }
+            KeyCode::Enter if ctrl && !matches!(self.input.first(), Some('/' | '!')) => self.send_now(),
             KeyCode::Enter => {
                 let t = self.input.iter().collect::<String>().trim().to_string();
                 if !t.is_empty() {
@@ -909,6 +987,53 @@ impl Ui {
         }
     }
 
+    /// ctrl+enter: what you typed joins the queue and the whole queue goes
+    /// now: into the running turn (a running command moves to the
+    /// background, a generating model is interrupted), or at once when idle.
+    fn send_now(&mut self) {
+        let t = self.input.iter().collect::<String>().trim().to_string();
+        if !t.is_empty() {
+            self.set_input("");
+            self.remember(&t);
+            self.queue.push_back(t);
+        }
+        self.scroll = 0;
+        if self.queue.is_empty() {
+            return;
+        }
+        let batch: Vec<String> = self.queue.drain(..).collect();
+        if !self.running {
+            return self.start(batch.join("\n\n"));
+        }
+        self.steer.lock().unwrap().extend(batch);
+        if self.items.iter().rev().take(50).any(Item::live) {
+            self.detach.fetch_add(1, Relaxed);
+        } else {
+            self.interrupt();
+        }
+    }
+
+    /// Messages waiting to go, shown just above the input.
+    fn queued_rows(&self, w: usize) -> Vec<String> {
+        let steer = self.steer.lock().map(|s| s.clone()).unwrap_or_default();
+        let all: Vec<(&str, &String)> = steer.iter().map(|t| ("sending", t)).chain(self.queue.iter().map(|t| ("queued", t))).collect();
+        let mut v: Vec<String> = all
+            .iter()
+            .take(4)
+            .map(|(label, t)| {
+                let line = trunc(t.lines().next().unwrap_or(""), w.saturating_sub(16));
+                format!(" {DIM}↳ {label}: {line}{RST}")
+            })
+            .collect();
+        if all.len() > 4 {
+            v.push(format!(" {DIM}  +{} more{RST}", all.len() - 4));
+        }
+        if !self.queue.is_empty() && self.running {
+            v.push(format!(" {DIM}  ctrl+enter sends {} now{RST}", if self.queue.len() == 1 { "it" } else { "them" }));
+        }
+        v
+    }
+
     fn start(&mut self, t: String) {
         self.turn_chars = 0;
         self.items.push(Item::new(Kind::User(t.clone())));
@@ -938,6 +1063,11 @@ impl Ui {
                 self.note(KEYS);
             }
             "exit" | "quit" | "q" => self.quit = true,
+            "agents" => {
+                for l in crate::team::list().lines() {
+                    self.note(l.to_string());
+                }
+            }
             "mcp" => {
                 for l in crate::mcp::status() {
                     self.note(l);
@@ -954,6 +1084,7 @@ impl Ui {
                 self.begin("compacting");
                 self.send(Cmd::Compact);
             }
+            "fork" => self.send(Cmd::Fork),
             "model" if arg.is_empty() => self.note(format!("model: {} · type /model and a space to pick", self.o.model)),
             "model" => self.send(Cmd::Model(arg.into())),
             "effort" => match arg {
@@ -978,6 +1109,22 @@ impl Ui {
                 self.send(Cmd::Resume(arg.into()));
             }
             "login" => self.login(),
+            "providers" => {
+                let lines: Vec<String> = self
+                    .providers
+                    .iter()
+                    .map(|p| {
+                        let n = self.models.iter().filter(|(id, _)| providers::owner(id, &self.providers) == p.name).count();
+                        format!("{} · {} · {n} models", p.name, p.source)
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    self.note("no providers found yet");
+                }
+                for l in lines {
+                    self.note(l);
+                }
+            }
             _ => self.note(format!("unknown command /{name}; try /help")),
         }
     }
@@ -1041,7 +1188,10 @@ impl Ui {
         let footer = self.footer(w);
         let body = h.saturating_sub(3 + boxed.len());
         let mut view = self.viewport(w, body);
-        let menu = self.menu_rows(w);
+        let mut menu = self.menu_rows(w);
+        if menu.is_empty() {
+            menu = self.queued_rows(w);
+        }
         let k = menu.len().min(view.len());
         let start = view.len() - k;
         for (j, m) in menu.into_iter().take(k).enumerate() {
@@ -1083,14 +1233,22 @@ impl Ui {
 
     fn status_row(&self, w: usize) -> String {
         if !self.running {
-            return match self.queue.len() {
-                0 => String::new(),
-                n => format!(" {DIM}{n} queued{RST}"),
-            };
+            let mut parts = vec![];
+            if !self.queue.is_empty() {
+                parts.push(format!("{} queued", self.queue.len()));
+            }
+            if let n @ 1.. = crate::team::running() {
+                parts.push(format!("{n} agent{} working", if n == 1 { "" } else { "s" }));
+            }
+            return if parts.is_empty() { String::new() } else { format!(" {DIM}{}{RST}", parts.join(" · ")) };
         }
         let el = self.started.elapsed();
         let f = SPIN[(el.as_millis() / 80) as usize % SPIN.len()];
         let live = self.items.iter().rev().take(50).filter(|i| i.live()).count();
+        let team = match crate::team::running() {
+            0 => String::new(),
+            n => format!(" · {n} agent{} running", if n == 1 { "" } else { "s" }),
+        };
         let mut st = if live > 1 { format!("{live} tools running") } else { self.status.clone() };
         // A silent model (no reasoning stream) still looks alive.
         const VERBS: [&str; 6] = ["thinking", "reading the context", "working it out", "weighing options", "drafting", "still thinking"];
@@ -1108,7 +1266,7 @@ impl Ui {
             n => format!(" · ↓ {} tokens", k(n as u64)),
         };
         let st = trunc(&st, w.saturating_sub(11 + keys.len() + toks.len()));
-        format!(" {ACCENT}{f}{RST} {st}… {DIM}{}s{toks} · {keys}{RST}", el.as_secs())
+        format!(" {ACCENT}{f}{RST} {st}… {DIM}{}s{toks}{team} · {keys}{RST}", el.as_secs())
     }
 
     fn footer(&self, w: usize) -> String {
@@ -1139,7 +1297,7 @@ impl Ui {
     /// The bordered input box (or permission prompt) plus the caret's (row, col).
     fn input_box(&self, w: usize) -> (Vec<String>, usize, usize) {
         let inner = w.saturating_sub(4).max(4);
-        let border = if self.ask.is_some() { YELLOW } else { DIM };
+        let border = if self.ask.is_some() || self.reply.is_some() { YELLOW } else { DIM };
         let rule = "─".repeat(w.saturating_sub(2));
         let row = |styled: String, width: usize| {
             format!("{border}│{RST} {styled}{} {border}│{RST}", " ".repeat(inner.saturating_sub(width)))
@@ -1152,8 +1310,21 @@ impl Ui {
             let keys = trunc("(y)es · (n)o · (a)lways for this session", inner);
             rows.push(row(format!("{DIM}{keys}{RST}"), vis(&keys)));
             caret = (1, 2);
+        } else if let Some((p, _)) = &self.reply {
+            let p = trunc(p, inner);
+            rows.push(row(format!("{BOLD}{p}{RST}"), vis(&p)));
+            // Passwords show as dots; replies never reach the model or the transcript.
+            let low = p.to_lowercase();
+            let secret = ["password", "passphrase", "passwort", "pin:", "token:", "secret:"].iter().any(|w| low.contains(w));
+            let chars: Vec<char> = if secret { vec!['•'; self.input.len()] } else { self.input.clone() };
+            let from = self.cur.saturating_sub(inner.saturating_sub(3));
+            let shown: String = chars[from..].iter().take(inner - 2).collect();
+            rows.push(row(format!("{ACCENT}>{RST} {shown}"), 2 + vis(&shown)));
+            let keys = trunc("enter answers · esc declines", inner);
+            rows.push(row(format!("{DIM}{keys}{RST}"), vis(&keys)));
+            caret = (2, 4 + self.cur - from);
         } else if self.input.is_empty() {
-            let hint = trunc(if self.running { "type ahead; enter queues it, ctrl+enter sends now" } else { "ask anything · / for commands" }, inner - 2);
+            let hint = trunc(if self.running { "type ahead; enter queues, ctrl+enter sends now" } else { "ask anything · / for commands" }, inner - 2);
             rows.push(row(format!("{ACCENT}>{RST} {DIM}{hint}{RST}"), 2 + vis(&hint)));
             caret = (1, 4);
         } else {

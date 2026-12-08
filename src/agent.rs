@@ -1,6 +1,7 @@
 use crate::Res;
 use crate::api::{Api, Delta, INTERRUPTED, ModelInfo, Reply, result_text, splice};
-use crate::config::{Auth, Config, data_dir, now_ms};
+use crate::config::{self, Auth, Config, data_dir, now_ms};
+use crate::providers::{self, Provider};
 use crate::tools::{self, Ctx};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
@@ -20,7 +21,9 @@ Do what was asked, at the scope asked, end to end. Make routine judgment calls y
 
 Look before you reason: when the answer depends on the user's environment or on things that change (file contents, command output, installed versions, current docs), check it with a quick tool call instead of deliberating or guessing. Answer what you reliably know, like general knowledge, math and language questions, directly without tools. Work in short steps: get what the next step needs, act, look at the result, then decide the next step, rather than planning everything up front.
 
-Explore in proportion to the task. Read what you need to change code safely, then act; don't survey the repo for a small fix. When choosing between approaches, pick one and commit unless new evidence contradicts it. Batch independent tool calls in parallel. Use search and fetch for docs and current information.
+Explore in proportion to the task. Read what you need to change code safely, then act; don't survey the repo for a small fix. When choosing between approaches, pick one and commit unless new evidence contradicts it. Make independent tool calls together in one response: they run in parallel, so read every file you need, run every independent search, and apply edits to different files all at once rather than one per step. Calls on the same file still run in your order. Use search and fetch for docs and current information.
+
+Use the file tools, not the shell, for files: read (files, directories; a long file ends with an outline, so read just the ranges you need), grep to search contents, glob to find files, edit for changes (several at once with edits), write for new files. bash is for builds, tests, git and running programs; it has no terminal, and when a command waits for input the user is asked. Use python (a persistent session) for calculations, data work, parsing and quick experiments; patch for multi-file diffs; files to move, copy or delete. Long work can run in the background (bash background, task background) while you continue; its results come to you when it finishes, so don't poll with sleep. For work with several steps, keep a short todo list and update it as items finish. Delegate with task only for broad, independent work: fork: true when the subagent needs what you already know (it shares your context and cache), a fresh task for self-contained research. For larger work, run a team with the agent tool: spawn several agents in parallel (cheaper or other providers' models for routine parts), keep working while they run, message them, and use propose and vote when a decision benefits from several views; you decide.
 
 Match the existing style. Use edit for existing files, write for new ones. Check your change with the build or tests when that is cheap and relevant, and don't re-check what already passed. Don't stop while work you were asked for remains: diagnose errors and work through them. If something can't be finished, say what is missing and why.
 
@@ -44,7 +47,9 @@ If an earlier summary is present, carry over everything in it that still holds. 
     )
 }
 
-const CONTINUE: &str = "Continue the task from where you left off; don't redo what the summary lists as done.";
+pub const FORK: &str = "[You are a fork of the main agent with its full context. Do only this task, then end with a concise report; only your final message is returned. Don't spawn subagents.]";
+
+const CONTINUE: &str ="Continue the task from where you left off; don't redo what the summary lists as done.";
 
 pub enum Cmd {
     Prompt(String),
@@ -60,10 +65,16 @@ pub enum Cmd {
     Warm(bool),
     /// Models discovered by the UI's background lookup.
     SetModels(Vec<ModelInfo>),
+    /// Providers found on this machine (the first is the config's, "default").
+    Providers(Vec<Provider>),
     /// A command the user ran with `!`; its output joins the next turn.
     Shell(String),
     /// Switch to a saved session by id.
     Resume(String),
+    /// Background work finished while idle: tell the model and let it go on.
+    Wake,
+    /// Branch this session into a new one and switch to it.
+    Fork,
 }
 
 pub enum Ev {
@@ -80,9 +91,13 @@ pub enum Ev {
     ToolOut { id: String, ok: bool, out: String },
     /// Permission request; answer 'y', 'n' or 'a' (always).
     Ask(String, mpsc::Sender<char>),
+    /// A running command waits for input: the user's reply, or None to decline.
+    Input(String, mpsc::Sender<Option<String>>),
     Stats(Stats),
     Info(String),
     Error(String),
+    /// Discovered providers.
+    Providers(Vec<Provider>),
     /// Discovered models.
     Models(Vec<ModelInfo>),
     /// The active model changed (alias resolved).
@@ -172,7 +187,18 @@ type Emit<'a> = &'a mut dyn FnMut(Ev);
 
 enum Job {
     Tail(usize, String),
+    Input(String, mpsc::Sender<Option<String>>),
     Done(usize, bool, String),
+}
+
+/// The main agent's request as sent: what a forked `task` starts from.
+pub struct Snapshot {
+    pub system: String,
+    pub tools: Value,
+    pub msgs: Vec<Value>,
+    pub mcp: Option<u64>,
+    /// The parent's model: a fork on another model can't share its cache.
+    pub model: String,
 }
 
 /// Runs the tool calls of one response: read/bash calls overlap, write/edit
@@ -190,12 +216,100 @@ struct Exec {
     early: bool,
     /// Config for `task` subagents (None inside a subagent: no nesting).
     sub: Option<Config>,
+    /// The request being run, for `task` calls with `"fork": true`.
+    fork: Option<Arc<Snapshot>>,
+    /// What running calls touch, so only conflicting calls wait.
+    uses: Vec<(usize, Use)>,
+    /// The agent these calls belong to, and the providers it can reach (for `agent`).
+    who: String,
+    providers: Vec<Provider>,
+    /// The main agent's own config: subagents fall back to it.
+    parent: Option<Config>,
+    /// The default provider's config and every discovered model id, to find
+    /// which provider serves a model a subagent asks for.
+    home: Option<Config>,
+    models: Vec<String>,
+}
+
+struct BgAgent {
+    what: String,
+    report: Option<(bool, String)>,
+    reported: bool,
+}
+
+/// Subagents running in the background.
+static AGENTS: Mutex<Vec<BgAgent>> = Mutex::new(Vec::new());
+
+/// Notes for background work that finished since the model last heard.
+fn finished_work() -> Vec<Value> {
+    let mut v: Vec<Value> = tools::finished_jobs().into_iter().chain(crate::team::take_main()).map(text).collect();
+    for (n, a) in AGENTS.lock().unwrap().iter_mut().enumerate() {
+        if let (Some((ok, r)), false) = (&a.report, a.reported) {
+            a.reported = true;
+            let st = if *ok { "finished" } else { "failed" };
+            v.push(text(format!("[background subagent {} {st}: {}]\n{r}", n + 1, a.what)));
+        }
+    }
+    v
+}
+
+/// Background work is still going (the UI keeps checking for news).
+pub fn background_running() -> bool {
+    tools::jobs_running() || crate::team::running() > 0 || AGENTS.lock().unwrap().iter().any(|a| a.report.is_none())
+}
+
+/// Finished background work the model hasn't heard about.
+pub fn news() -> bool {
+    tools::unreported_jobs() || crate::team::main_news() || AGENTS.lock().unwrap().iter().any(|a| a.report.is_some() && !a.reported)
+}
+
+/// Tool output as the user sees it: notes meant only for the model
+/// (`[atom: …]` lines) are left out.
+fn for_user(out: &str) -> String {
+    if !out.contains("[atom:") {
+        return out.to_string();
+    }
+    out.lines().filter(|l| !l.starts_with("[atom:")).collect::<Vec<_>>().join("\n").trim_end().to_string()
+}
+
+/// What a call touches. Calls on different files run in parallel; a write
+/// waits for calls on its file and for running commands, and a command
+/// (which may read or write anything) waits for running writes.
+#[derive(Clone, PartialEq)]
+enum Use {
+    Read(PathBuf),
+    Write(PathBuf),
+    Opaque,
+    Free,
+}
+
+fn use_of(cwd: &Path, c: &Value) -> Use {
+    let name = c["name"].as_str().unwrap_or("");
+    let file = || {
+        let p = PathBuf::from(c["input"]["path"].as_str().unwrap_or(""));
+        if p.is_absolute() { p } else { cwd.join(p) }
+    };
+    match name {
+        "read" => Use::Read(file()),
+        "write" | "edit" => Use::Write(file()),
+        "bash" | "python" | "task" => Use::Opaque,
+        n if crate::mcp::is_mcp(n) => Use::Opaque,
+        _ => Use::Free,
+    }
+}
+
+fn clash(a: &Use, b: &Use) -> bool {
+    match (a, b) {
+        (Use::Write(p), Use::Read(q) | Use::Write(q)) | (Use::Read(q), Use::Write(p)) => p == q,
+        (Use::Write(_), Use::Opaque) | (Use::Opaque, Use::Write(_)) => true,
+        _ => false,
+    }
 }
 
 impl Exec {
-    fn new(ctx: Ctx, cancel: Arc<AtomicBool>, auto: Arc<AtomicBool>, sub: Option<Config>) -> Self {
+    fn new(ctx: Ctx, cancel: Arc<AtomicBool>, auto: Arc<AtomicBool>, sub: Option<Config>, fork: Option<Arc<Snapshot>>) -> Self {
         let (tx, rx) = mpsc::channel();
-        Exec { tx, rx, ctx, cancel, auto, ids: vec![], results: vec![], pending: 0, early: true, sub }
+        Exec { tx, rx, ctx, cancel, auto, ids: vec![], results: vec![], pending: 0, early: true, sub, fork, uses: vec![], who: "main".into(), providers: vec![], parent: None, home: None, models: vec![] }
     }
 
     fn started(&self, id: &str) -> bool {
@@ -211,15 +325,63 @@ impl Exec {
         self.ids.push(id);
         self.results.push(None);
         self.pending += 1;
-        let (tx, ctx, cancel, auto) = (self.tx.clone(), self.ctx.clone(), self.cancel.clone(), self.auto.clone());
-        let sub = self.sub.clone().filter(|_| name == "task");
+        self.uses.push((i, use_of(&self.ctx.cwd, b)));
+        let (tx, mut ctx, cancel, auto) = (self.tx.clone(), self.ctx.clone(), self.cancel.clone(), self.auto.clone());
+        // A command's input prompt goes to the user through the agent thread.
+        let t = tx.clone();
+        ctx.ask = Some(Arc::new(move |prompt: &str| {
+            let (reply, answer) = mpsc::channel();
+            t.send(Job::Input(prompt.to_string(), reply)).ok()?;
+            answer.recv().ok().flatten()
+        }));
+        let fork = self.fork.clone().filter(|_| input["fork"] == true);
+        let parent = self.parent.clone();
+        if name == "agent" {
+            // Teams. Only the main agent (the one with a subagent config) can start or resume agents.
+            let (home, models) = (self.home.clone(), self.models.clone());
+            let spawn = self.sub.clone().map(|cfg| crate::team::Spawn { cfg, ctx: ctx.clone(), auto: auto.clone(), providers: self.providers.clone(), fork: fork.clone(), parent, home, models });
+            let who = self.who.clone();
+            thread::spawn(move || {
+                let (ok, out) = crate::team::act(&who, &input, spawn, &cancel);
+                let _ = tx.send(Job::Done(i, ok, out));
+            });
+            return;
+        }
+        // A fork keeps the parent's model (to share its cache) unless told otherwise.
+        let sub = self.sub.clone().filter(|_| name == "task").map(|mut cfg| {
+            if let Some(f) = &fork {
+                cfg.model = f.model.clone();
+            }
+            match input["model"].as_str().filter(|m| !m.is_empty()) {
+                Some(m) => resolve_model(m, &cfg, self.home.as_ref(), &self.providers, &self.models).unwrap_or(cfg),
+                None => cfg,
+            }
+        });
         thread::spawn(move || {
             let t = tx.clone();
             let tail = move |s| {
                 let _ = t.send(Job::Tail(i, s));
             };
             let (ok, out) = match sub {
-                Some(cfg) => subagent(cfg, input["prompt"].as_str().unwrap_or(""), ctx, cancel, auto, &tail),
+                Some(cfg) if input["background"] != true => {
+                    subagent(cfg, input["prompt"].as_str().unwrap_or(""), ctx, cancel, auto, fork.as_deref(), parent, &tail)
+                }
+                // In the background: the call returns at once and the report
+                // reaches the model when it's done (waking it if idle).
+                Some(cfg) => {
+                    let what = tools::summary("task", &input);
+                    let n = {
+                        let mut g = AGENTS.lock().unwrap();
+                        g.push(BgAgent { what, report: None, reported: false });
+                        g.len()
+                    };
+                    thread::spawn(move || {
+                        let r = subagent(cfg, input["prompt"].as_str().unwrap_or(""), ctx, Arc::default(), auto, fork.as_deref(), parent, &|_| {});
+                        AGENTS.lock().unwrap()[n - 1].report = Some(r);
+                    });
+                    (true, format!("[subagent {n} started in the background; its report comes to you when it finishes, so continue with other work]"))
+                }
+                None if name == "task" => (false, "Subagents can't start subagents; do the task yourself.".into()),
                 None => tools::run(&name, &input, &ctx, &cancel, &tail),
             };
             let _ = tx.send(Job::Done(i, ok, out));
@@ -229,7 +391,10 @@ impl Exec {
     /// A tool call finished streaming: start it now if that's safe.
     fn offer(&mut self, b: &Value, emit: Emit) {
         let name = b["name"].as_str().unwrap_or("");
-        let safe = !tools::barrier(name) && (!tools::needs_ok(name, &b["input"]) || self.auto.load(Relaxed));
+        // Forks wait for the full reply: they start from the request as sent.
+        let fork = matches!(name, "task" | "agent") && b["input"]["fork"] == true;
+        let clear = !self.busy(&use_of(&self.ctx.cwd, b));
+        let safe = !fork && clear && !tools::barrier(name) && (!tools::needs_ok(name, &b["input"]) || self.auto.load(Relaxed));
         if self.early && safe && b["input"].get("_invalid_json").is_none() {
             self.spawn(b, emit);
         } else {
@@ -248,15 +413,34 @@ impl Exec {
                 None
             };
             let Some(j) = j else { return };
-            match j {
-                Job::Tail(i, text) => emit(Ev::ToolTail { id: self.ids[i].clone(), text }),
-                Job::Done(i, ok, out) => {
-                    self.pending -= 1;
-                    let shown = crate::media::describe(&out).unwrap_or_else(|| out.clone());
-                    emit(Ev::ToolOut { id: self.ids[i].clone(), ok, out: shown });
-                    self.results[i] = Some((ok, out));
-                }
+            self.take(j, emit);
+        }
+    }
+
+    fn take(&mut self, j: Job, emit: Emit) {
+        match j {
+            Job::Tail(i, text) => emit(Ev::ToolTail { id: self.ids[i].clone(), text }),
+            Job::Input(prompt, reply) => emit(Ev::Input(prompt, reply)),
+            Job::Done(i, ok, out) => {
+                self.pending -= 1;
+                self.uses.retain(|(n, _)| *n != i);
+                let shown = crate::media::describe(&out).unwrap_or_else(|| for_user(&out));
+                emit(Ev::ToolOut { id: self.ids[i].clone(), ok, out: shown });
+                self.results[i] = Some((ok, out));
             }
+        }
+    }
+
+    fn busy(&self, u: &Use) -> bool {
+        self.uses.iter().any(|(_, r)| clash(u, r))
+    }
+
+    /// Wait only for the running calls that `c` conflicts with.
+    fn settle(&mut self, c: &Value, emit: Emit) {
+        let u = use_of(&self.ctx.cwd, c);
+        while self.busy(&u) {
+            let Ok(j) = self.rx.recv() else { return };
+            self.take(j, emit);
         }
     }
 
@@ -270,7 +454,7 @@ pub struct Agent {
     pub api: Api,
     pub cancel: Arc<AtomicBool>,
     pub auto: Arc<AtomicBool>,
-    system: String,
+    pub system: String,
     tools: Value,
     /// Append-only between compactions: never edited, so the prompt cache
     /// and thinking-block signatures stay valid.
@@ -283,6 +467,11 @@ pub struct Agent {
     stats: Stats,
     ping_off: bool,
     models: Vec<ModelInfo>,
+    /// Providers on this machine, and the one `api` currently talks to.
+    providers: Vec<Provider>,
+    current: String,
+    /// The config's own settings, the base every other provider starts from.
+    home: Config,
     /// A `task` subagent: no session files, no permission prompts.
     sub: bool,
     /// The last turn was interrupted; tell the model with the next message.
@@ -297,6 +486,14 @@ pub struct Agent {
     /// A Claude Code / Codex session this one continues; new turns are
     /// appended back to its file on every save.
     origin: Option<Value>,
+    /// "main", a teammate's name, or "subagent": who is calling the agent tool.
+    pub who: String,
+    /// Where a teammate saves its conversation after each step.
+    pub persist: Option<PathBuf>,
+    /// A subagent's fallback (the parent's provider and model) for when its
+    /// own model is rejected, and the note saying it fell back.
+    pub fallback: Option<Config>,
+    pub fell_back: Option<String>,
 }
 
 impl Agent {
@@ -306,6 +503,7 @@ impl Agent {
         let stats = Stats { limit: cfg.compact_at, ..Stats::default() };
         let search_key = cfg.search_key.clone();
         let mut a = Agent {
+            home: cfg.clone(),
             api: Api::new(cfg),
             cancel,
             auto,
@@ -320,12 +518,18 @@ impl Agent {
             stats,
             ping_off: false,
             models: vec![],
+            providers: vec![],
+            current: "default".into(),
             sub: false,
             interrupted: false,
             steer: Arc::default(),
             mcp: None,
             mcp_note: String::new(),
             trimmed: vec![],
+            who: "main".into(),
+            persist: None,
+            fallback: None,
+            fell_back: None,
             origin: None,
         };
         a.tctx.search_key = search_key;
@@ -338,15 +542,21 @@ impl Agent {
     }
 
     /// A throwaway agent for one `task`: shares the parent's tool context.
-    fn ephemeral(cfg: Config, tctx: Ctx, auto: Arc<AtomicBool>, cancel: Arc<AtomicBool>) -> Self {
+    /// A fork starts from the parent's snapshot instead, byte for byte.
+    pub fn ephemeral(cfg: Config, tctx: Ctx, auto: Arc<AtomicBool>, cancel: Arc<AtomicBool>, fork: Option<&Snapshot>) -> Self {
         let stats = Stats { limit: cfg.compact_at, ..Stats::default() };
+        let (system, tools, msgs, mcp) = match fork {
+            Some(f) => (f.system.clone(), f.tools.clone(), f.msgs.clone(), f.mcp),
+            None => (build_system(&tctx.cwd, &tctx.spill) + SUBAGENT, tools::defs(cfg.eager, false), vec![], None),
+        };
         Agent {
-            tools: tools::defs(cfg.eager, false),
+            tools,
+            home: cfg.clone(),
             api: Api::new(cfg),
             cancel,
             auto,
-            system: build_system(&tctx.cwd, &tctx.spill) + SUBAGENT,
-            msgs: vec![],
+            system,
+            msgs,
             summary: None,
             root: PathBuf::new(),
             dir: tctx.spill.clone(),
@@ -355,12 +565,18 @@ impl Agent {
             stats,
             ping_off: true,
             models: vec![],
+            providers: vec![],
+            current: "default".into(),
             sub: true,
             interrupted: false,
             steer: Arc::default(),
-            mcp: None,
+            mcp,
             mcp_note: String::new(),
             trimmed: vec![],
+            who: "subagent".into(),
+            persist: None,
+            fallback: None,
+            fell_back: None,
             origin: None,
         }
     }
@@ -376,6 +592,8 @@ impl Agent {
             let user = m["role"] == "user";
             for b in m["content"].as_array().into_iter().flatten() {
                 match b["type"].as_str().unwrap_or("") {
+                    // atom's own notes to the model aren't part of the conversation shown.
+                    "text" if user && atom_note(b["text"].as_str().unwrap_or("")) => {}
                     "text" => v.push((if user { "user" } else { "assistant" }, b["text"].as_str().unwrap_or("").to_string())),
                     "tool_use" => {
                         let n = b["name"].as_str().unwrap_or("");
@@ -392,7 +610,7 @@ impl Agent {
         self.dir = self.root.join(now_ms().to_string());
         fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         fs::write(self.dir.join("cwd"), self.tctx.cwd.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        self.system = build_system(&self.tctx.cwd, &self.dir.join("scratch"));
+        self.system = build_system(&self.tctx.cwd, &scratch_dir(&self.dir));
         self.msgs.clear();
         self.summary = None;
         self.origin = None;
@@ -486,12 +704,14 @@ impl Agent {
 
     fn open_log(&mut self) {
         // The scratchpad: spilled output, command logs, fetched files, the model's notes.
-        self.tctx.spill = self.dir.join("scratch");
+        self.tctx.spill = scratch_dir(&self.dir);
         let _ = fs::create_dir_all(&self.tctx.spill);
         self.tctx.forget();
         self.api.reset_thread();
         self.api.cache_key = self.dir.file_name().map(|n| format!("atom-{}", n.to_string_lossy())).unwrap_or_default();
         self.log = OpenOptions::new().create(true).append(true).open(self.transcript()).ok();
+        // The session's team: agents saved here come back paused.
+        crate::team::attach(&self.dir);
     }
 
     fn transcript(&self) -> PathBuf {
@@ -500,6 +720,9 @@ impl Agent {
 
     fn save(&mut self) {
         if self.sub {
+            if let Some(p) = &self.persist {
+                crate::team::save_conversation(p, &self.system, &self.tools, &self.msgs);
+            }
             return;
         }
         // Linked session: append the new turns to the other harness's file.
@@ -512,10 +735,8 @@ impl Agent {
             }
         }
         let head = json!({"system": self.system, "summary": self.summary, "ctx": self.stats.ctx, "origin": self.origin});
-        let tmp = self.dir.join("state.json.tmp");
-        if fs::write(&tmp, splice(head, "msgs", &self.msgs)).is_ok() {
-            let _ = fs::rename(tmp, self.dir.join("state.json"));
-        }
+        // Atomic and synced: a crash or power loss keeps the last full step.
+        let _ = crate::config::write_atomic(&self.dir.join("state.json"), splice(head, "msgs", &self.msgs).as_bytes());
     }
 
     /// Human-readable, append-only record of everything, including what a
@@ -539,8 +760,8 @@ impl Agent {
 
     fn push(&mut self, role: &str, mut blocks: Vec<Value>) {
         if role == "user" && !self.sub {
-            // Announce finished background jobs so the model needn't poll.
-            blocks.extend(tools::finished_jobs().into_iter().map(text));
+            // Announce finished background work so the model needn't poll.
+            blocks.extend(finished_work());
         }
         if role == "user" {
             if let Some(s) = self.summary.take() {
@@ -624,6 +845,28 @@ impl Agent {
         self.fresh()
     }
 
+    /// Branch this session into a new one and switch to it; the original stays in /resume.
+    pub fn fork_session(&mut self, emit: Emit) {
+        self.save();
+        let title = format!("fork: {}", session_title(&self.dir));
+        let dir = self.root.join(now_ms().to_string());
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return emit(Ev::Error(format!("{}: {e}", dir.display())));
+        }
+        for f in ["transcript.md", "cwd"] {
+            let _ = fs::copy(self.dir.join(f), dir.join(f));
+        }
+        let _ = fs::write(dir.join("title"), title);
+        self.dir = dir;
+        // Forks never write back to another harness's file.
+        self.origin = None;
+        // Writes state.json without the origin; open_log also resets the API thread.
+        self.open_log();
+        self.save();
+        emit(Ev::Session(self.session_id(), self.history()));
+        emit(Ev::Info(format!("forked into {}; the original is still available in /resume", self.session_id())));
+    }
+
     pub fn ping(&mut self, emit: Emit) {
         if self.msgs.is_empty() || self.ping_off || self.api.cfg.auth == Auth::OpenAI {
             return;
@@ -661,6 +904,19 @@ impl Agent {
         self.mcp_note = note;
     }
 
+    /// Background work finished while idle: the model hears about it and
+    /// goes on, as if the user had passed the news along.
+    pub fn wake(&mut self, emit: Emit) {
+        self.cancel.store(false, Relaxed);
+        let notes = finished_work();
+        if !notes.is_empty() {
+            self.push("user", notes);
+            self.run(emit);
+            self.save();
+        }
+        emit(Ev::Done);
+    }
+
     /// Take the ctrl+enter messages waiting for this turn.
     fn steered(&mut self, emit: Emit) -> Option<Vec<Value>> {
         let t = std::mem::take(&mut *self.steer.lock().unwrap()).join("\n\n");
@@ -682,29 +938,66 @@ impl Agent {
         if !self.api.cfg.compact_auto {
             return;
         }
-        let model = self.api.cfg.model.clone();
-        let ctx = self.models.iter().find(|m| m.id == model).and_then(|m| m.ctx).or_else(|| self.api.ollama_ctx(&model));
+        let shown = self.shown_model();
+        let ctx = self.models.iter().find(|m| m.id == shown).and_then(|m| m.ctx).or_else(|| self.api.local_ctx(&self.api.cfg.model));
         let cap = self.api.cfg.compact_cap;
         self.api.cfg.compact_at = ctx.map_or(cap, |c| (c * 4 / 5).min(cap));
     }
 
-    /// Switch model; a partial name ("sonnet") picks the first match,
-    /// which on Anthropic is the newest.
+    /// The model as the user sees it: "provider:model" off the default provider.
+    fn shown_model(&self) -> String {
+        if self.current == "default" {
+            self.api.cfg.model.clone()
+        } else {
+            format!("{}:{}", self.current, self.api.cfg.model)
+        }
+    }
+
+    fn owner(&self, id: &str) -> String {
+        providers::owner(id, &self.providers).to_string()
+    }
+
+    pub fn set_providers(&mut self, list: Vec<Provider>) {
+        self.providers = list;
+    }
+
+    /// Switch model. "provider:model" moves to that provider, rebuilt from the
+    /// config with its endpoint and key; a plain id means the default provider.
+    /// A partial name ("sonnet") picks the first match of that provider, which
+    /// on Anthropic is the newest.
     pub fn set_model(&mut self, m: String, emit: Emit) {
-        let id = match self.models.iter().find(|x| x.id == m).or_else(|| self.models.iter().find(|x| x.id.contains(&m))) {
-            Some(x) => x.id.clone(),
-            None => m,
-        };
-        self.api.cfg.model = id.clone();
+        let (target, _) = providers::split(&m, &self.providers);
+        let target = target.map_or("default", |p| p.name.as_str()).to_string();
+        let hit = self.models.iter().find(|x| x.id == m).or_else(|| self.models.iter().find(|x| x.id.contains(&m) && self.owner(&x.id) == target));
+        let id = hit.map_or(m.clone(), |x| x.id.clone());
+        let (_, plain) = providers::split(&id, &self.providers);
+        let plain = plain.to_string();
+        let owner = self.owner(&id);
+        if owner != self.current {
+            let cfg = match owner.as_str() {
+                "default" => Some(self.home.clone()),
+                name => self.providers.iter().find(|p| p.name == name).and_then(|p| config::for_provider(&self.home.raw, p)),
+            };
+            let Some(cfg) = cfg else {
+                return emit(Ev::Info(format!("no provider {owner}; try /providers")));
+            };
+            let key = std::mem::take(&mut self.api.cache_key);
+            self.api = Api::new(cfg);
+            self.api.cache_key = key;
+            self.current = owner;
+        }
+        self.api.cfg.model = plain;
         self.api.reset_thread();
         self.fit_context();
-        emit(Ev::Model(id));
+        emit(Ev::Model(self.shown_model()));
         emit(Ev::Stats(self.stats()));
     }
 
     pub fn set_config(&mut self, c: Config, emit: Emit) {
         let key = std::mem::take(&mut self.api.cache_key);
         self.tctx.search_key = c.search_key.clone();
+        self.home = c.clone();
+        self.current = "default".into();
         self.api = Api::new(c);
         self.api.cache_key = key;
         self.ping_off = false;
@@ -788,7 +1081,13 @@ impl Agent {
                 c.keepalive_min = 0;
                 c
             });
-            let mut ex = Exec::new(self.tctx.clone(), self.cancel.clone(), self.auto.clone(), sub);
+            let mut ex = Exec::new(self.tctx.clone(), self.cancel.clone(), self.auto.clone(), sub, None);
+            (ex.who, ex.providers) = (self.who.clone(), self.providers.clone());
+            ex.parent = (!self.sub).then(|| self.api.cfg.clone());
+            if !self.sub {
+                ex.home = Some(self.home.clone());
+                ex.models = self.models.iter().map(|m| m.id.clone()).collect();
+            }
             let r = match self.call(emit, Some(&mut ex)) {
                 Ok(r) => r,
                 Err(e) => {
@@ -796,6 +1095,17 @@ impl Agent {
                     if e == INTERRUPTED {
                         self.interrupted = true;
                         return emit(Ev::Info("interrupted".into()));
+                    }
+                    // A subagent's model was rejected (listed but not served,
+                    // or made up): carry on with the parent's model.
+                    if model_rejected(&e) {
+                        if let Some(cfg) = self.fallback.take() {
+                            let note = format!("[atom: model {} failed ({}); this ran on {} instead]", self.api.cfg.model, e.chars().take(120).collect::<String>(), cfg.model);
+                            emit(Ev::Info(note.clone()));
+                            self.fell_back = Some(note);
+                            self.api = Api::new(cfg);
+                            continue;
+                        }
                     }
                     // Past the model's real window, which the provider didn't
                     // report: learn it, compact what fits and carry on.
@@ -819,8 +1129,17 @@ impl Agent {
                 return emit(Ev::Error("the model declined this request (refusal)".into()));
             }
             let calls: Vec<Value> = r.content.iter().filter(|b| b["type"] == "tool_use").cloned().collect();
-            if !r.content.is_empty() {
+            let replied = !r.content.is_empty();
+            if replied {
                 self.push("assistant", r.content);
+            }
+            // A forked task starts from this request as it was sent (so it hits
+            // the same cache); copied only when a fork is asked for.
+            if !self.sub && calls.iter().any(|c| (c["name"] == "task" || c["name"] == "agent") && c["input"]["fork"] == true) {
+                let n = self.msgs.len() - replied as usize;
+                let system = self.system.clone() + &self.mcp_note;
+                let (tools, msgs, model) = (self.tools.clone(), self.msgs[..n].to_vec(), self.api.cfg.model.clone());
+                ex.fork = Some(Arc::new(Snapshot { system, tools, msgs, mcp: self.mcp, model }));
             }
             match r.stop.as_str() {
                 "max_tokens" if calls.is_empty() => return emit(Ev::Info("stopped: hit max_tokens".into())),
@@ -872,6 +1191,8 @@ impl Agent {
                 let barrier = tools::barrier(name);
                 if barrier {
                     ex.pump(emit, true);
+                } else {
+                    ex.settle(c, emit);
                 }
                 ex.spawn(c, emit);
                 if barrier {
@@ -888,7 +1209,7 @@ impl Agent {
                             let n = fails.entry(format!("{}{}", c["name"], c["input"])).or_default();
                             *n += 1;
                             if *n >= 3 {
-                                out += "\n[This exact call has now failed 3 times. Change approach instead of retrying; if you're blocked, say so.]";
+                                out += "\n[atom: this exact call has now failed 3 times. Change approach instead of retrying; if you're blocked, say so.]";
                             }
                             tool_result(id, out, true)
                         }
@@ -914,6 +1235,7 @@ impl Agent {
             if let Some(b) = self.steered(emit) {
                 self.push("user", b);
             }
+            self.save();
             // Compact only at a complete tool round, never mid-round.
             if self.stats.ctx > self.api.cfg.compact_at && self.compact(emit) {
                 self.push("user", vec![text(CONTINUE.into())]);
@@ -1058,7 +1380,7 @@ fn clip(s: &str, n: usize) -> String {
 
 /// Notes atom itself adds to user messages; not the user's words.
 fn atom_note(t: &str) -> bool {
-    ["<summary>", "[The user interrupted", "[background job", "[This conversation was started in", "[contents of ", "Continue the task from where", "[atom:"]
+    ["<summary>", "<user-messages>", "<files>", "[The user interrupted", "[background job", "[background subagent", "[This conversation was started in", "[contents of ", "Continue the task from where", "[atom:"]
         .iter()
         .any(|p| t.starts_with(p))
 }
@@ -1145,6 +1467,12 @@ fn summary_message(head: &[Value], summary: &str, transcript: &Path, tail: bool,
     v
 }
 
+/// A session's scratchpad: in the temp dir (/tmp), per user and session.
+fn scratch_dir(session: &Path) -> PathBuf {
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    std::env::temp_dir().join(format!("atom-{user}")).join(session.file_name().unwrap_or_default())
+}
+
 fn text(s: String) -> Value {
     json!({"type": "text", "text": s})
 }
@@ -1162,6 +1490,41 @@ pub fn model_hint(m: &str, list: &[ModelInfo]) -> Option<String> {
         Some(x) => format!("model {m} isn't offered by this provider; did you mean {0}? (/model {0})", x.id),
         None => format!("model {m} isn't offered by this provider; pick one with /model"),
     })
+}
+
+/// The config that serves `model` for a subagent: the provider its prefix
+/// names, else the provider whose model list has it (the session may be on
+/// another provider right now), else the current one.
+pub fn resolve_model(model: &str, cur: &Config, home: Option<&Config>, providers: &[Provider], models: &[String]) -> Result<Config, String> {
+    let base = home.unwrap_or(cur);
+    let on = |p: &Provider, m: &str| -> Result<Config, String> {
+        let mut c = if p.name == "default" { base.clone() } else { config::for_provider(&base.raw, p).ok_or_else(|| format!("can't use provider {}", p.name))? };
+        c.model = m.to_string();
+        Ok(c)
+    };
+    if let (Some(p), rest) = providers::split(model, providers) {
+        return on(p, rest);
+    }
+    // Discovered ids: the default provider's plain, the others' as "name:id".
+    if models.iter().any(|m| m == model) {
+        let mut c = base.clone();
+        c.model = model.to_string();
+        return Ok(c);
+    }
+    if let Some(p) = providers.iter().find(|p| models.iter().any(|m| *m == format!("{}:{model}", p.name))) {
+        return on(p, model);
+    }
+    let mut c = cur.clone();
+    c.model = model.to_string();
+    Ok(c)
+}
+
+/// A provider error rejecting the model itself (unknown, not served).
+fn model_rejected(e: &str) -> bool {
+    let l = e.to_lowercase();
+    ["HTTP 400", "HTTP 403", "HTTP 404", "HTTP 422"].iter().any(|c| e.starts_with(c))
+        && l.contains("model")
+        && (e.starts_with("HTTP 404") || ["not found", "not available", "does not exist", "unknown", "invalid", "unsupported", "not supported", "no such", "not allowed", "no access"].iter().any(|p| l.contains(p)))
 }
 
 /// A provider error saying the request is longer than the model's window.
@@ -1235,10 +1598,13 @@ pub fn civil(days: i64) -> (i64, u32, u32) {
 
 /// Run one `task` to completion; returns its final message. Progress goes to
 /// `tail` as "N steps · Tool(arg)".
-fn subagent(cfg: Config, prompt: &str, ctx: Ctx, cancel: Arc<AtomicBool>, auto: Arc<AtomicBool>, tail: &dyn Fn(String)) -> (bool, String) {
-    let mut a = Agent::ephemeral(cfg, ctx.fork(), auto, cancel);
+fn subagent(cfg: Config, prompt: &str, ctx: Ctx, cancel: Arc<AtomicBool>, auto: Arc<AtomicBool>, fork: Option<&Snapshot>, parent: Option<Config>, tail: &dyn Fn(String)) -> (bool, String) {
+    // turn() appends the prompt to the forked history's last user message.
+    let prompt = if fork.is_some() { format!("{FORK}\n\n{prompt}") } else { prompt.to_string() };
+    let mut a = Agent::ephemeral(cfg, ctx.fork(), auto, cancel, fork);
+    a.fallback = parent.filter(|p| p.model != a.api.cfg.model || p.base_url != a.api.cfg.base_url);
     let (mut last, mut err, mut steps) = (String::new(), None, 0);
-    a.turn(prompt.to_string(), &mut |e| match e {
+    a.turn(prompt, &mut |e| match e {
         Ev::TextStart => last.clear(),
         Ev::Text(t) => last.push_str(&t),
         Ev::Tool { name, input, .. } => {
@@ -1253,7 +1619,7 @@ fn subagent(cfg: Config, prompt: &str, ctx: Ctx, cancel: Arc<AtomicBool>, auto: 
     match err {
         Some(e) if last.trim().is_empty() => (false, e),
         _ if last.trim().is_empty() => (false, format!("subagent returned no report{usage}")),
-        _ => (true, last.trim().to_string() + &usage),
+        _ => (true, last.trim().to_string() + &usage + &a.fell_back.map_or(String::new(), |n| format!("\n{n}"))),
     }
 }
 
@@ -1330,6 +1696,7 @@ mod tests {
             }
         });
         let cfg = Config {
+            raw: Value::Null,
             auth: crate::config::Auth::OpenAI,
             base_url: format!("http://127.0.0.1:{port}/v1"),
             api_key: "x".into(),
@@ -1360,7 +1727,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         let mut ctx = Ctx::new(d.clone());
         ctx.spill = d;
-        Agent::ephemeral(cfg, ctx, Arc::new(AtomicBool::new(true)), Arc::default())
+        Agent::ephemeral(cfg, ctx, Arc::new(AtomicBool::new(true)), Arc::default(), None)
     }
 
     #[test]
@@ -1485,6 +1852,272 @@ mod tests {
             assert_eq!(window_in(e), Some(w), "{e}");
         }
         assert!(!overflow("HTTP 429: rate limited"));
+    }
+
+    /// Tests with a main agent share the global background-work registry
+    /// (one can pick up another's finished report), so they run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A main agent (not a subagent): it has the `task` tool.
+    fn parent(cfg: Config, name: &str) -> Agent {
+        let mut a = agent(cfg, name);
+        a.sub = false;
+        a.push("user", vec![text("explore".into())]);
+        a
+    }
+
+    fn task_call(input: &str) -> String {
+        sse(json!({"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "task", "arguments": input}}]}), "tool_calls")
+    }
+
+    #[test]
+    fn task_report_returns_to_the_parent_over_openai() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (200, task_call("{\"prompt\":\"look around\"}")),
+            2 => (200, sse(json!({"content": "sub report"}), "stop")),
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        let mut a = parent(cfg, "task");
+        let mut errors = vec![];
+        a.run(&mut |e| {
+            if let Ev::Error(e) = e {
+                errors.push(e)
+            }
+        });
+        assert!(errors.is_empty(), "{errors:?}");
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 3);
+        assert!(b[1]["messages"].to_string().contains("look around"));
+        assert!(b[2]["messages"].to_string().contains("sub report"));
+    }
+
+    #[test]
+    fn fork_starts_from_the_parent_request() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (200, task_call("{\"prompt\":\"check the parser\",\"fork\":true}")),
+            2 => (200, sse(json!({"content": "fork report"}), "stop")),
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        let mut a = parent(cfg, "fork");
+        a.run(&mut |_| {});
+        let b = bodies.lock().unwrap();
+        let (p, f) = (b[0]["messages"].as_array().unwrap(), b[1]["messages"].as_array().unwrap());
+        // Same system, same tools, and the parent's messages up to its last user message.
+        assert_eq!(b[0]["tools"], b[1]["tools"]);
+        assert_eq!(f.len(), p.len());
+        assert_eq!(f[..p.len() - 1], p[..p.len() - 1]);
+        assert_eq!(f[0], p[0]);
+        // The last user message keeps the parent's text and gains the fork note and task.
+        let last = f[p.len() - 1].to_string();
+        assert!(last.contains("explore") && last.contains("[You are a fork of the main agent") && last.contains("check the parser"), "{last}");
+        assert!(b[2]["messages"].to_string().contains("fork report"));
+    }
+
+    #[test]
+    fn parallel_calls_keep_order_on_the_same_file() {
+        let edit = |id: &str, f: &str, o: &str, n: &str| json!({"index": 0, "id": id, "type": "function", "function": {"name": "edit", "arguments": json!({"path": f, "old_string": o, "new_string": n}).to_string()}});
+        let (cfg, _) = mock(move |n, _| match n {
+            // Two edits to f.txt (the second needs the first) and one to g.txt, in one step.
+            1 => (200, {
+                let calls = [edit("e1", "f.txt", "a", "b"), edit("e2", "g.txt", "x", "y"), edit("e3", "f.txt", "b", "c")];
+                let mut s = String::new();
+                for (k, mut c) in calls.into_iter().enumerate() {
+                    c["index"] = k.into();
+                    s += &format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"tool_calls": [c]}}]}));
+                }
+                s + &sse(json!({}), "tool_calls")
+            }),
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        let mut a = agent(cfg, "order");
+        fs::write(a.tctx.cwd.join("f.txt"), "a").unwrap();
+        fs::write(a.tctx.cwd.join("g.txt"), "x").unwrap();
+        a.push("user", vec![text("go".into())]);
+        a.run(&mut |_| {});
+        assert_eq!(fs::read_to_string(a.tctx.cwd.join("f.txt")).unwrap(), "c");
+        assert_eq!(fs::read_to_string(a.tctx.cwd.join("g.txt")).unwrap(), "y");
+        // Writes on different files don't clash; same file and commands do.
+        let (r, w, w2) = (Use::Read("/f".into()), Use::Write("/f".into()), Use::Write("/g".into()));
+        assert!(clash(&w, &r) && clash(&r, &w) && clash(&w, &Use::Opaque) && !clash(&w, &w2) && !clash(&r, &Use::Opaque));
+    }
+
+    #[test]
+    fn background_subagent_reports_wake_the_model() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, b| {
+            let all = b["messages"].to_string();
+            if n == 1 {
+                return (200, task_call("{\"prompt\":\"long research\",\"background\":true}"));
+            }
+            if all.contains("long research") && !all.contains("started in the background") {
+                return (200, sse(json!({"content": "bg report: found it"}), "stop"));
+            }
+            (200, sse(json!({"content": "ok"}), "stop"))
+        });
+        let mut a = parent(cfg, "bg");
+        a.run(&mut |_| {});
+        // The call returned at once; the report arrives on its own.
+        let t = std::time::Instant::now();
+        let reported = || AGENTS.lock().unwrap().iter().any(|a| a.report.is_some() && !a.reported);
+        while !reported() && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(news());
+        a.wake(&mut |_| {});
+        let last = bodies.lock().unwrap().last().unwrap()["messages"].to_string();
+        assert!(last.contains("[background subagent") && last.contains("bg report: found it"), "{last}");
+    }
+
+    /// A provider that answers with the gist of the last user message.
+    fn echo_provider() -> (Config, Bodies) {
+        mock(|_, b| {
+            let last = b["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap()["content"].to_string();
+            let gist: String = last.chars().filter(|c| c.is_alphanumeric() || *c == ' ').take(60).collect();
+            (200, sse(json!({"content": format!("report: {gist}")}), "stop"))
+        })
+    }
+
+    fn spawner(cfg: &Config, providers: Vec<Provider>) -> crate::team::Spawn {
+        let d = std::env::temp_dir().join(format!("atom-team-ctx-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let mut ctx = Ctx::new(d.clone());
+        ctx.spill = d;
+        crate::team::Spawn { cfg: cfg.clone(), ctx, auto: Arc::new(AtomicBool::new(true)), providers, fork: None, parent: Some(cfg.clone()), home: None, models: vec![] }
+    }
+
+    /// Collect main's news until `want` matches or time runs out.
+    fn main_hears(want: &dyn Fn(&str) -> bool) -> String {
+        let (mut all, t) = (String::new(), std::time::Instant::now());
+        while !want(&all) && t.elapsed() < Duration::from_secs(10) {
+            all += &crate::team::take_main().join("\n");
+            thread::sleep(Duration::from_millis(20));
+        }
+        all
+    }
+
+    #[test]
+    fn teams_message_vote_pause_and_survive_a_restart() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = echo_provider();
+        let dir = std::env::temp_dir().join(format!("atom-team-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        crate::team::attach(&dir);
+        let no = AtomicBool::new(false);
+        let act = |who: &str, i: Value| crate::team::act(who, &i, Some(spawner(&cfg, vec![])), &no);
+        assert!(act("main", json!({"action": "spawn", "name": "ann", "prompt": "audit parser"})).0);
+        assert!(act("main", json!({"action": "spawn", "name": "bob", "prompt": "write tests"})).0);
+        let got = main_hears(&|s| s.contains("agent ann reports") && s.contains("agent bob reports"));
+        assert!(got.contains("audit parser") && got.contains("write tests"), "{got}");
+        // Teammates can't spawn; they can message each other and main.
+        assert!(!act("ann", json!({"action": "spawn", "name": "x", "prompt": "y"})).0);
+        assert!(act("ann", json!({"action": "message", "to": "bob", "text": "check the lexer too"})).0);
+        let got = main_hears(&|s| s.contains("agent bob reports"));
+        assert!(got.contains("check the lexer too"), "{got}");
+        assert!(bodies.lock().unwrap().iter().any(|b| b["messages"].to_string().contains("[message from ann] check the lexer too")));
+        assert!(act("ann", json!({"action": "message", "to": "main", "text": "parser looks fine"})).0);
+        assert!(main_hears(&|s| s.contains("parser looks fine")).contains("[atom: message from ann]"));
+        // A vote: bob votes on ann's proposal, main gets the tally and decides.
+        let (_, out) = act("ann", json!({"action": "propose", "text": "switch to a table-driven lexer"}));
+        assert!(out.contains("proposal 1 sent to 1 voter"), "{out}");
+        assert!(act("bob", json!({"action": "vote", "id": 1, "approve": true, "text": "faster"})).0);
+        let got = main_hears(&|s| s.contains("tally"));
+        assert!(got.contains("proposal 1 tally: 1 for, 0 against") && got.contains("bob: for faster"), "{got}");
+        assert!(act("main", json!({"action": "decide", "id": 1, "accept": true, "text": "go ahead"})).0);
+        // Both hear the decision and report on it.
+        let got = main_hears(&|s| s.matches("main accepted proposal 1").count() >= 2);
+        assert!(got.matches("main accepted proposal 1").count() == 2, "{got}");
+        // Pause, resume, stop.
+        assert!(act("main", json!({"action": "pause", "name": "bob"})).0);
+        assert!(crate::team::list().contains("bob · m · paused"));
+        assert!(act("main", json!({"action": "resume", "name": "bob"})).0);
+        assert!(main_hears(&|s| s.contains("agent bob reports")).contains("resumed"));
+        assert!(act("main", json!({"action": "stop", "name": "bob"})).0);
+        thread::sleep(Duration::from_millis(100));
+        assert!(crate::team::list().contains("bob · m · stopped"));
+        // A restart: saved agents come back paused, main hears once, and they resume from disk.
+        assert!(act("main", json!({"action": "message", "to": "ann", "text": "keep going"})).0);
+        crate::team::attach(&dir);
+        let note = crate::team::take_main().join("\n");
+        assert!(crate::team::list().contains("ann · m · paused"), "{}", crate::team::list());
+        assert!(note.contains("agents from before the restart") || crate::team::list().contains("ann"), "{note}");
+        let before = bodies.lock().unwrap().len();
+        assert!(act("main", json!({"action": "resume", "name": "ann"})).0);
+        let got = main_hears(&|s| s.contains("agent ann reports"));
+        assert!(got.contains("agent ann reports"), "{got}");
+        let b = bodies.lock().unwrap();
+        // Its saved conversation came back with it.
+        assert!(b.len() > before && b.last().unwrap()["messages"].to_string().contains("audit parser"));
+        drop(b);
+        crate::team::attach(&std::env::temp_dir());
+    }
+
+    #[test]
+    fn team_agents_can_run_on_another_provider() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, main_bodies) = echo_provider();
+        let (other, other_bodies) = echo_provider();
+        cfg.raw = json!({"auth": "openai", "base_url": cfg.base_url, "api_key": "x", "model": "m"});
+        let p = Provider { name: "other".into(), auth: crate::config::Auth::OpenAI, base_url: other.base_url.clone(), api_key: "y".into(), source: "test".into(), env_var: None };
+        let dir = std::env::temp_dir().join(format!("atom-team2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        crate::team::attach(&dir);
+        let (ok, out) = crate::team::act("main", &json!({"action": "spawn", "name": "far", "prompt": "elsewhere", "model": "other:big-model"}), Some(spawner(&cfg, vec![p])), &AtomicBool::new(false));
+        assert!(ok && out.contains("other:big-model"), "{out}");
+        main_hears(&|s| s.contains("agent far reports"));
+        let b = other_bodies.lock().unwrap();
+        assert!(b.iter().any(|x| x["model"] == "big-model"), "the other provider got no request");
+        assert!(main_bodies.lock().unwrap().is_empty());
+        drop(b);
+        crate::team::attach(&std::env::temp_dir());
+    }
+
+    #[test]
+    fn a_rejected_subagent_model_falls_back_to_the_parents() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|_, b| {
+            if b["model"] == "paws/deepseek-v4.1-flash-1017" {
+                return (404, json!({"error": {"message": "model: paws/deepseek-v4.1-flash-1017 is not available on the backend"}}).to_string());
+            }
+            // The subagent's conversation starts with its task.
+            let sub = b["messages"][1]["content"].to_string().contains("look around");
+            if !sub && b["messages"].as_array().unwrap().len() <= 2 {
+                return (200, task_call("{\"prompt\":\"look around\",\"model\":\"paws/deepseek-v4.1-flash-1017\"}"));
+            }
+            (200, sse(json!({"content": "found it"}), "stop"))
+        });
+        let mut a = parent(cfg, "fallback");
+        a.run(&mut |_| {});
+        let b = bodies.lock().unwrap();
+        // Parent → task on the rejected model (404) → retried on the parent's → parent continues.
+        let models: Vec<&str> = b.iter().map(|x| x["model"].as_str().unwrap_or("")).collect();
+        assert_eq!(models, ["m", "paws/deepseek-v4.1-flash-1017", "m", "m"]);
+        let last = b.last().unwrap()["messages"].to_string();
+        assert!(last.contains("found it") && last.contains("failed") && last.contains("ran on m instead"), "{last}");
+    }
+
+    #[test]
+    fn subagent_models_run_where_they_are_listed() {
+        // The session is on the Claude login; paws/… is a model of the default (overspend-like) provider.
+        let (mut home, _) = mock(|_, _| (200, String::new()));
+        home.base_url = "https://proxy.example/v1".into();
+        home.raw = json!({"auth": "openai", "base_url": home.base_url, "api_key": "k", "model": "anthropic/claude-fable-5"});
+        let claude = Provider { name: "claude".into(), auth: crate::config::Auth::Claude, base_url: "https://api.anthropic.com".into(), api_key: String::new(), source: "test".into(), env_var: None };
+        let cur = crate::config::for_provider(&home.raw, &claude).unwrap();
+        let providers = vec![claude];
+        let models: Vec<String> = ["paws/deepseek-v4.1-flash-1017", "anthropic/claude-fable-5", "claude:claude-opus-5-5"].map(String::from).to_vec();
+        let r = |m: &str| resolve_model(m, &cur, Some(&home), &providers, &models).unwrap();
+        let c = r("paws/deepseek-v4.1-flash-1017");
+        assert_eq!((c.base_url.as_str(), c.model.as_str()), ("https://proxy.example/v1", "paws/deepseek-v4.1-flash-1017"));
+        assert_eq!(r("claude-opus-5-5").base_url, "https://api.anthropic.com");
+        assert_eq!(r("claude:claude-opus-5-5").model, "claude-opus-5-5");
+        // Unknown: the current provider (and the fallback catches a rejection).
+        assert_eq!(r("made-up").base_url, "https://api.anthropic.com");
+        assert!(model_rejected("HTTP 404: model: paws/deepseek-v4.1-flash-1017 (api.anthropic.com)"));
+        assert!(!model_rejected("HTTP 404: not found (example.com)"));
     }
 
     #[test]
