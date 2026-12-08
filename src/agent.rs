@@ -25,6 +25,12 @@ Explore in proportion to the task. Read what you need to change code safely, the
 
 Use the file tools, not the shell, for files: read (files, directories; a long file ends with an outline, so read just the ranges you need), grep to search contents, glob to find files, edit for changes (several at once with edits), write for new files. bash is for builds, tests, git and running programs; it has no terminal, and when a command waits for input the user is asked. Use python (a persistent session) for calculations, data work, parsing and quick experiments; patch for multi-file diffs; files to move, copy or delete. Long work can run in the background (bash background, task background) while you continue; its results come to you when it finishes, so don't poll with sleep. For work with several steps, keep a short todo list and update it as items finish. Delegate with task only for broad, independent work: fork: true when the subagent needs what you already know (it shares your context and cache), a fresh task for self-contained research. For larger work, run a team with the agent tool: spawn several agents in parallel (cheaper or other providers' models for routine parts), keep working while they run, message them, and use propose and vote when a decision benefits from several views; you decide.
 
+Work efficiently. Search (grep, glob) before reading, and read only the ranges you need. Trust tool results: a successful edit or write needs no re-read, and a check that passed needs no rerun. Verify with the narrowest command that proves the change (one test, not the whole suite, unless the change is broad). Stop as soon as the request is done.
+
+Stay on the request. Don't refactor, rename, reformat or “improve” code you weren't asked to touch, and don't chase unrelated problems: mention them in one line at the end instead. If the request turns out bigger or different than it looked, say so rather than quietly widening the work.
+
+When you hand work to agents or tasks, match the model to the work: a strong model for design, tricky bugs and review, a fast cheap one for searches, summaries and mechanical edits. Atom tells you which models are available; pass the name and it finds the provider.
+
 Match the existing style. Use edit for existing files, write for new ones. Check your change with the build or tests when that is cheap and relevant, and don't re-check what already passed. Don't stop while work you were asked for remains: diagnose errors and work through them. If something can't be finished, say what is missing and why.
 
 Deleting data, force-pushing and rewriting history are irreversible, so do them only when asked.
@@ -494,6 +500,11 @@ pub struct Agent {
     /// own model is rejected, and the note saying it fell back.
     pub fallback: Option<Config>,
     pub fell_back: Option<String>,
+    /// The model and model list last told to the model, so it hears again
+    /// only when they change.
+    told: Option<(String, usize)>,
+    /// The request being worked on, for reminders in long turns.
+    goal: String,
 }
 
 impl Agent {
@@ -530,6 +541,8 @@ impl Agent {
             persist: None,
             fallback: None,
             fell_back: None,
+            told: None,
+            goal: String::new(),
             origin: None,
         };
         a.tctx.search_key = search_key;
@@ -577,6 +590,8 @@ impl Agent {
             persist: None,
             fallback: None,
             fell_back: None,
+            told: None,
+            goal: String::new(),
             origin: None,
         }
     }
@@ -762,6 +777,10 @@ impl Agent {
         if role == "user" && !self.sub {
             // Announce finished background work so the model needn't poll.
             blocks.extend(finished_work());
+            // Which model it is and what it can orchestrate, when that changed.
+            if let Some(n) = self.awareness() {
+                blocks.push(text(n));
+            }
         }
         if role == "user" {
             if let Some(s) = self.summary.take() {
@@ -795,6 +814,7 @@ impl Agent {
         if !self.sub && !title.exists() {
             let _ = fs::write(title, prompt.lines().next().unwrap_or("").chars().take(80).collect::<String>());
         }
+        self.goal = prompt.chars().take(400).collect();
         let blocks = self.attach(prompt, emit);
         self.push("user", blocks);
         if !self.cancel.load(Relaxed) {
@@ -924,6 +944,7 @@ impl Agent {
             return None;
         }
         emit(Ev::Steered(t.clone()));
+        self.goal = format!("{} / then: {}", self.goal, t.chars().take(300).collect::<String>());
         Some(self.attach(t, emit))
     }
 
@@ -945,6 +966,45 @@ impl Agent {
     }
 
     /// The model as the user sees it: "provider:model" off the default provider.
+    /// "[atom: you are X via Y …]": the model, its provider and context, and
+    /// the models it can give agents and tasks, grouped by provider.
+    fn awareness(&mut self) -> Option<String> {
+        let key = (self.shown_model(), self.models.len());
+        if self.told.as_ref() == Some(&key) {
+            return None;
+        }
+        self.told = Some(key);
+        let host = |url: &str| url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("").to_string();
+        let name = |owner: &str| if owner == "default" { host(&self.home.base_url) } else { owner.to_string() };
+        let mut s = format!("[atom: you are {} via {}", self.api.cfg.model, name(&self.current));
+        if let Some(c) = self.models.iter().find(|m| m.id == self.shown_model()).and_then(|m| m.ctx) {
+            s += &format!(", context window {}k tokens", c / 1000);
+        }
+        s += &format!(", and the conversation is compacted at {}k", self.api.cfg.compact_at / 1000);
+        if !self.models.is_empty() {
+            let mut groups: Vec<(String, Vec<String>)> = vec![];
+            for m in &self.models {
+                let (o, bare) = (self.owner(&m.id), providers::split(&m.id, &self.providers).1.to_string());
+                match groups.iter_mut().find(|g| g.0 == o) {
+                    Some(g) => g.1.push(bare),
+                    None => groups.push((o, vec![bare])),
+                }
+            }
+            let mut left = 80;
+            let parts: Vec<String> = groups
+                .iter()
+                .map(|(o, ids)| {
+                    let shown: Vec<&str> = ids.iter().take(left).map(String::as_str).collect();
+                    left -= shown.len();
+                    let more = if ids.len() > shown.len() { format!(" (+{} more)", ids.len() - shown.len()) } else { String::new() };
+                    format!("{}: {}{more}", name(o), shown.join(", "))
+                })
+                .collect();
+            s += &format!(". Models you can give agents and tasks (model: \"name\"; atom finds the provider): {}", parts.join("; "));
+        }
+        Some(s + "]")
+    }
+
     fn shown_model(&self) -> String {
         if self.current == "default" {
             self.api.cfg.model.clone()
@@ -967,8 +1027,26 @@ impl Agent {
     /// on Anthropic is the newest.
     pub fn set_model(&mut self, m: String, emit: Emit) {
         let (target, _) = providers::split(&m, &self.providers);
-        let target = target.map_or("default", |p| p.name.as_str()).to_string();
-        let hit = self.models.iter().find(|x| x.id == m).or_else(|| self.models.iter().find(|x| x.id.contains(&m) && self.owner(&x.id) == target));
+        let bare = |id: &str| providers::split(id, &self.providers).1.to_string();
+        let hit = match target {
+            // "provider:model": that provider's list.
+            Some(p) => {
+                let p = p.name.clone();
+                self.models.iter().find(|x| x.id == m).or_else(|| self.models.iter().find(|x| x.id.contains(&m) && self.owner(&x.id) == p))
+            }
+            // A plain name: whichever provider lists it, the current one first, then the default.
+            None => {
+                let rank = |id: &str| {
+                    let o = self.owner(id);
+                    (o != self.current, o != "default")
+                };
+                self.models
+                    .iter()
+                    .filter(|x| bare(&x.id) == m)
+                    .min_by_key(|x| rank(&x.id))
+                    .or_else(|| self.models.iter().filter(|x| bare(&x.id).contains(&m)).min_by_key(|x| rank(&x.id)))
+            }
+        };
         let id = hit.map_or(m.clone(), |x| x.id.clone());
         let (_, plain) = providers::split(&id, &self.providers);
         let plain = plain.to_string();
@@ -1071,6 +1149,7 @@ impl Agent {
         // Identical failing calls in this turn, to break retry loops.
         let mut fails: std::collections::HashMap<String, u32> = Default::default();
         let mut overflowed = false;
+        let mut rounds = 0;
         self.sync_mcp(emit);
         loop {
             let sub = (!self.sub).then(|| {
@@ -1234,6 +1313,12 @@ impl Agent {
             // Joins the results, so the model reads it before its next step.
             if let Some(b) = self.steered(emit) {
                 self.push("user", b);
+            }
+            // Long turns drift: every 20 rounds, the request again, word for word.
+            rounds += 1;
+            if !self.sub && rounds % 20 == 0 && !self.goal.is_empty() {
+                let note = format!("[atom: {rounds} tool rounds into this turn. The request you're working on: «{}». Stay on it: don't widen the scope, and stop once it's done.]", self.goal);
+                self.push("user", vec![text(note)]);
             }
             self.save();
             // Compact only at a complete tool round, never mid-round.
@@ -1469,7 +1554,7 @@ fn summary_message(head: &[Value], summary: &str, transcript: &Path, tail: bool,
 
 /// A session's scratchpad: in the temp dir (/tmp), per user and session.
 fn scratch_dir(session: &Path) -> PathBuf {
-    let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "user".into());
     std::env::temp_dir().join(format!("atom-{user}")).join(session.file_name().unwrap_or_default())
 }
 
@@ -1560,10 +1645,11 @@ fn build_system(cwd: &Path, scratch: &Path) -> String {
         .and_then(|h| h.trim().strip_prefix("ref: refs/heads/").map(|b| format!(" · git branch {b}")))
         .unwrap_or_default();
     let mut s = format!(
-        "{SYSTEM}\n\nEnvironment: cwd {} · repo root {} · {} · {y}-{m:02}-{d:02}{git}",
+        "{SYSTEM}\n\nEnvironment: cwd {} · repo root {} · {} · commands run in {} · {y}-{m:02}-{d:02}{git}",
         cwd.display(),
         root.display(),
-        std::env::consts::OS
+        std::env::consts::OS,
+        tools::shell().2
     );
     s += &format!(
         "\nScratchpad: {} (also $ATOM_SCRATCH in bash), your own directory for temporary files, notes and throwaway scripts; keep those out of the project. Long or backgrounded command output is logged there.",
@@ -2118,6 +2204,67 @@ mod tests {
         assert_eq!(r("made-up").base_url, "https://api.anthropic.com");
         assert!(model_rejected("HTTP 404: model: paws/deepseek-v4.1-flash-1017 (api.anthropic.com)"));
         assert!(!model_rejected("HTTP 404: not found (example.com)"));
+    }
+
+    #[test]
+    fn plain_model_names_find_their_provider() {
+        let (cfg, _) = mock(|_, _| (200, String::new()));
+        let mut a = agent(cfg, "names");
+        a.home.raw = json!({"auth": "openai", "base_url": a.home.base_url, "api_key": "k", "model": "m"});
+        a.providers = vec![Provider { name: "claude".into(), auth: crate::config::Auth::Claude, base_url: "https://api.anthropic.com".into(), api_key: String::new(), source: "test".into(), env_var: None }];
+        a.models = ["paws/deepseek-v4.1-flash-1017", "claude:claude-opus-5-5", "claude:claude-haiku-5-5"].map(|id| ModelInfo { id: id.into(), ctx: None }).to_vec();
+        let on = |a: &Agent| (a.current.clone(), a.api.cfg.model.clone());
+        a.set_model("claude-opus-5-5".into(), &mut |_| {});
+        assert_eq!(on(&a), ("claude".into(), "claude-opus-5-5".into()));
+        a.set_model("paws/deepseek-v4.1-flash-1017".into(), &mut |_| {});
+        assert_eq!(on(&a), ("default".into(), "paws/deepseek-v4.1-flash-1017".into()));
+        a.set_model("haiku".into(), &mut |_| {});
+        assert_eq!(on(&a), ("claude".into(), "claude-haiku-5-5".into()));
+        assert_eq!(a.api.cfg.base_url, "https://api.anthropic.com");
+    }
+
+    #[test]
+    fn the_model_knows_itself_and_what_it_can_orchestrate() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, _) = mock(|_, _| (200, String::new()));
+        let mut a = agent(cfg, "aware");
+        a.sub = false;
+        a.home.raw = json!({"auth": "openai", "base_url": a.home.base_url, "api_key": "k", "model": "m"});
+        a.providers = vec![Provider { name: "claude".into(), auth: crate::config::Auth::Claude, base_url: "https://api.anthropic.com".into(), api_key: String::new(), source: "test".into(), env_var: None }];
+        a.models = [("m", Some(200_000)), ("paws/deepseek", None), ("claude:claude-opus-5-5", None)].map(|(id, ctx)| ModelInfo { id: id.into(), ctx }).to_vec();
+        let last = |a: &Agent| a.msgs.last().unwrap()["content"].to_string();
+        a.push("user", vec![text("hi".into())]);
+        let first = last(&a);
+        assert!(first.contains("you are m via 127.0.0.1") && first.contains("context window 200k"), "{first}");
+        assert!(first.contains("paws/deepseek") && first.contains("claude: claude-opus-5-5"), "{first}");
+        // Not repeated while nothing changed…
+        a.push("assistant", vec![text("hello".into())]);
+        a.push("user", vec![text("again".into())]);
+        assert!(!last(&a).contains("you are"));
+        // …but told again after a switch.
+        a.set_model("claude-opus-5-5".into(), &mut |_| {});
+        a.push("assistant", vec![text("ok".into())]);
+        a.push("user", vec![text("go".into())]);
+        assert!(last(&a).contains("you are claude-opus-5-5 via claude"), "{}", last(&a));
+    }
+
+    #[test]
+    fn long_turns_get_the_request_again() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| {
+            if n <= 21 {
+                let call = json!({"index": 0, "id": format!("c{n}"), "type": "function", "function": {"name": "glob", "arguments": "{\"pattern\":\"*.none\"}"}});
+                return (200, sse(json!({"tool_calls": [call]}), "tool_calls"));
+            }
+            (200, sse(json!({"content": "done"}), "stop"))
+        });
+        let mut a = agent(cfg, "drift");
+        a.sub = false;
+        a.turn("rename the config loader".into(), &mut |_| {});
+        let b = bodies.lock().unwrap();
+        let reminded: Vec<usize> = b.iter().enumerate().filter(|(_, x)| x["messages"].to_string().contains("20 tool rounds into this turn")).map(|(i, _)| i).collect();
+        assert_eq!(reminded.first(), Some(&20), "the 21st request carries the reminder");
+        assert!(b[20]["messages"].to_string().contains("«rename the config loader»"));
     }
 
     #[test]

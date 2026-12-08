@@ -22,7 +22,7 @@ pub struct Provider {
 }
 
 /// Known endpoints by provider name.
-const ENDPOINTS: [(&str, Auth, &str); 16] = [
+pub const ENDPOINTS: [(&str, Auth, &str); 16] = [
     ("anthropic", Auth::Anthropic, "https://api.anthropic.com"),
     ("openai", Auth::OpenAI, "https://api.openai.com/v1"),
     ("openrouter", Auth::OpenAI, "https://openrouter.ai/api/v1"),
@@ -76,10 +76,41 @@ pub fn from_config(cfg: &Config) -> Provider {
     }
 }
 
-/// Atom's config first, then everything `discover` finds.
+/// Atom's config first (its default, then its `providers`), then everything
+/// `discover` finds; one per name.
 pub fn all(cfg: &Config) -> Vec<Provider> {
     let mut v = vec![from_config(cfg)];
-    v.extend(discover(&crate::config::home(), &|k| std::env::var(k).ok()));
+    v.extend(configured(&cfg.raw, &|k| std::env::var(k).ok()));
+    for p in discover(&crate::config::home(), &|k| std::env::var(k).ok()) {
+        if !v.iter().any(|x| x.name == p.name) {
+            v.push(p);
+        }
+    }
+    v
+}
+
+/// The extra providers in config.json: "providers": {"name": {"auth",
+/// "base_url", "api_key"}}, keys as "$ENV_VAR" or literal.
+pub fn configured(raw: &Value, env: &dyn Fn(&str) -> Option<String>) -> Vec<Provider> {
+    let mut v = vec![];
+    for (name, p) in raw["providers"].as_object().into_iter().flatten() {
+        let auth = match p["auth"].as_str().unwrap_or("openai") {
+            "claude" => Auth::Claude,
+            "anthropic" => Auth::Anthropic,
+            _ => Auth::OpenAI,
+        };
+        let key = p["api_key"].as_str().unwrap_or("");
+        let (api_key, env_var) = match key.strip_prefix('$') {
+            Some(var) => (env(var).unwrap_or_default(), Some(var.to_string())),
+            None => (key.to_string(), None),
+        };
+        let base_url = match (auth, p["base_url"].as_str()) {
+            (Auth::Claude, _) | (_, None) if auth != Auth::OpenAI => "https://api.anthropic.com".to_string(),
+            (_, Some(b)) => b.trim_end_matches('/').to_string(),
+            _ => continue,
+        };
+        v.push(Provider { name: name.clone(), auth, base_url, api_key, source: "config.json".into(), env_var });
+    }
     v
 }
 
@@ -90,7 +121,7 @@ pub fn discover(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<Provid
 
 fn gather(home: &Path, env: &dyn Fn(&str) -> Option<String>, probe: bool) -> Vec<Provider> {
     let mut v = vec![];
-    if home.join(".claude/.credentials.json").exists() {
+    if crate::config::claude_login_exists(home) {
         v.push(Provider {
             name: "claude".into(),
             auth: Auth::Claude,
@@ -288,6 +319,21 @@ pub fn owner<'a>(id: &'a str, known: &'a [Provider]) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_providers_in_config() {
+        let raw = serde_json::json!({"providers": {
+            "overspend1": {"auth": "openai", "base_url": "https://api.overspend1.xyz/v1/", "api_key": "$OVER_KEY"},
+            "claude": {"auth": "claude"},
+            "broken": {"auth": "openai"}
+        }});
+        let env = |k: &str| (k == "OVER_KEY").then(|| "secret".to_string());
+        let mut v = configured(&raw, &env);
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        let got: Vec<(&str, &str, &str)> = v.iter().map(|p| (p.name.as_str(), p.base_url.as_str(), p.api_key.as_str())).collect();
+        assert_eq!(got, [("claude", "https://api.anthropic.com", ""), ("overspend1", "https://api.overspend1.xyz/v1", "secret")]);
+        assert_eq!(v[1].env_var.as_deref(), Some("OVER_KEY"));
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
 

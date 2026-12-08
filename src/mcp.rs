@@ -592,6 +592,7 @@ mod tests {
     /// A stdio server written in shell: answers initialize, tools/list and
     /// tools/call, and asks atom for its roots once.
     #[test]
+    #[cfg(unix)]
     fn stdio_round_trip() {
         let script = r#"
 while IFS= read -r l; do

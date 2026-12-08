@@ -79,23 +79,22 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn xdg(var: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(var)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home().join(fallback))
-        .join("atom")
+/// $XDG_* when set; else Windows' %APPDATA% / %LOCALAPPDATA%, or ~/.config
+/// and ~/.local/share elsewhere (macOS included, like most CLI tools).
+fn xdg(var: &str, windows: &str, fallback: &str) -> PathBuf {
+    let env = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
+    env(var).or_else(|| if cfg!(windows) { env(windows) } else { None }).unwrap_or_else(|| home().join(fallback)).join("atom")
 }
 
 pub fn config_dir() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", ".config")
+    xdg("XDG_CONFIG_HOME", "APPDATA", ".config")
 }
 
 pub fn data_dir() -> PathBuf {
-    xdg("XDG_DATA_HOME", ".local/share")
+    xdg("XDG_DATA_HOME", "LOCALAPPDATA", ".local/share")
 }
 
 pub fn now_ms() -> u64 {
@@ -194,12 +193,6 @@ fn or(s: String, d: &str) -> String {
 }
 
 /// (label, wire format, base url; empty = ask)
-const PRESETS: [(&str, &str, &str); 4] = [
-    ("Claude Code subscription (~/.claude/.credentials.json)", "claude", ""),
-    ("Anthropic API key", "anthropic", "https://api.anthropic.com"),
-    ("OpenAI", "openai", "https://api.openai.com/v1"),
-    ("OpenRouter", "openai", "https://openrouter.ai/api/v1"),
-];
 /// Numbered pick from discovered models; a number, a name, or part of a name.
 fn pick_model(list: &[ModelInfo], default: &str) -> Res<String> {
     if list.is_empty() {
@@ -221,79 +214,199 @@ fn pick_model(list: &[ModelInfo], default: &str) -> Res<String> {
     Ok(list.iter().find(|m| m.id == a).or_else(|| list.iter().find(|m| m.id.contains(&a))).map_or(a, |m| m.id.clone()))
 }
 
+/// `atom login`: pick a provider (found on this machine, a known service or
+/// any endpoint), check it by listing its models, then make it the default or
+/// add it next to the current one. The rest of config.json is kept.
 pub fn login() -> Res<()> {
-    // (label, wire format, base url, saved key; None = ask)
+    let path = config_dir().join("config.json");
+    let mut cfg: Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let host = |b: &str| b.split("://").nth(1).unwrap_or(b).split('/').next().unwrap_or(b).to_string();
+    let has_default = cfg["auth"].is_string();
+    println!("atom login\n");
+    if has_default {
+        let via = if cfg["auth"] == "claude" { "Claude Code login".into() } else { host(cfg["base_url"].as_str().unwrap_or("")) };
+        println!("current: {} via {via}", cfg["model"].as_str().unwrap_or("?"));
+        if let Some(ps) = cfg["providers"].as_object().filter(|p| !p.is_empty()) {
+            println!("also: {}", ps.keys().cloned().collect::<Vec<_>>().join(", "));
+        }
+        println!();
+    }
+    // (label, provider name, wire format, base url, key; None = ask)
+    type Opt = (String, String, &'static str, String, Option<String>);
+    let mut opts: Vec<Opt> = vec![];
     let found = crate::providers::discover(&home(), &|k| std::env::var(k).ok());
-    let mut opts: Vec<(String, &str, String, Option<String>)> = found
-        .into_iter()
-        .map(|p| {
-            let key = p.env_var.as_ref().map_or(p.api_key.clone(), |v| format!("${v}"));
-            (format!("{} ({})", p.name, p.source), p.auth.name(), p.base_url, Some(key))
-        })
-        .collect();
-    opts.extend(PRESETS.iter().map(|&(l, a, b)| (l.to_string(), a, b.to_string(), None)));
-    opts.push(("other OpenAI-compatible endpoint".into(), "openai", String::new(), None));
-    opts.push(("other Anthropic-compatible endpoint".into(), "anthropic", String::new(), None));
-    println!("atom login");
-    for (i, (label, _, _, _)) in opts.iter().enumerate() {
-        println!("  {}) {label}", i + 1);
+    if !found.is_empty() {
+        println!("found on this machine:");
     }
-    let c = or(ask("choice [1]: ")?, "1");
-    let (_, auth, base, saved) = c.parse::<usize>().ok().and_then(|n| opts.get(n.wrapping_sub(1))).ok_or("invalid choice")?.clone();
-    if auth == "claude" && !claude_creds().exists() {
-        return Err("~/.claude/.credentials.json not found; log in with `claude` first".into());
+    for p in found {
+        let key = p.env_var.as_ref().map_or(p.api_key.clone(), |v| format!("${v}"));
+        opts.push((format!("{} · {}", p.name, p.source), p.name, p.auth.name(), p.base_url, Some(key)));
+        println!("  {:>2}) {}", opts.len(), opts.last().unwrap().0);
     }
-    let local = base.starts_with("http://localhost");
-    let mut v = json!({"auth": auth});
+    println!("services:");
+    for &(name, auth, base) in crate::providers::ENDPOINTS.iter() {
+        if opts.iter().any(|o| o.1 == name) {
+            continue;
+        }
+        opts.push((format!("{name} · {}", host(base)), name.into(), auth.name(), base.into(), None));
+        println!("  {:>2}) {}", opts.len(), opts.last().unwrap().0);
+    }
+    println!("other:");
+    for (label, auth) in [("OpenAI-compatible endpoint (any URL)", "openai"), ("Anthropic-compatible endpoint (any URL)", "anthropic")] {
+        opts.push((label.into(), String::new(), auth, String::new(), None));
+        println!("  {:>2}) {label}", opts.len());
+    }
+    let (_, mut name, auth, base, saved) = ask("\nchoice: ")?.parse::<usize>().ok().and_then(|n| opts.get(n.wrapping_sub(1))).ok_or("invalid choice")?.clone();
+    if auth == "claude" && !claude_login_exists(&home()) {
+        return Err("Claude Code isn't logged in on this machine; run `claude` first".into());
+    }
+    let mut p = json!({"auth": auth});
     if auth != "claude" {
         let base = if base.is_empty() { ask("base url: ")? } else { base };
         if base.is_empty() {
             return Err("base url is required".into());
         }
+        let local = ["localhost", "127.0.0.1"].iter().any(|h| base.contains(h));
         let key = match saved {
             Some(k) => k,
             None if local => String::new(),
-            None => ask("api key (or $ENV_VAR, empty for none): ")?,
+            None => ask("api key (or $ENV_VAR to read it from the environment): ")?,
         };
-        v["base_url"] = base.into();
-        v["api_key"] = key.into();
+        if name.is_empty() {
+            name = short_name(&host(&base));
+        }
+        p["base_url"] = base.trim_end_matches('/').into();
+        p["api_key"] = key.into();
     }
-    // Discover models (and their context windows) with the new credentials.
-    let mut api = crate::api::Api::new(parse(&v).ok_or("invalid settings")?);
-    let list = api.models().unwrap_or_else(|e| {
-        println!("(couldn't list models: {e})");
-        vec![]
-    });
+    // Check the credentials: list the models (and their context windows).
+    let mut api = crate::api::Api::new(parse(&p).ok_or("invalid settings")?);
+    let list = match api.models() {
+        Ok(l) => {
+            println!("✓ {} models", l.len());
+            l
+        }
+        Err(e) => {
+            println!("couldn't list models ({e}); saving anyway");
+            vec![]
+        }
+    };
+    let as_default = !has_default || {
+        let a = or(ask(&format!("make {name} the default, or add it next to the current one? [d/A] "))?, "a");
+        a.starts_with(['d', 'D'])
+    };
+    if !as_default {
+        let n = or(ask(&format!("name [{name}]: "))?, &name);
+        cfg["providers"][n.as_str()] = p;
+        save_config(&path, &cfg)?;
+        println!("added {n}; its models are in /model (as plain names, or {n}:model)");
+        return Ok(());
+    }
     let model = pick_model(&list, if auth == "openai" { "" } else { DEFAULT_MODEL })?;
     let ctx = list.iter().find(|m| m.id == model).and_then(|m| m.ctx).or_else(|| api.local_ctx(&model));
-    let official = auth == "claude" || v["base_url"].as_str().is_some_and(|b| b.contains("api.anthropic.com"));
+    let official = auth == "claude" || p["base_url"].as_str().is_some_and(|b| b.contains("api.anthropic.com"));
+    // The old default stays usable as an extra provider.
+    if has_default && (cfg["auth"] != p["auth"] || cfg["base_url"] != p["base_url"]) {
+        {
+            let old_name = if cfg["auth"] == "claude" { "claude".to_string() } else { short_name(&host(cfg["base_url"].as_str().unwrap_or(""))) };
+            let keep = or(ask(&format!("keep the current default as provider {old_name}? [Y/n] "))?, "y");
+            if keep.starts_with(['y', 'Y']) {
+                let mut old = json!({"auth": cfg["auth"]});
+                for k in ["base_url", "api_key"] {
+                    if !cfg[k].is_null() {
+                        old[k] = cfg[k].clone();
+                    }
+                }
+                cfg["providers"][old_name.as_str()] = old;
+            }
+        }
+    }
+    let o = cfg.as_object_mut().ok_or("config.json isn't an object")?;
+    for k in ["auth", "base_url", "api_key", "model", "context_window", "compact_at"] {
+        o.remove(k);
+    }
+    for (k, v) in p.as_object().into_iter().flatten() {
+        o.insert(k.clone(), v.clone());
+    }
+    o.insert("model".into(), model.into());
     if ctx.is_none() && !official {
         let w = or(ask("context window in tokens [128000]: ")?, "128000");
-        v["context_window"] = w.parse::<u64>().map_err(|_| "context window must be a number")?.into();
+        o.insert("context_window".into(), w.parse::<u64>().map_err(|_| "context window must be a number")?.into());
     }
-    v["model"] = model.into();
-    let dir = config_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("config.json");
-    write_private(&path, &serde_json::to_string_pretty(&v).unwrap_or_default())?;
+    if let Some(ps) = o.get_mut("providers").and_then(Value::as_object_mut) {
+        ps.remove(&name);
+    }
+    save_config(&path, &cfg)?;
     println!("saved {}", path.display());
     Ok(())
 }
 
+/// A provider name from a host: "api.overspend1.xyz" → "overspend1",
+/// "localhost:1234" or an IP → "local".
+fn short_name(host: &str) -> String {
+    let h = host.split(':').next().unwrap_or(host);
+    if h == "localhost" || h.parse::<std::net::IpAddr>().is_ok() {
+        return "local".into();
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    parts.get(parts.len().saturating_sub(2)).filter(|p| !p.is_empty()).unwrap_or(&"custom").to_string()
+}
+
+fn save_config(path: &Path, v: &Value) -> Res<()> {
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    write_private(path, &serde_json::to_string_pretty(v).unwrap_or_default())
+}
+
 fn write_private(path: &std::path::Path, s: &str) -> Res<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
         .and_then(|mut f| f.write_all(s.as_bytes()))
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn claude_creds() -> PathBuf {
     home().join(".claude/.credentials.json")
+}
+
+/// Where Claude Code keeps its login on macOS.
+const KEYCHAIN: &str = "Claude Code-credentials";
+
+fn keychain(args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new("security").args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Claude Code's credentials: a file on Linux and Windows, the login
+/// keychain on macOS (or a file there too, with older versions).
+fn read_claude_creds() -> Res<String> {
+    let path = claude_creds();
+    match fs::read_to_string(&path) {
+        Ok(s) => Ok(s),
+        Err(e) if cfg!(target_os = "macos") => keychain(&["find-generic-password", "-s", KEYCHAIN, "-w"]).ok_or_else(|| format!("{}: {e}, and no \"{KEYCHAIN}\" keychain item", path.display())),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Rotated tokens go back where Claude Code reads them, so it stays logged in.
+fn write_claude_creds(s: &str) -> Res<()> {
+    let path = claude_creds();
+    if path.exists() || !cfg!(target_os = "macos") {
+        return write_private(&path, s);
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    keychain(&["add-generic-password", "-U", "-s", KEYCHAIN, "-a", &user, "-w", s]).map(|_| ()).ok_or_else(|| "couldn't update the keychain".into())
+}
+
+/// Claude Code is logged in on this machine.
+pub fn claude_login_exists(home: &Path) -> bool {
+    home.join(".claude/.credentials.json").exists() || (cfg!(target_os = "macos") && keychain(&["find-generic-password", "-s", KEYCHAIN]).is_some())
 }
 
 /// Current Claude Code OAuth access token; re-reads the credentials file and
@@ -305,9 +418,8 @@ pub fn claude_token(cache: &mut Option<(String, u64)>) -> Res<String> {
             return Ok(t.clone());
         }
     }
-    let path = claude_creds();
-    let raw = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut v: Value = serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw = read_claude_creds()?;
+    let mut v: Value = serde_json::from_str(&raw).map_err(|e| format!("Claude credentials: {e}"))?;
     let o = &v["claudeAiOauth"];
     let tok = o["accessToken"].as_str().ok_or("no claudeAiOauth.accessToken in credentials")?.to_string();
     let exp = o["expiresAt"].as_u64().unwrap_or(0);
@@ -335,7 +447,7 @@ pub fn claude_token(cache: &mut Option<(String, u64)>) -> Res<String> {
         if let Some(r) = j["refresh_token"].as_str() {
             o.insert("refreshToken".into(), r.into());
         }
-        write_private(&path, &v.to_string())?;
+        write_claude_creds(&v.to_string())?;
         *cache = Some((at.clone(), exp));
         return Ok(at);
     }

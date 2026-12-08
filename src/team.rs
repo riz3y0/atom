@@ -111,9 +111,9 @@ pub const MATE: &str = "You are teammate {name} in a team led by the main agent.
 pub fn def() -> Value {
     json!({
         "name": "agent",
-        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}. wait {seconds?}: until a message or report arrives. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome.",
+        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}. wait {seconds?}: until a message or report arrives. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
         "input_schema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["spawn", "message", "status", "wait", "pause", "resume", "stop", "propose", "vote", "decide"]},
+            "action": {"type": "string", "enum": ["spawn", "message", "status", "wait", "pause", "resume", "stop", "propose", "vote", "decide", "models"]},
             "name": {"type": "string"}, "prompt": {"type": "string"}, "model": {"type": "string"}, "fork": {"type": "boolean"},
             "to": {"type": "string"}, "text": {"type": "string"}, "id": {"type": "integer"},
             "approve": {"type": "boolean"}, "accept": {"type": "boolean"}, "seconds": {"type": "integer"}
@@ -151,6 +151,10 @@ pub fn act(who: &str, i: &Value, spawn: Option<Spawn>, cancel: &AtomicBool) -> (
         "vote" => vote(who, i["id"].as_u64().unwrap_or(0) as usize, i["approve"] == true, &s("text")),
         "decide" if main => decide(i["id"].as_u64().unwrap_or(0) as usize, i["accept"] == true, &s("text")),
         "decide" => Err("only the main agent decides proposals".into()),
+        "models" => match spawn {
+            Some(sp) if !sp.models.is_empty() => Ok(models_by_provider(&sp)),
+            _ => Err("the model list isn't available here (it loads in the background; try again shortly)".into()),
+        },
         a => Err(format!("unknown action `{a}`")),
     };
     CHANGED.notify_all();
@@ -158,6 +162,20 @@ pub fn act(who: &str, i: &Value, spawn: Option<Spawn>, cancel: &AtomicBool) -> (
         Ok(s) => (true, s),
         Err(e) => (false, e),
     }
+}
+
+/// Every discovered model, grouped by provider (the default's are plain ids).
+fn models_by_provider(sp: &Spawn) -> String {
+    let mut groups: Vec<(String, Vec<String>)> = vec![];
+    for id in &sp.models {
+        let (p, bare) = crate::providers::split(id, &sp.providers);
+        let o = p.map_or("default".to_string(), |p| p.name.clone());
+        match groups.iter_mut().find(|g| g.0 == o) {
+            Some(g) => g.1.push(bare.to_string()),
+            None => groups.push((o, vec![bare.to_string()])),
+        }
+    }
+    groups.iter().map(|(o, ids)| format!("{o} ({}): {}", ids.len(), ids.join(", "))).collect::<Vec<_>>().join("\n")
 }
 
 fn find<'a>(t: &'a mut Team, name: &str) -> Option<&'a mut Mate> {

@@ -156,21 +156,18 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
 fn enter() -> Res<()> {
     terminal::enable_raw_mode().map_err(|e| format!("raw mode: {e}"))?;
     let mut o = std::io::stdout();
-    // Terminals without the keyboard protocol ignore the request.
-    let _ = queue!(
-        o,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        EnableMouseCapture,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    );
+    let _ = queue!(o, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture);
+    // Separately: terminals without the keyboard protocol (and the classic
+    // Windows console) refuse it, which mustn't stop the rest.
+    let _ = queue!(o, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
     let _ = o.flush();
     Ok(())
 }
 
 fn leave() {
     let mut o = std::io::stdout();
-    let _ = queue!(o, PopKeyboardEnhancementFlags, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show);
+    let _ = queue!(o, PopKeyboardEnhancementFlags);
+    let _ = queue!(o, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show);
     let _ = o.flush();
     let _ = terminal::disable_raw_mode();
 }
@@ -460,6 +457,9 @@ impl Ui {
     /// Save a clipboard image and put its path in the input; it's attached
     /// when the prompt is sent.
     fn paste_image(&mut self) {
+        let grab_raw = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+        };
         let grab = |cmd: &str, args: &[&str]| {
             std::process::Command::new(cmd)
                 .args(args)
@@ -469,8 +469,20 @@ impl Ui {
                 .filter(|o| o.status.success() && crate::media::sniff(&o.stdout).is_some())
                 .map(|o| o.stdout)
         };
-        let img = grab("wl-paste", &["--no-newline", "--type", "image/png"])
-            .or_else(|| grab("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]));
+        let img = if cfg!(target_os = "macos") {
+            // AppleScript hands the PNG over as «data PNGf<hex>».
+            grab_raw("osascript", &["-e", "the clipboard as «class PNGf»"]).and_then(|o| {
+                let s = String::from_utf8_lossy(&o);
+                let hex = s.trim().strip_prefix("«data PNGf")?.strip_suffix('»')?.to_string();
+                (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()
+            })
+        } else if cfg!(windows) {
+            let ps = "Add-Type -AssemblyName System.Windows.Forms; $i = [Windows.Forms.Clipboard]::GetImage(); if ($i) { $m = New-Object IO.MemoryStream; $i.Save($m, [Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($m.ToArray()) }";
+            grab_raw("powershell", &["-NoProfile", "-STA", "-Command", ps]).and_then(|o| crate::media::unbase64(String::from_utf8_lossy(&o).trim()))
+        } else {
+            grab("wl-paste", &["--no-newline", "--type", "image/png"]).or_else(|| grab("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]))
+        }
+        .filter(|b| crate::media::sniff(b).is_some());
         let Some(img) = img else {
             return self.note("no image in the clipboard (paste text with your terminal's paste key)");
         };
@@ -723,21 +735,35 @@ impl Ui {
         let s: String = self.input.iter().collect();
         let entry = |label: String, desc: String, run| Entry { label, desc, run };
         if let Some(q) = s.strip_prefix("/model ").map(str::trim) {
-            // Grouped by provider, the current one first.
-            let cur = providers::owner(&self.o.model, &self.providers);
-            let mut list: Vec<&(String, Option<u64>)> = self.models.iter().filter(|(id, _)| id.contains(q)).collect();
-            list.sort_by_key(|(id, _)| {
-                let o = providers::owner(id, &self.providers);
-                (o != cur, o.to_string())
-            });
+            // One list across providers: plain names, the provider shown beside
+            // each; picking a name finds its provider. A name two providers
+            // offer keeps its prefix on the non-default one, to tell them apart.
+            let q = q.to_lowercase();
+            let bare = |id: &str| providers::split(id, &self.providers).1.to_string();
+            let home = self.cfg.as_ref().map(|c| c.base_url.split("://").nth(1).unwrap_or(&c.base_url).split('/').next().unwrap_or("").to_string());
+            let mut list: Vec<(String, &str, Option<u64>, bool)> = self
+                .models
+                .iter()
+                .filter(|(id, _)| id.to_lowercase().contains(&q))
+                .map(|(id, ctx)| {
+                    let owner = providers::owner(id, &self.providers);
+                    let b = bare(id);
+                    let dup = owner != "default" && self.models.iter().any(|(o, _)| o != id && bare(o) == b);
+                    (if dup { id.clone() } else { b }, owner, *ctx, *id == self.o.model)
+                })
+                .collect();
+            list.sort_by(|a, b| (!a.3, a.0.to_lowercase()).cmp(&(!b.3, b.0.to_lowercase())));
             let mut m: Vec<Entry> = list
                 .into_iter()
-                .map(|(id, ctx)| {
-                    let mut d = ctx.map_or(String::new(), |c| format!("{} context", k(c)));
-                    if *id == self.o.model {
-                        d += if d.is_empty() { "current" } else { " · current" };
+                .map(|(name, owner, ctx, cur)| {
+                    let mut d = if owner == "default" { home.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| "default".into()) } else { owner.to_string() };
+                    if let Some(c) = ctx {
+                        d += &format!(" · {} context", k(c));
                     }
-                    entry(format!("/model {id}"), d, true)
+                    if cur {
+                        d += " · current";
+                    }
+                    entry(format!("/model {name}"), d, true)
                 })
                 .collect();
             m.sort_by_key(|e| e.label != format!("/model {q}"));

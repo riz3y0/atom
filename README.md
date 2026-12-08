@@ -21,11 +21,19 @@ atom login        # pick a provider
 atom              # start
 ```
 
-Needs a Rust toolchain with edition 2024. Optional: `rg` (ripgrep) for faster search, `python3` for the python tool, `sqlite3` for OpenCode sessions, `pkexec` for `sudo` in commands.
+Runs on Linux, macOS and Windows; CI builds and tests all three and keeps the binaries as artifacts. Needs a Rust toolchain with edition 2024. Optional: `rg` (ripgrep) for faster search (atom has a built-in fallback), Python 3 for the python tool, `sqlite3` for OpenCode sessions.
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Commands run in | bash | bash | Git Bash if installed, else PowerShell |
+| `sudo` in commands | pkexec password window | macOS password dialog | – |
+| Spotting input prompts | exact (via `/proc`) | from the output | from the output |
+| Config | `~/.config/atom` | `~/.config/atom` | `%APPDATA%\atom` |
+| Claude Code login | `~/.claude` | Keychain | `~/.claude` |
 
 ## Providers
 
-`atom login` lists what it finds on the machine and lets you pick:
+`atom login` shows your current setup and lists what it finds on the machine. It checks the choice by listing its models, then makes it the default or adds it next to your current one, keeping the rest of your config. Choices:
 
 - **Claude Code login** (your subscription). Note that using it outside Claude Code may break Anthropic's terms.
 - **API keys** in the environment: Anthropic, OpenAI, OpenRouter, Groq, DeepSeek, Mistral, Gemini, xAI, Together, Fireworks, Cerebras, Moonshot, Z.ai, DashScope, NVIDIA, Hugging Face.
@@ -33,7 +41,7 @@ Needs a Rust toolchain with edition 2024. Optional: `rg` (ripgrep) for faster se
 - **Local servers**: Ollama, LM Studio, llama.cpp, vLLM.
 - **Any OpenAI-compatible endpoint** by URL.
 
-Switch models with `/model`. A plain id uses your configured provider; `provider:model` (for example `ollama:qwen3:8b`) uses another. Context windows are discovered per model (local servers report what they actually loaded), and atom compacts at 80% of the window or 256k tokens, whichever is smaller.
+All providers' models are in one `/model` list: pick a name and atom switches to the provider that has it (`provider:model`, for example `ollama:qwen3:8b`, picks one explicitly). Context windows are discovered per model (local servers report what they actually loaded), and atom compacts at 80% of the window or 256k tokens, whichever is smaller.
 
 ## Using it
 
@@ -94,6 +102,10 @@ Compaction keeps the newest exchanges verbatim, summarizes the rest, and carries
   "api_key": "$OPENROUTER_API_KEY",
   "model": "anthropic/claude-sonnet-4",
   "subagent_model": "deepseek/deepseek-chat",
+  "providers": {
+    "groq": {"auth": "openai", "base_url": "https://api.groq.com/openai/v1", "api_key": "$GROQ_API_KEY"},
+    "claude": {"auth": "claude"}
+  },
   "mcp_servers": {
     "docs": {"command": "npx", "args": ["-y", "some-mcp-server"]},
     "web": {"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${TOKEN}"}}
@@ -105,6 +117,7 @@ Compaction keeps the newest exchanges verbatim, summarizes the rest, and carries
 |---|---|
 | `auth` | `claude` (Claude Code login), `anthropic` (API key) or `openai` (any OpenAI-compatible API) |
 | `base_url`, `api_key`, `model` | the endpoint; `api_key` may be `$ENV_VAR` |
+| `providers` | more providers by name, each with `auth`, `base_url` and `api_key`; their models join `/model` |
 | `subagent_model` | default model for subagents and agents |
 | `effort`, `max_tokens`, `fast`, `show_thinking` | request options |
 | `compact_at` or `context_window` | override the discovered context size |

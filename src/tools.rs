@@ -5,8 +5,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -263,7 +266,7 @@ fn bash(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res
         }
         if sh.stdin.is_some() && quiet_since.elapsed() > Duration::from_millis(600) && checked.elapsed() > Duration::from_millis(300) {
             checked = Instant::now();
-            if reading_stdin(sh.child.id(), &sh.pipe) {
+            if waiting_for_input(&sh, quiet_since.elapsed()) {
                 let s = clean(&excerpt(&sh.log, n.saturating_sub(600)).0);
                 let prompt: String = s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("(the command is waiting for input)").trim().chars().take(200).collect();
                 let asked = Instant::now();
@@ -379,6 +382,47 @@ struct Shell {
     pipe: String,
 }
 
+/// The shell commands run in: bash (on Windows Git Bash when it's installed),
+/// else PowerShell. (program, args before the command, name for the model)
+pub fn shell() -> &'static (PathBuf, Vec<&'static str>, &'static str) {
+    static S: std::sync::OnceLock<(PathBuf, Vec<&str>, &str)> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        if cfg!(windows) {
+            // Git's bash, not WSL's (a different machine).
+            let git = std::env::var_os("PATH").and_then(|p| {
+                std::env::split_paths(&p).map(|d| d.join("bash.exe")).find(|b| b.is_file() && b.to_string_lossy().to_lowercase().contains("git"))
+            });
+            match git {
+                Some(b) => (b, vec!["-c"], "bash"),
+                None => ("powershell".into(), vec!["-NoProfile", "-NonInteractive", "-Command"], "PowerShell"),
+            }
+        } else {
+            ("bash".into(), vec!["-c"], "bash")
+        }
+    })
+}
+
+/// Python 3 under its usual name here.
+pub fn python_cmd() -> &'static str {
+    if cfg!(windows) { "python" } else { "python3" }
+}
+
+/// The command waits for input. Linux knows exactly: a process of its
+/// session is blocked reading its stdin pipe. Elsewhere: the output stopped
+/// for a while on a line that looks like a prompt ("Password:", "[y/N]").
+fn waiting_for_input(sh: &Shell, quiet: Duration) -> bool {
+    if cfg!(target_os = "linux") {
+        return reading_stdin(sh.child.id(), &sh.pipe);
+    }
+    if quiet < Duration::from_millis(1500) {
+        return false;
+    }
+    let end = sh.len.load(Relaxed);
+    let tail = excerpt(&sh.log, end.saturating_sub(200)).0;
+    let last = tail.rsplit('\n').next().unwrap_or("").trim_end();
+    !tail.ends_with('\n') && last.ends_with([':', '?', ']', '>', ')'])
+}
+
 /// A process in session `sid` blocked reading the pipe `pipe` on its stdin.
 fn reading_stdin(sid: u32, pipe: &str) -> bool {
     let Ok(d) = fs::read_dir("/proc") else { return false };
@@ -398,15 +442,33 @@ fn reading_stdin(sid: u32, pipe: &str) -> bool {
     })
 }
 
-/// `sudo` inside commands asks through pkexec (a graphical password prompt),
-/// since commands have no terminal; the working directory and -u carry over.
+/// `sudo` inside commands, which have no terminal, asks for the password
+/// in a window instead: pkexec on Linux, a password dialog on macOS. The
+/// working directory and -u carry over.
 fn sudo_shim() -> &'static str {
-    static S: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     S.get_or_init(|| {
+        if shell().2 != "bash" {
+            return String::new();
+        }
+        let on_path = |p: &str| std::env::var_os("PATH").is_some_and(|v| std::env::split_paths(&v).any(|d| d.join(p).is_file()));
+        if cfg!(target_os = "macos") {
+            // sudo -A runs this to get the password.
+            let ask = std::env::temp_dir().join("atom-askpass");
+            let script = "#!/bin/sh\nexec osascript -e 'text returned of (display dialog \"A command run by atom needs your password for sudo.\" default answer \"\" with hidden answer with title \"sudo\")'\n";
+            if fs::write(&ask, script).is_err() {
+                return String::new();
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&ask, fs::Permissions::from_mode(0o700));
+            }
+            return format!("sudo() {{ SUDO_ASKPASS='{}' command sudo -A \"$@\"; }}\nexport -f sudo\n", ask.display());
+        }
         let gui = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
-        let pkexec = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("pkexec").is_file()));
-        if !(gui && pkexec) {
-            return "";
+        if !(cfg!(target_os = "linux") && gui && on_path("pkexec")) {
+            return String::new();
         }
         r#"sudo() {
   local u=()
@@ -423,6 +485,7 @@ fn sudo_shim() -> &'static str {
 }
 export -f sudo
 "#
+        .into()
     })
 }
 
@@ -439,8 +502,9 @@ fn spawn_shell(cmd: &str, ctx: &Ctx, input: bool) -> Res<Shell> {
     let mut file = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let (mut r, w) = std::io::pipe().map_err(|e| e.to_string())?;
     let w2 = w.try_clone().map_err(|e| e.to_string())?;
-    let mut c = Command::new("bash");
-    c.arg("-c")
+    let (prog, args, _) = shell();
+    let mut c = Command::new(prog);
+    c.args(args)
         .arg(format!("{}{cmd}", sudo_shim()))
         .current_dir(&ctx.cwd)
         .stdin(if input { Stdio::piped() } else { Stdio::null() })
@@ -454,8 +518,9 @@ fn spawn_shell(cmd: &str, ctx: &Ctx, input: bool) -> Res<Shell> {
         .env("GIT_TERMINAL_PROMPT", "0");
     // Prompts come through stdin instead of a terminal.
     detach(&mut c);
-    let mut child = c.spawn().map_err(|e| format!("spawn bash: {e}"))?;
+    let mut child = c.spawn().map_err(|e| format!("spawn {}: {e}", shell().2))?;
     let stdin = child.stdin.take();
+    #[cfg(target_os = "linux")]
     let pipe = stdin
         .as_ref()
         .and_then(|w| {
@@ -463,6 +528,8 @@ fn spawn_shell(cmd: &str, ctx: &Ctx, input: bool) -> Res<Shell> {
             fs::read_link(format!("/proc/self/fd/{}", w.as_raw_fd())).ok()
         })
         .map_or(String::new(), |l| l.to_string_lossy().into_owned());
+    #[cfg(not(target_os = "linux"))]
+    let pipe = String::new();
     let len = Arc::new(AtomicU64::new(0));
     let done = Arc::new(AtomicBool::new(false));
     let (l, d) = (len.clone(), done.clone());
@@ -480,17 +547,34 @@ fn spawn_shell(cmd: &str, ctx: &Ctx, input: bool) -> Res<Shell> {
     Ok(Shell { child, log, len, done, stdin, pipe })
 }
 
-/// Own session with no terminal, so nothing can grab atom's screen or block on it.
+/// Own session with no terminal (Windows: own process group, no console
+/// window), so nothing can grab atom's screen or block on it.
 fn detach(c: &mut Command) {
-    unsafe extern "C" {
-        fn setsid() -> i32;
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn setsid() -> i32;
+        }
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            c.pre_exec(|| {
+                setsid();
+                Ok(())
+            });
+        }
     }
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        c.pre_exec(|| {
-            setsid();
-            Ok(())
-        });
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+}
+
+/// Kill a process and everything it started.
+fn kill_tree(pid: u32) {
+    let pid = pid.to_string();
+    if cfg!(windows) {
+        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    } else {
+        // Detached commands lead their own process group.
+        let _ = Command::new("kill").args(["-s", "KILL", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
     }
 }
 
@@ -519,8 +603,7 @@ fn excerpt(p: &std::path::Path, from: u64) -> (String, bool) {
 }
 
 fn kill_group(child: &mut std::process::Child) {
-    let pg = format!("-{}", child.id());
-    let _ = Command::new("kill").args(["-s", "KILL", "--", &pg]).stderr(Stdio::null()).status();
+    kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -591,7 +674,7 @@ pub fn kill_jobs() {
         }
     }
     for pid in PY_PIDS.lock().unwrap().drain(..) {
-        let _ = Command::new("kill").args(["-s", "KILL", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
+        kill_tree(pid);
     }
 }
 
@@ -903,6 +986,18 @@ fn grep(i: &Value, ctx: &Ctx) -> Res<String> {
     }
     rg.arg("--").arg(pat).arg(&root).current_dir(&ctx.cwd).stdin(Stdio::null());
     let mut o = rg.output();
+    // No ripgrep on Windows: search here (literal text, no external tools).
+    if cfg!(windows) && o.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        let found = search_files(&ctx.cwd, &root, pat, ic, files, filter, 100_000);
+        if found.is_empty() {
+            return Ok("no matches".into());
+        }
+        let mut out = found[..found.len().min(max)].join("\n");
+        if found.len() > max {
+            out += &format!("\n[{} more lines; narrow the pattern or path]", found.len() - max);
+        }
+        return Ok(cap(out, ctx));
+    }
     if o.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         let mut g = Command::new("grep");
         g.arg("-rnIE");
@@ -945,6 +1040,16 @@ fn glob(i: &Value, ctx: &Ctx) -> Res<String> {
     let mut rg = Command::new("rg");
     rg.args(["--files", "-g", pat]).arg(&root).current_dir(&ctx.cwd).stdin(Stdio::null());
     let o = match rg.output() {
+        // No ripgrep on Windows: list here.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && cfg!(windows) => {
+            let base = ctx.cwd.join(&root);
+            let paths: Vec<String> = walk(&base)
+                .into_iter()
+                .filter(|p| glob_match(pat, p))
+                .map(|p| if root == Path::new(".") { p } else { format!("{}/{p}", root.to_string_lossy().replace('\\', "/")) })
+                .collect();
+            return Ok(sorted_files(paths, ctx));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // find has no ** globs; match the path part with */ instead.
             let (test, want) = if pat.contains('/') { ("-path", format!("*/{}", pat.replace("**/", ""))) } else { ("-name", pat.to_string()) };
@@ -956,16 +1061,20 @@ fn glob(i: &Value, ctx: &Ctx) -> Res<String> {
     if o.status.code() == Some(2) {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
     }
-    let mut files: Vec<(SystemTime, String)> = String::from_utf8_lossy(&o.stdout)
-        .lines()
+    Ok(sorted_files(String::from_utf8_lossy(&o.stdout).lines().map(|l| l.strip_prefix("./").unwrap_or(l).to_string()).collect(), ctx))
+}
+
+/// Newest first, capped at 200.
+fn sorted_files(paths: Vec<String>, ctx: &Ctx) -> String {
+    let mut files: Vec<(SystemTime, String)> = paths
+        .into_iter()
         .map(|l| {
-            let l = l.strip_prefix("./").unwrap_or(l).to_string();
             let t = fs::metadata(ctx.cwd.join(&l)).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
             (t, l)
         })
         .collect();
     if files.is_empty() {
-        return Ok("no files match".into());
+        return "no files match".into();
     }
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let total = files.len();
@@ -973,7 +1082,88 @@ fn glob(i: &Value, ctx: &Ctx) -> Res<String> {
     if total > 200 {
         out.push(format!("[{} more files]", total - 200));
     }
-    Ok(cap(out.join("\n"), ctx))
+    cap(out.join("\n"), ctx)
+}
+
+/// Files under `root` (relative, '/'-separated), skipping VCS and build
+/// directories: the search and listing for machines without ripgrep.
+fn walk(root: &Path) -> Vec<String> {
+    const SKIP: [&str; 6] = [".git", "node_modules", "target", ".venv", "__pycache__", ".hg"];
+    let (mut out, mut stack) = (vec![], vec![PathBuf::new()]);
+    while let Some(rel) = stack.pop() {
+        for e in fs::read_dir(root.join(&rel)).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let p = rel.join(&name);
+            match e.file_type() {
+                Ok(t) if t.is_dir() && !SKIP.contains(&name.as_str()) => stack.push(p),
+                Ok(t) if t.is_file() => out.push(p.to_string_lossy().replace('\\', "/")),
+                _ => {}
+            }
+            if out.len() > 200_000 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// rg-style glob: without a '/' it matches the file name, with one the
+/// relative path, where ** spans directories.
+fn glob_match(pat: &str, path: &str) -> bool {
+    fn wild(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => wild(&p[1..], s) || (!s.is_empty() && wild(p, &s[1..])),
+            (Some(b'?'), Some(_)) => wild(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => wild(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    fn segs(p: &[&str], s: &[&str]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some(&"**") => (0..=s.len()).any(|k| segs(&p[1..], &s[k..])),
+            Some(x) => !s.is_empty() && wild(x.as_bytes(), s[0].as_bytes()) && segs(&p[1..], &s[1..]),
+        }
+    }
+    let pat = pat.trim_start_matches("./");
+    if !pat.contains('/') {
+        return wild(pat.as_bytes(), path.rsplit('/').next().unwrap_or(path).as_bytes());
+    }
+    segs(&pat.split('/').collect::<Vec<_>>(), &path.split('/').collect::<Vec<_>>())
+}
+
+/// Literal search through text files: "path:line:text", or just paths.
+fn search_files(cwd: &Path, root: &Path, pat: &str, ic: bool, files_only: bool, filter: Option<&str>, limit: usize) -> Vec<String> {
+    let base = cwd.join(root);
+    let needle = if ic { pat.to_lowercase() } else { pat.to_string() };
+    let shown = |rel: &str| if root == Path::new(".") { rel.to_string() } else { format!("{}/{rel}", root.to_string_lossy().replace('\\', "/")) };
+    let mut out = vec![];
+    // A file given directly is searched as is.
+    let list = if base.is_file() { vec![String::new()] } else { walk(&base) };
+    for rel in list {
+        if filter.is_some_and(|g| !glob_match(g, &rel)) {
+            continue;
+        }
+        let Ok(data) = fs::read(if rel.is_empty() { base.clone() } else { base.join(&rel) }) else { continue };
+        if data[..data.len().min(8192)].contains(&0) {
+            continue;
+        }
+        let name = if rel.is_empty() { root.to_string_lossy().replace('\\', "/") } else { shown(&rel) };
+        for (n, line) in String::from_utf8_lossy(&data).lines().enumerate() {
+            let hit = if ic { line.to_lowercase().contains(&needle) } else { line.contains(&needle) };
+            if hit {
+                out.push(if files_only { name.clone() } else { format!("{name}:{}:{}", n + 1, &line[..floor(line, 300)]) });
+                if files_only || out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 fn ask(i: &Value, ctx: &Ctx) -> Res<String> {
@@ -1103,7 +1293,7 @@ fn py_start(ctx: &Ctx) -> Res<Py> {
     use std::io::BufRead as _;
     let dir = scratch(ctx);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut c = Command::new("python3");
+    let mut c = Command::new(python_cmd());
     c.args(["-u", "-c", PY_DRIVER])
         .current_dir(&ctx.cwd)
         .env("MPLBACKEND", "Agg")
@@ -1256,8 +1446,12 @@ fn ioerr(p: &std::path::Path, e: std::io::Error) -> String {
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Res<()> {
     let m = fs::symlink_metadata(from).map_err(|e| ioerr(from, e))?;
     if m.is_symlink() {
-        let target = fs::read_link(from).map_err(|e| ioerr(from, e))?;
-        std::os::unix::fs::symlink(target, to).map_err(|e| ioerr(to, e))
+        #[cfg(unix)]
+        let r = std::os::unix::fs::symlink(fs::read_link(from).map_err(|e| ioerr(from, e))?, to);
+        // Windows needs privileges for symlinks: copy what it points to.
+        #[cfg(not(unix))]
+        let r = fs::copy(from, to).map(|_| ());
+        r.map_err(|e| ioerr(to, e))
     } else if m.is_dir() {
         fs::create_dir_all(to).map_err(|e| ioerr(to, e))?;
         for ent in fs::read_dir(from).map_err(|e| ioerr(from, e))? {
@@ -1361,6 +1555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn bash_nudge_and_todo() {
         let c = ctx();
         go("write", json!({"path": "n.txt", "content": "hi\n"}), &c);
@@ -1388,6 +1583,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn commands_are_detached_and_prompts_reach_the_user() {
         let mut c = ctx();
         let asked = Arc::new(Mutex::new(vec![]));
@@ -1398,8 +1594,11 @@ mod tests {
             r.lock().unwrap().clone()
         }));
         // No terminal, own session: nothing can grab atom's screen.
-        let (_, out) = go("bash", json!({"command": "tty; [ \"$(ps -o sid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leader"}), &c);
-        assert!(out.contains("not a tty") && out.contains("leader"), "{out}");
+        let (_, out) = go("bash", json!({"command": "tty; [ \"$(ps -o sid= -p $$ 2>/dev/null | tr -d ' ')\" = \"$$\" ] && echo leader"}), &c);
+        assert!(out.contains("not a tty"), "{out}");
+        if cfg!(target_os = "linux") {
+            assert!(out.contains("leader"), "{out}");
+        }
         // A prompt is answered by the user; the answer isn't in the output.
         let (ok, out) = go("bash", json!({"command": "printf 'Name: '; read a; echo \"got $a\""}), &c);
         assert!(ok && out.contains("got yes") && out.contains("answered 1 input prompt"), "{out}");
@@ -1424,6 +1623,22 @@ mod tests {
     }
 
     #[test]
+    fn builtin_glob_and_search() {
+        assert!(glob_match("*.rs", "src/a.rs") && glob_match("src/**/*.rs", "src/x/y/a.rs") && glob_match("src/**/*.rs", "src/a.rs"));
+        assert!(!glob_match("src/*.rs", "src/x/a.rs") && !glob_match("*.toml", "a.rs") && glob_match("a?c.txt", "d/abc.txt"));
+        let c = ctx();
+        go("write", json!({"path": "w/src/a.rs", "content": "fn Main() {}\n"}), &c);
+        go("write", json!({"path": "w/target/b.rs", "content": "fn main() {}\n"}), &c);
+        go("write", json!({"path": "w/notes.md", "content": "main idea\n"}), &c);
+        let mut files = walk(&c.cwd.join("w"));
+        files.sort();
+        assert_eq!(files, ["notes.md", "src/a.rs"]);
+        let w = Path::new("w");
+        assert_eq!(search_files(&c.cwd, w, "main", true, false, Some("*.rs"), 10), ["w/src/a.rs:1:fn Main() {}"]);
+        assert_eq!(search_files(&c.cwd, w, "main", false, true, None, 10), ["w/notes.md"]);
+    }
+
+    #[test]
     fn edit_and_read_dedup() {
         let c = ctx();
         assert!(go("write", json!({"path": "f.txt", "content": "a b a\n"}), &c).0);
@@ -1438,6 +1653,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn bash_output_and_exit() {
         let c = ctx();
         let (ok, out) = go("bash", json!({"command": "echo hi; echo err >&2; exit 3"}), &c);
@@ -1449,11 +1665,13 @@ mod tests {
         assert_eq!(out, "y\n[previous line repeated 49 more times]\nz");
     }
 
+    #[cfg(unix)]
     fn job_id(out: &str) -> u64 {
         out.split("job ").nth(1).unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
     }
 
     #[test]
+    #[cfg(unix)]
     fn background_jobs() {
         let c = ctx();
         let (ok, out) = go("bash", json!({"command": "echo start; sleep 0.3; echo end", "background": true}), &c);
@@ -1468,6 +1686,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn detached_output_goes_to_the_log_not_the_reply() {
         let c = ctx();
         let d = c.detach.clone();
@@ -1484,6 +1703,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn logs_kept_only_when_output_was_cut() {
         let c = ctx();
         let logs = || fs::read_dir(&c.spill).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".log")).count();
@@ -1497,6 +1717,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn repeated_command_output_is_summarized() {
         let c = ctx();
         let (_, first) = go("bash", json!({"command": "seq 1 200"}), &c);
@@ -1607,6 +1828,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn job_wait_returns_when_done() {
         let c = ctx();
         let (_, out) = go("bash", json!({"command": "sleep 1", "background": true}), &c);
