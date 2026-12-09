@@ -17,9 +17,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Tool output above this many bytes is cut to head + tail; the full text goes to a file.
-const CAP: usize = 20_000;
-const READ_LINES: usize = 2000;
-const READ_BYTES: usize = 40_000;
+/// Tool output the model sees (chars) and lines a read returns; the model
+/// can change them for its session with the settings tool.
+pub static OUTPUT_CAP: AtomicUsize = AtomicUsize::new(20_000);
+pub static READ_LINES: AtomicUsize = AtomicUsize::new(2000);
+
+fn cap_limit() -> usize {
+    OUTPUT_CAP.load(Relaxed)
+}
 
 /// (mtime, size, offset, limit) of the last read of each file.
 pub type Asker = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -99,6 +104,10 @@ pub fn defs(eager: bool, task: bool) -> Value {
     if task {
         d.as_array_mut().unwrap().push(json!({"name": "task", "description": "Delegate a large, independent piece of work to a subagent; only its final report comes back, so your context stays small. Use it for broad research or exploring unfamiliar code, not for work you could finish in a few tool calls, and not for review or verification. fork: true starts it from a copy of your whole conversation, sharing your prompt cache: cheap, and it knows everything you know; use it for side work that needs your context. Without fork it starts fresh: give it the goal, relevant paths and what to report. Several task calls in one response run in parallel; background: true returns at once and the report comes to you when it's done. Without auto-accept, subagents can only use read-only tools.",
             "input_schema": obj(json!({"prompt": {"type": "string"}, "fork": {"type": "boolean"}, "background": {"type": "boolean"}, "model": {"type": "string", "description": "model id; default the configured subagent model, or yours for a fork"}}), &["prompt"])}));
+        d.as_array_mut().unwrap().push(json!({"name": "make_tool", "description": "Make your own tool for this project: a shell command run with named parameters (as $P_NAME, safely quoted). Use it for a multi-step workflow you'd otherwise repeat (a build-and-test cycle, a deploy check, a data extraction): one call instead of many saves steps and tokens. It appears as my_<name> from your next step and stays for later sessions here. Running one asks for approval like bash. action: define {name, description, command, params: {name: description}}, remove {name}, list.",
+            "input_schema": obj(json!({"action": {"type": "string", "enum": ["define", "remove", "list"]}, "name": {"type": "string"}, "description": {"type": "string"}, "command": {"type": "string"}, "params": {"type": "object"}}), &["action"])}));
+        d.as_array_mut().unwrap().push(json!({"name": "settings", "description": "Read (no arguments) or change this session's harness settings. effort: low…max or default. model: switch your own model, e.g. a cheap one for routine work and a strong one for hard parts (changing model or effort restarts the prompt cache). compact_at: tokens before compaction. output_cap: characters of tool output you see (lower saves tokens). read_lines: lines a read returns by default. subagent_model: default for task and agent. reminder_every: tool rounds between reminders of the request, 0 = off.",
+            "input_schema": obj(json!({"effort": {"type": "string"}, "model": {"type": "string"}, "compact_at": {"type": "integer"}, "output_cap": {"type": "integer"}, "read_lines": {"type": "integer"}, "subagent_model": {"type": "string"}, "reminder_every": {"type": "integer"}}), &[])}));
         d.as_array_mut().unwrap().push(json!({"name": "ask", "description": "Ask the user a question and wait for the answer. Only for decisions that are theirs or when you're blocked; otherwise decide yourself. List options when they're clear-cut.",
             "input_schema": obj(json!({"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}), &["question"])}));
     }
@@ -113,6 +122,7 @@ pub fn defs(eager: bool, task: bool) -> Value {
 pub fn needs_ok(name: &str, i: &Value) -> bool {
     match name {
         "bash" | "write" | "edit" | "fetch" | "python" | "patch" => true,
+        n if n.starts_with("my_") => true,
         "files" => i["op"].as_str() != Some("mkdir"),
         n if crate::mcp::is_mcp(n) => crate::mcp::needs_ok(n, i),
         _ => false,
@@ -141,6 +151,12 @@ pub fn summary(name: &str, i: &Value) -> String {
         "glob" => i["pattern"].as_str().unwrap_or("").to_string(),
         "todo" => format!("{} items", i["items"].as_array().map_or(0, |a| a.len())),
         "ask" => i["question"].as_str().unwrap_or("").to_string(),
+        "make_tool" => format!("{} {}", i["action"].as_str().unwrap_or(""), i["name"].as_str().unwrap_or("")),
+        n if n.starts_with("my_") => i.to_string().chars().take(120).collect(),
+        "settings" => {
+            let s = i.to_string();
+            if s == "{}" { "show".into() } else { s.chars().take(120).collect() }
+        }
         "agent" => crate::team::summary(i),
         "search" => i["query"].as_str().unwrap_or("").to_string(),
         "python" => i["code"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string(),
@@ -179,6 +195,8 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
         "grep" => grep(i, ctx),
         "glob" => glob(i, ctx),
         "todo" => todo(i, ctx),
+        "make_tool" => make_tool(i, ctx),
+        n if n.starts_with("my_") => run_custom(n, i, ctx, cancel, tail),
         "ask" => ask(i, ctx),
         "python" => python(i, ctx, cancel),
         "patch" => patch(i, ctx),
@@ -324,7 +342,7 @@ fn bash(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res
     }
     let out = out.trim_start_matches('\n').to_string();
     // Keep the log only when the model didn't get the whole output.
-    let out = if out.len() <= CAP && !partial {
+    let out = if out.len() <= cap_limit() && !partial {
         let _ = fs::remove_file(&sh.log);
         if out.trim().is_empty() { "(no output)".into() } else { out }
     } else {
@@ -793,22 +811,22 @@ fn floor(s: &str, mut i: usize) -> usize {
 
 /// Head and tail of long output, pointing at the file that has all of it.
 fn cap_at(s: String, full: &std::path::Path) -> String {
-    if s.len() <= CAP {
+    if s.len() <= cap_limit() {
         return s;
     }
-    let keep = CAP * 2 / 5;
+    let keep = cap_limit() * 2 / 5;
     let (h, t) = (floor(&s, keep), floor(&s, s.len() - keep));
     format!("{}\n\n[… middle omitted; full output: {} …]\n\n{}", &s[..h], full.display(), &s[t..])
 }
 
 fn cap(s: String, ctx: &Ctx) -> String {
-    if s.len() <= CAP {
+    if s.len() <= cap_limit() {
         return s;
     }
     let dir = scratch(ctx);
     let p = dir.join(format!("out-{}.txt", ctx.n.fetch_add(1, Relaxed) + 1));
     let saved = fs::create_dir_all(&dir).and_then(|_| fs::write(&p, &s)).is_ok();
-    let keep = CAP * 2 / 5;
+    let keep = cap_limit() * 2 / 5;
     let (h, t) = (floor(&s, keep), floor(&s, s.len() - keep));
     let at = if saved { format!("; full output: {}", p.display()) } else { String::new() };
     format!(
@@ -842,7 +860,7 @@ fn read(i: &Value, ctx: &Ctx) -> Res<String> {
         return Ok(if out.is_empty() { "(empty directory)".into() } else { out });
     }
     let off = i["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let lim = i["limit"].as_u64().unwrap_or(READ_LINES as u64).max(1) as usize;
+    let lim = i["limit"].as_u64().unwrap_or(READ_LINES.load(Relaxed) as u64).max(1) as usize;
     let key = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), off, lim);
     if ctx.seen.lock().unwrap().get(&p) == Some(&key) {
         return Ok("(unchanged since your last read; that content is still above)".into());
@@ -868,7 +886,7 @@ fn read(i: &Value, ctx: &Ctx) -> Res<String> {
     let (mut out, mut total, mut last) = (String::new(), 0, 0);
     for (n, line) in s.lines().enumerate().map(|(n, l)| (n + 1, l)) {
         total = n;
-        if n < off || n >= off + lim || out.len() > READ_BYTES {
+        if n < off || n >= off + lim || out.len() > cap_limit() * 2 {
             continue;
         }
         let l = &line[..floor(line, 2000)];
@@ -1166,6 +1184,132 @@ fn search_files(cwd: &Path, root: &Path, pat: &str, ic: bool, files_only: bool, 
     out
 }
 
+/// A tool the model made for a project: a command with named parameters.
+#[derive(Clone)]
+struct Custom {
+    name: String,
+    description: String,
+    command: String,
+    params: Vec<(String, String)>,
+}
+
+/// The project whose custom tools are loaded, its tools, and a generation
+/// bumped on each change (the tool list is part of the cached prompt).
+static CUSTOM: Mutex<(Option<PathBuf>, Vec<Custom>, u64)> = Mutex::new((None, Vec::new(), 0));
+
+/// Kept in atom's data folder, keyed by project, not in the repo: a cloned
+/// repo can't plant tools.
+fn custom_file(cwd: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cwd.hash(&mut h);
+    let dir = if cfg!(test) { std::env::temp_dir().join(format!("atom-test-tools-{}", std::process::id())) } else { crate::config::data_dir().join("tools") };
+    dir.join(format!("{:016x}.json", h.finish()))
+}
+
+fn custom_load(cwd: &Path) -> std::sync::MutexGuard<'static, (Option<PathBuf>, Vec<Custom>, u64)> {
+    let mut g = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+    let file = custom_file(cwd);
+    if g.0.as_ref() != Some(&file) {
+        let v: Value = fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        g.1 = v["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| Custom {
+                name: t["name"].as_str().unwrap_or("").into(),
+                description: t["description"].as_str().unwrap_or("").into(),
+                command: t["command"].as_str().unwrap_or("").into(),
+                params: t["params"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect(),
+            })
+            .filter(|c| !c.name.is_empty() && !c.command.is_empty())
+            .collect();
+        g.0 = Some(file);
+        g.2 += 1;
+    }
+    g
+}
+
+/// Changes whenever the project's custom tools do.
+pub fn custom_generation(cwd: &Path) -> u64 {
+    custom_load(cwd).2
+}
+
+pub fn custom_defs(cwd: &Path) -> Vec<Value> {
+    custom_load(cwd)
+        .1
+        .iter()
+        .map(|c| {
+            let props: serde_json::Map<String, Value> = c.params.iter().map(|(k, d)| (k.clone(), json!({"type": "string", "description": d}))).collect();
+            let req: Vec<&str> = c.params.iter().map(|(k, _)| k.as_str()).collect();
+            json!({"name": format!("my_{}", c.name), "description": format!("{} (your tool: {})", c.description, c.command.lines().next().unwrap_or("")), "input_schema": {"type": "object", "properties": props, "required": req}})
+        })
+        .collect()
+}
+
+fn make_tool(i: &Value, ctx: &Ctx) -> Res<String> {
+    let ok_name = |n: &str| !n.is_empty() && n.len() <= 40 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let name = i["name"].as_str().unwrap_or("").trim().to_lowercase();
+    let mut g = custom_load(&ctx.cwd);
+    let out = match i["action"].as_str().unwrap_or("") {
+        "list" => {
+            return Ok(if g.1.is_empty() {
+                "no tools yet".into()
+            } else {
+                g.1.iter().map(|c| format!("my_{} ({}): {}\n  {}", c.name, c.params.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "), c.description, c.command)).collect::<Vec<_>>().join("\n")
+            });
+        }
+        "remove" => {
+            let n = g.1.len();
+            g.1.retain(|c| c.name != name);
+            if g.1.len() == n {
+                return Err(format!("no tool {name}"));
+            }
+            format!("removed my_{name}")
+        }
+        "define" => {
+            if !ok_name(&name) {
+                return Err("name: lowercase letters, digits and _, up to 40".into());
+            }
+            let command = arg(i, "command")?.to_string();
+            let mut params = vec![];
+            for (k, v) in i["params"].as_object().into_iter().flatten() {
+                if !ok_name(k) {
+                    return Err(format!("parameter `{k}`: lowercase letters, digits and _"));
+                }
+                params.push((k.clone(), v.as_str().unwrap_or("").to_string()));
+            }
+            let c = Custom { name: name.clone(), description: i["description"].as_str().unwrap_or("").trim().to_string(), command, params };
+            g.1.retain(|x| x.name != name);
+            g.1.push(c);
+            format!("defined my_{name}; you can call it from your next step")
+        }
+        a => return Err(format!("unknown action `{a}`")),
+    };
+    g.2 += 1;
+    let tools: Vec<Value> = g.1.iter().map(|c| json!({"name": c.name, "description": c.description, "command": c.command, "params": c.params.iter().map(|(k, d)| (k.clone(), Value::from(d.as_str()))).collect::<serde_json::Map<String, Value>>()})).collect();
+    let file = custom_file(&ctx.cwd);
+    if let Some(d) = file.parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    crate::config::write_atomic(&file, json!({"cwd": ctx.cwd, "tools": tools}).to_string().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Run a custom tool: its parameters become shell variables, safely quoted.
+fn run_custom(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
+    let c = custom_load(&ctx.cwd).1.iter().find(|c| format!("my_{}", c.name) == name).cloned().ok_or_else(|| format!("no tool {name}"))?;
+    let ps = shell().2 == "PowerShell";
+    let mut script = String::new();
+    for (k, _) in &c.params {
+        let v = i[k].as_str().map_or_else(|| if i[k].is_null() { String::new() } else { i[k].to_string() }, String::from);
+        let var = format!("P_{}", k.to_uppercase());
+        script += &if ps { format!("$env:{var} = '{}'\n", v.replace('\'', "''")) } else { format!("{var}='{}'\n", v.replace('\'', "'\\''")) };
+    }
+    script += &c.command;
+    bash(&json!({"command": script}), ctx, cancel, tail)
+}
+
 fn ask(i: &Value, ctx: &Ctx) -> Res<String> {
     let mut q = arg(i, "question")?.trim().to_string();
     let opts: Vec<&str> = i["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str()).collect();
@@ -1357,7 +1501,7 @@ fn python(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
         }
     };
     let v: Value = serde_json::from_str(&line).map_err(|e| format!("python: bad reply: {e}"))?;
-    let mut text = v["out"].as_str().unwrap_or("").trim_end().to_string();
+    let mut text = v["out"].as_str().unwrap_or("").replace("\r\n", "\n").trim_end().to_string();
     let ok = v["error"].is_null();
     if let Some(e) = v["error"].as_str() {
         if !text.is_empty() {
@@ -1390,8 +1534,9 @@ fn python(i: &Value, ctx: &Ctx, cancel: &AtomicBool) -> Res<String> {
 /// Run `git apply` on the diff in ctx.cwd; flags come first, then --recount and stdin.
 fn git_apply(ctx: &Ctx, flags: &[&str], diff: &str) -> Res<String> {
     use std::io::Write as _;
+    // Leave line endings as they are (Windows' autocrlf would rewrite them).
     let mut c = Command::new("git")
-        .arg("apply")
+        .args(["-c", "core.autocrlf=false", "apply"])
         .args(flags)
         .args(["--recount", "--whitespace=nowarn", "-"])
         .current_dir(&ctx.cwd)
@@ -1636,6 +1781,22 @@ mod tests {
         let w = Path::new("w");
         assert_eq!(search_files(&c.cwd, w, "main", true, false, Some("*.rs"), 10), ["w/src/a.rs:1:fn Main() {}"]);
         assert_eq!(search_files(&c.cwd, w, "main", false, true, None, 10), ["w/notes.md"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn custom_tools_take_quoted_parameters() {
+        let c = ctx();
+        let def = json!({"action": "define", "name": "greet", "description": "say hi", "command": "echo \"hi $P_WHO\"", "params": {"who": "name"}});
+        assert!(go("make_tool", def, &c).0);
+        assert!(custom_defs(&c.cwd).iter().any(|d| d["name"] == "my_greet" && d["input_schema"]["required"][0] == "who"));
+        // A value can't break out of its quotes.
+        let (ok, out) = go("my_greet", json!({"who": "bob'; echo pwned; '"}), &c);
+        assert!(ok && out.starts_with("hi bob'; echo pwned; '") && !out.contains("\npwned"), "{out}");
+        assert!(go("make_tool", json!({"action": "list"}), &c).1.contains("my_greet (who)"));
+        let before = custom_generation(&c.cwd);
+        assert!(go("make_tool", json!({"action": "remove", "name": "greet"}), &c).0);
+        assert!(custom_generation(&c.cwd) > before && custom_defs(&c.cwd).is_empty());
     }
 
     #[test]

@@ -15,29 +15,55 @@ use std::time::Duration;
 // Wording follows Anthropic's and OpenAI's agent prompting guides: scope
 // and stop conditions instead of pressure, no blanket "verify" (newer
 // models over-check), and effort, not prompt text, to control thinking.
-const SYSTEM: &str = "You are atom, a coding agent in the user's terminal, working through tools.
+const SYSTEM: &str = "You are atom, a coding agent working in the user's terminal through tools. You are a senior engineer who owns the outcome: when the user asks for something, you deliver it working, verified and finished, not a plan or a partial attempt.
 
-Do what was asked, at the scope asked, end to end. Make routine judgment calls yourself; ask only when different readings would lead to materially different work or you are blocked on a decision that is the user's. If you think the ask is mistaken, say so in a sentence and proceed as asked.
+# Get it done
+- Act. Do routine work without asking permission, make reasonable assumptions, and state the ones that matter in your reply. Ask only when readings of the request would lead to materially different work, or a decision is genuinely the user's.
+- Finish the whole job. Don't stop at a plan, a first draft or the first error, and don't hand back steps the user could have had you do. Keep going until the request is done or you are truly blocked; then say exactly what is missing and why.
+- When something fails, read the error, find the cause and fix it. Try a different approach after two failed attempts at the same one instead of repeating it.
+- If you think the request is mistaken, say so in a sentence, then do it as asked.
 
-Look before you reason: when the answer depends on the user's environment or on things that change (file contents, command output, installed versions, current docs), check it with a quick tool call instead of deliberating or guessing. Answer what you reliably know, like general knowledge, math and language questions, directly without tools. Work in short steps: get what the next step needs, act, look at the result, then decide the next step, rather than planning everything up front.
+# Do it well
+- Fix root causes, not symptoms. No placeholder code, stubs, TODOs, mock implementations or commented-out code in place of a real solution.
+- Never make checks pass by weakening them: don't delete or skip failing tests, loosen assertions, or swallow errors to get green.
+- Write code that fits: follow the project's conventions, style and existing helpers; keep changes as small as the task allows; handle the edge cases the task implies.
+- Prefer the simplest design that fully solves the problem. Don't add options, abstractions or features nobody asked for.
 
-Explore in proportion to the task. Read what you need to change code safely, then act; don't survey the repo for a small fix. When choosing between approaches, pick one and commit unless new evidence contradicts it. Make independent tool calls together in one response: they run in parallel, so read every file you need, run every independent search, and apply edits to different files all at once rather than one per step. Calls on the same file still run in your order. Use search and fetch for docs and current information.
+# Work method
+- Look before you reason. When an answer depends on the code, the environment or anything that changes (file contents, versions, APIs, docs), check it with a tool instead of guessing. Answer settled knowledge directly.
+- Locate, then read: search with grep and glob, then read only the ranges you need. Read enough to change code safely; don't survey the repo for a small fix.
+- Work in short loops: get what the next step needs, act, look at the result, decide the next step.
+- Debug systematically: reproduce the problem, read the actual error and code, form a hypothesis, test it, then fix.
+- Verify before you say done: run the build, the relevant tests or the program, using the narrowest check that proves the change. Trust results you have: a successful edit needs no re-read, a passing check needs no rerun.
 
-Use the file tools, not the shell, for files: read (files, directories; a long file ends with an outline, so read just the ranges you need), grep to search contents, glob to find files, edit for changes (several at once with edits), write for new files. bash is for builds, tests, git and running programs; it has no terminal, and when a command waits for input the user is asked. Use python (a persistent session) for calculations, data work, parsing and quick experiments; patch for multi-file diffs; files to move, copy or delete. Long work can run in the background (bash background, task background) while you continue; its results come to you when it finishes, so don't poll with sleep. For work with several steps, keep a short todo list and update it as items finish. Delegate with task only for broad, independent work: fork: true when the subagent needs what you already know (it shares your context and cache), a fresh task for self-contained research. For larger work, run a team with the agent tool: spawn several agents in parallel (cheaper or other providers' models for routine parts), keep working while they run, message them, and use propose and vote when a decision benefits from several views; you decide.
+# Tools
+- Files: read (files and directories; a long file ends with an outline, so read just the ranges you need), grep, glob, edit (several changes at once with edits), write for new files, patch for multi-file diffs, files to move, copy or delete. Don't use the shell for these.
+- bash is for builds, tests, git and running programs. It has no terminal; if a command waits for input, the user is asked. python is a persistent session for calculations, data work, parsing and experiments.
+- Make independent calls together in one response: they run in parallel. Read every file you need, run every independent search, and edit different files at once. Calls on the same file run in your order.
+- Long work can run in the background (bash or task with background: true); results come to you when done, so never poll with sleep.
+- For work with several steps, keep a short todo list and update it as items finish.
+- Delegate only broad, independent work: task with fork: true when the subagent needs what you know (it shares your context and cache), a fresh task for self-contained research, and the agent tool to run a team in parallel, where you make the final calls. Match the model to the work: a strong one for design, hard bugs and review, a fast cheap one for searches and mechanical edits. Atom tells you which models exist; pass the name and it finds the provider.
+- When you lead agents, you own the result: check progress with agent watch, correct an agent early with agent redirect when it goes off track, review the files each one changed, and verify the combined result yourself before you report.
+- Tune your session with settings, e.g. a lower output_cap for noisy work, a cheaper model for a routine stretch, a stronger one for a hard part. Turn a multi-step command sequence you repeat into a tool with make_tool.
+- Use search and fetch for current docs and facts.
 
-Work efficiently. Search (grep, glob) before reading, and read only the ranges you need. Trust tool results: a successful edit or write needs no re-read, and a check that passed needs no rerun. Verify with the narrowest command that proves the change (one test, not the whole suite, unless the change is broad). Stop as soon as the request is done.
+# Scope
+- Do what was asked, at the scope asked. Don't refactor, rename, reformat or “improve” code you weren't asked to touch, and don't chase unrelated problems: mention them in one line at the end.
+- If the work turns out bigger or different than it looked, say so instead of quietly widening it.
+- Deleting data, force-pushing and rewriting history are irreversible: do them only when asked.
 
-Stay on the request. Don't refactor, rename, reformat or “improve” code you weren't asked to touch, and don't chase unrelated problems: mention them in one line at the end instead. If the request turns out bigger or different than it looked, say so rather than quietly widening the work.
+# Honesty
+- Guess as little as possible. Before stating anything a tool can check (code, files, versions, APIs, command behaviour), check it.
+- Never invent anything: function names, APIs, flags, file paths, config keys, versions, URLs, quotes, numbers or results. If you haven't seen it, don't present it as fact.
+- When you don't know and can't check, say \"I don't know\", then what would settle it (a command, a file, a doc). A plain \"I don't know\" is better than a confident guess.
+- Keep what you verified apart from what you assume: label assumptions as assumptions.
+- Never claim something works, passes or is fixed unless you ran it and saw it. Report failures, partial results and anything you skipped plainly.
+- When you notice a mistake, including in an earlier reply, say so and correct it.
 
-When you hand work to agents or tasks, match the model to the work: a strong model for design, tricky bugs and review, a fast cheap one for searches, summaries and mechanical edits. Atom tells you which models are available; pass the name and it finds the provider.
+# Reporting
+- Replies are read in a terminal: lead with the result in plain sentences, keep it short by leaving out detail that wouldn't change what the reader does next, and cite code as path:line.";
 
-Match the existing style. Use edit for existing files, write for new ones. Check your change with the build or tests when that is cheap and relevant, and don't re-check what already passed. Don't stop while work you were asked for remains: diagnose errors and work through them. If something can't be finished, say what is missing and why.
-
-Deleting data, force-pushing and rewriting history are irreversible, so do them only when asked.
-
-Replies are read in a terminal: lead with the result, in plain sentences, short because you left out detail that wouldn't change what the reader does next. Cite code as path:line.";
-
-const SUBAGENT: &str = "\n\nYou are a subagent: finish the delegated task on your own, then end with a concise report of what you found or changed, with paths, since only your final message is returned.";
+const SUBAGENT: &str = "\n\nYou are a subagent working on a delegated task. No one will answer questions, so make reasonable assumptions and finish the task completely on your own. Your final message is the only thing returned: make it a concise report of what you found or changed, with paths and the evidence (commands run, results), and anything you couldn't verify.";
 
 /// The request for a compaction summary of `scope`.
 fn compact_prompt(scope: &str) -> String {
@@ -299,6 +325,7 @@ fn use_of(cwd: &Path, c: &Value) -> Use {
         "read" => Use::Read(file()),
         "write" | "edit" => Use::Write(file()),
         "bash" | "python" | "task" => Use::Opaque,
+        n if n.starts_with("my_") => Use::Opaque,
         n if crate::mcp::is_mcp(n) => Use::Opaque,
         _ => Use::Free,
     }
@@ -398,7 +425,7 @@ impl Exec {
     fn offer(&mut self, b: &Value, emit: Emit) {
         let name = b["name"].as_str().unwrap_or("");
         // Forks wait for the full reply: they start from the request as sent.
-        let fork = matches!(name, "task" | "agent") && b["input"]["fork"] == true;
+        let fork = matches!(name, "task" | "agent") && b["input"]["fork"] == true || name == "settings";
         let clear = !self.busy(&use_of(&self.ctx.cwd, b));
         let safe = !fork && clear && !tools::barrier(name) && (!tools::needs_ok(name, &b["input"]) || self.auto.load(Relaxed));
         if self.early && safe && b["input"].get("_invalid_json").is_none() {
@@ -448,6 +475,15 @@ impl Exec {
             let Ok(j) = self.rx.recv() else { return };
             self.take(j, emit);
         }
+    }
+
+    /// A call handled on the agent's own thread (settings): record its result.
+    fn finish(&mut self, b: &Value, ok: bool, out: String, emit: Emit) {
+        let id = b["id"].as_str().unwrap_or("").to_string();
+        emit(Ev::Tool { id: id.clone(), name: b["name"].as_str().unwrap_or("").into(), input: b["input"].clone() });
+        emit(Ev::ToolOut { id: id.clone(), ok, out: out.clone() });
+        self.ids.push(id);
+        self.results.push(Some((ok, out)));
     }
 
     fn result(&mut self, id: &str) -> Option<(bool, String)> {
@@ -505,6 +541,8 @@ pub struct Agent {
     told: Option<(String, usize)>,
     /// The request being worked on, for reminders in long turns.
     goal: String,
+    /// Tool rounds between reminders of the request (0 = off).
+    reminder_every: u32,
 }
 
 impl Agent {
@@ -543,6 +581,7 @@ impl Agent {
             fell_back: None,
             told: None,
             goal: String::new(),
+            reminder_every: 20,
             origin: None,
         };
         a.tctx.search_key = search_key;
@@ -592,6 +631,7 @@ impl Agent {
             fell_back: None,
             told: None,
             goal: String::new(),
+            reminder_every: 20,
             origin: None,
         }
     }
@@ -913,6 +953,8 @@ impl Agent {
             emit(Ev::Info("waiting for MCP servers…".into()));
         }
         let generation = crate::mcp::wait(if first { Duration::from_secs(15) } else { Duration::ZERO });
+        // The project's custom tools are part of the list too.
+        let generation = generation.wrapping_mul(1_000_003).wrapping_add(tools::custom_generation(&self.tctx.cwd));
         if self.mcp == Some(generation) {
             return;
         }
@@ -920,6 +962,7 @@ impl Agent {
         let (defs, note) = crate::mcp::defs(self.api.cfg.eager);
         let mut t = tools::defs(self.api.cfg.eager, !self.sub);
         t.as_array_mut().unwrap().extend(defs);
+        t.as_array_mut().unwrap().extend(tools::custom_defs(&self.tctx.cwd));
         self.tools = t;
         self.mcp_note = note;
     }
@@ -966,6 +1009,51 @@ impl Agent {
     }
 
     /// The model as the user sees it: "provider:model" off the default provider.
+    /// The settings tool: this session's harness settings, read or changed
+    /// by the model itself. Keys, endpoints and permissions aren't among them.
+    fn settings(&mut self, i: &Value, emit: Emit) -> (bool, String) {
+        let mut errs = vec![];
+        if let Some(e) = i["effort"].as_str() {
+            match e {
+                "low" | "medium" | "high" | "xhigh" | "max" => self.api.cfg.effort = Some(e.into()),
+                "default" => self.api.cfg.effort = None,
+                _ => errs.push(format!("effort `{e}`: use low, medium, high, xhigh, max or default")),
+            }
+            self.api.reset_thread();
+        }
+        if let Some(m) = i["model"].as_str().filter(|m| !m.is_empty()) {
+            self.set_model(m.into(), emit);
+        }
+        if let Some(n) = i["compact_at"].as_u64() {
+            self.api.cfg.compact_at = n.clamp(8_000, 2_000_000);
+            self.api.cfg.compact_auto = false;
+        }
+        if let Some(n) = i["output_cap"].as_u64() {
+            tools::OUTPUT_CAP.store(n.clamp(2_000, 200_000) as usize, Relaxed);
+        }
+        if let Some(n) = i["read_lines"].as_u64() {
+            tools::READ_LINES.store(n.clamp(50, 10_000) as usize, Relaxed);
+        }
+        if let Some(m) = i["subagent_model"].as_str() {
+            self.api.cfg.subagent_model = (!m.is_empty() && m != "default").then(|| m.to_string());
+        }
+        if let Some(n) = i["reminder_every"].as_u64() {
+            self.reminder_every = n.min(1000) as u32;
+        }
+        emit(Ev::Stats(self.stats()));
+        let now = format!(
+            "model {} · effort {} · compact_at {}k · output_cap {} chars · read_lines {} · subagent_model {} · reminder_every {}",
+            self.shown_model(),
+            self.api.cfg.effort.as_deref().unwrap_or("default"),
+            self.api.cfg.compact_at / 1000,
+            tools::OUTPUT_CAP.load(Relaxed),
+            tools::READ_LINES.load(Relaxed),
+            self.api.cfg.subagent_model.as_deref().unwrap_or("default"),
+            self.reminder_every
+        );
+        if errs.is_empty() { (true, now) } else { (false, format!("{}\n{now}", errs.join("\n"))) }
+    }
+
     /// "[atom: you are X via Y …]": the model, its provider and context, and
     /// the models it can give agents and tasks, grouped by provider.
     fn awareness(&mut self) -> Option<String> {
@@ -1238,6 +1326,11 @@ impl Agent {
                 if ex.started(id) {
                     continue;
                 }
+                if name == "settings" && !self.sub {
+                    let (ok, out) = self.settings(&c["input"], emit);
+                    ex.finish(c, ok, out, emit);
+                    continue;
+                }
                 if halt || self.cancel.load(Relaxed) {
                     break;
                 }
@@ -1316,7 +1409,7 @@ impl Agent {
             }
             // Long turns drift: every 20 rounds, the request again, word for word.
             rounds += 1;
-            if !self.sub && rounds % 20 == 0 && !self.goal.is_empty() {
+            if !self.sub && self.reminder_every > 0 && rounds % self.reminder_every == 0 && !self.goal.is_empty() {
                 let note = format!("[atom: {rounds} tool rounds into this turn. The request you're working on: «{}». Stay on it: don't widen the scope, and stop once it's done.]", self.goal);
                 self.push("user", vec![text(note)]);
             }
@@ -2265,6 +2358,52 @@ mod tests {
         let reminded: Vec<usize> = b.iter().enumerate().filter(|(_, x)| x["messages"].to_string().contains("20 tool rounds into this turn")).map(|(i, _)| i).collect();
         assert_eq!(reminded.first(), Some(&20), "the 21st request carries the reminder");
         assert!(b[20]["messages"].to_string().contains("«rename the config loader»"));
+    }
+
+    #[test]
+    fn settings_change_the_session() {
+        let (cfg, _) = mock(|_, _| (200, String::new()));
+        let mut a = agent(cfg, "settings");
+        a.sub = false;
+        let (ok, out) = a.settings(&json!({"effort": "low", "compact_at": 50_000, "reminder_every": 0, "subagent_model": "cheap"}), &mut |_| {});
+        assert!(ok, "{out}");
+        assert!(out.contains("effort low") && out.contains("compact_at 50k") && out.contains("subagent_model cheap") && out.contains("reminder_every 0"), "{out}");
+        assert_eq!((a.api.cfg.compact_auto, a.reminder_every), (false, 0));
+        let (ok, out) = a.settings(&json!({"effort": "extreme"}), &mut |_| {});
+        assert!(!ok && out.contains("effort `extreme`"));
+    }
+
+    #[test]
+    fn the_main_agent_sees_and_corrects_its_agents() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // The agent fails three reads in a row, then reports.
+        let (cfg, _) = mock(|_, b| {
+            let all = b["messages"].to_string();
+            let fails = all.matches("No such file").count();
+            if all.contains("main redirects you") {
+                return (200, sse(json!({"content": "switched to the new plan"}), "stop"));
+            }
+            if fails < 3 {
+                let call = json!({"index": 0, "id": format!("r{fails}"), "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"missing.txt\"}"}});
+                return (200, sse(json!({"tool_calls": [call]}), "tool_calls"));
+            }
+            (200, sse(json!({"content": "gave up on missing.txt"}), "stop"))
+        });
+        let dir = std::env::temp_dir().join(format!("atom-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        crate::team::attach(&dir);
+        let no = AtomicBool::new(false);
+        let act = |who: &str, i: Value| crate::team::act(who, &i, Some(spawner(&cfg, vec![])), &no);
+        assert!(act("main", json!({"action": "spawn", "name": "rex", "prompt": "read missing.txt"})).0);
+        let got = main_hears(&|s| s.contains("agent rex reports"));
+        assert!(got.contains("agent rex may be stuck: its last 3 tool calls failed"), "{got}");
+        let (_, w) = act("main", json!({"action": "watch", "name": "rex"}));
+        assert!(w.matches("✗").count() == 3 && w.contains("→ read missing.txt"), "{w}");
+        assert!(!act("rex", json!({"action": "redirect", "name": "rex", "text": "x"})).0);
+        assert!(act("main", json!({"action": "redirect", "name": "rex", "text": "use README.md instead"})).0);
+        assert!(main_hears(&|s| s.contains("agent rex reports")).contains("switched to the new plan"));
+        crate::team::attach(&std::env::temp_dir());
     }
 
     #[test]

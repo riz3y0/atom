@@ -940,7 +940,12 @@ fn codex_lines(turns: &Turns) -> String {
 
 fn rand_bytes(b: &mut [u8]) {
     if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b)).is_err() {
-        let mut x = now_ms() ^ (std::process::id() as u64) << 32 | 1;
+        // No /dev/urandom (Windows): the clock alone repeats within a
+        // millisecond, so mix in nanoseconds and a counter.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut x = (nanos ^ (std::process::id() as u64) << 32 ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
         for c in b {
             x ^= x << 13;
             x ^= x >> 7;

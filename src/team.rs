@@ -61,6 +61,31 @@ struct Mate {
     cancel: Arc<AtomicBool>,
     /// A thread is running its conversation.
     thread: bool,
+    w: Watch,
+}
+
+/// What the main agent sees when it supervises an agent.
+#[derive(Default)]
+struct Watch {
+    /// Recent tool calls and their outcomes, one line each.
+    log: std::collections::VecDeque<String>,
+    /// Files it changed this turn.
+    files: Vec<String>,
+    /// Tool steps this turn, and failures in a row.
+    steps: u32,
+    fails: u32,
+    alerted: bool,
+    /// Its current request was cut short to take a correction.
+    redirect: bool,
+}
+
+impl Watch {
+    fn note(&mut self, line: String) {
+        if self.log.len() >= 40 {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
 }
 
 struct Proposal {
@@ -111,9 +136,9 @@ pub const MATE: &str = "You are teammate {name} in a team led by the main agent.
 pub fn def() -> Value {
     json!({
         "name": "agent",
-        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}. wait {seconds?}: until a message or report arrives. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
+        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}. watch {name}: its recent tool calls and results and the files it changed. redirect {name, text}: stop what it's doing now and continue with your correction. wait {seconds?}: until a message or report arrives. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
         "input_schema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["spawn", "message", "status", "wait", "pause", "resume", "stop", "propose", "vote", "decide", "models"]},
+            "action": {"type": "string", "enum": ["spawn", "message", "status", "watch", "redirect", "wait", "pause", "resume", "stop", "propose", "vote", "decide", "models"]},
             "name": {"type": "string"}, "prompt": {"type": "string"}, "model": {"type": "string"}, "fork": {"type": "boolean"},
             "to": {"type": "string"}, "text": {"type": "string"}, "id": {"type": "integer"},
             "approve": {"type": "boolean"}, "accept": {"type": "boolean"}, "seconds": {"type": "integer"}
@@ -139,6 +164,9 @@ pub fn act(who: &str, i: &Value, spawn: Option<Spawn>, cancel: &AtomicBool) -> (
         },
         "message" => deliver(who, &s("to"), &s("text")),
         "status" => Ok(status(&s("name"))),
+        "watch" => watch(&s("name")),
+        "redirect" if main => redirect(&s("name"), &s("text")),
+        "redirect" => Err("only the main agent redirects agents; message them instead".into()),
         "wait" => Ok(wait(who, i["seconds"].as_u64().unwrap_or(60).clamp(1, 600), cancel)),
         "pause" | "stop" if !main => Err("only the main agent can pause or stop agents".into()),
         "pause" => halt(&s("name"), Status::Paused),
@@ -228,7 +256,7 @@ fn start(name: &str, prompt: &str, model: &str, fork: bool, sp: Spawn) -> Result
     let steer = a.steer.clone();
     {
         let mut t = team();
-        t.mates.push(Mate { name: name.clone(), model: shown.clone(), status: Status::Running, doing: "starting".into(), report: String::new(), inbox: vec![], steer, cancel, thread: true });
+        t.mates.push(Mate { name: name.clone(), model: shown.clone(), status: Status::Running, doing: "starting".into(), report: String::new(), inbox: vec![], steer, cancel, thread: true, w: Watch::default() });
         save_meta(&t);
     }
     let n = name.clone();
@@ -245,6 +273,7 @@ fn work(name: String, mut a: Agent, mut next: Option<String>) {
         if let Some(m) = find(&mut team(), &name) {
             m.status = Status::Running;
             m.doing = "thinking".into();
+            (m.w.files, m.w.steps, m.w.fails, m.w.alerted) = (vec![], 0, 0, false);
         }
         let (mut last, mut err) = (String::new(), None);
         a.turn(input, &mut |e| match e {
@@ -253,6 +282,35 @@ fn work(name: String, mut a: Agent, mut next: Option<String>) {
             Ev::Tool { name: tool, input, .. } => {
                 if let Some(m) = find(&mut team(), &name) {
                     m.doing = format!("{tool} {}", tools::summary(&tool, &input)).chars().take(100).collect();
+                    m.w.steps += 1;
+                    m.w.note(format!("→ {}", m.doing));
+                    for f in changed_files(&tool, &input) {
+                        if !m.w.files.contains(&f) {
+                            m.w.files.push(f);
+                        }
+                    }
+                }
+            }
+            Ev::ToolOut { ok, out, .. } => {
+                let mut t = team();
+                let Some(m) = find(&mut t, &name) else { return };
+                let first: String = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(100).collect();
+                m.w.note(format!("  {} {first}", if ok { "✓" } else { "✗" }));
+                m.w.fails = if ok { 0 } else { m.w.fails + 1 };
+                // Tell main when an agent looks stuck, once per turn.
+                let why = if m.w.fails >= 3 {
+                    Some(format!("its last {} tool calls failed", m.w.fails))
+                } else if m.w.steps >= 40 {
+                    Some(format!("{} tool steps without reporting", m.w.steps))
+                } else {
+                    None
+                };
+                if let (Some(why), false) = (why, m.w.alerted) {
+                    m.w.alerted = true;
+                    let doing = m.doing.clone();
+                    t.main.push(format!("[atom: agent {name} may be stuck: {why}; now: {doing}. Check with agent watch, correct it with agent redirect.]"));
+                    t.ui.push(format!("agent {name} may be stuck: {why}"));
+                    CHANGED.notify_all();
                 }
             }
             Ev::Error(e) => err = Some(e),
@@ -260,6 +318,13 @@ fn work(name: String, mut a: Agent, mut next: Option<String>) {
         });
         let mut t = team();
         let Some(m) = find(&mut t, &name) else { return };
+        // Cut short by a redirect: go straight on with the correction.
+        if m.w.redirect {
+            m.w.redirect = false;
+            m.status = Status::Idle;
+            save_meta(&t);
+            continue;
+        }
         match m.status {
             Status::Stopped => {
                 m.thread = false;
@@ -283,6 +348,7 @@ fn work(name: String, mut a: Agent, mut next: Option<String>) {
             Some(n) => format!("{report}\n{n}"),
             None => report,
         };
+        let report = if m.w.files.is_empty() { report } else { format!("{report}\n[files changed: {}]", m.w.files.join(", ")) };
         m.status = Status::Idle;
         m.doing.clear();
         m.report = report.clone();
@@ -425,6 +491,60 @@ fn wait(who: &str, secs: u64, cancel: &AtomicBool) -> String {
             return format!("nothing arrived in {secs}s");
         }
         t = CHANGED.wait_timeout(t, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// What an agent has been doing: its recent calls with outcomes and the
+/// files it changed, compact enough to check often.
+fn watch(name: &str) -> Result<String, String> {
+    let mut t = team();
+    let m = find(&mut t, name).ok_or_else(|| format!("no agent {name}"))?;
+    let mut s = format!("{} · {} · {} · {} steps this turn", m.name, m.model, m.status.name(), m.w.steps);
+    if !m.doing.is_empty() {
+        s += &format!(" · now: {}", m.doing);
+    }
+    if !m.w.files.is_empty() {
+        s += &format!("\nchanged: {}", m.w.files.join(", "));
+    }
+    if !m.inbox.is_empty() {
+        s += &format!("\n{} messages waiting", m.inbox.len());
+    }
+    let recent: Vec<&String> = m.w.log.iter().rev().take(16).collect();
+    if recent.is_empty() {
+        s += &format!("\nlast report:\n{}", if m.report.is_empty() { "(none yet)" } else { &m.report });
+    } else {
+        s += "\nrecent:\n";
+        s += &recent.into_iter().rev().cloned().collect::<Vec<_>>().join("\n");
+    }
+    Ok(s)
+}
+
+/// Stop what the agent is doing and have it continue with a correction.
+fn redirect(name: &str, text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err("say what it should do instead".into());
+    }
+    let mut t = team();
+    let m = find(&mut t, name).ok_or_else(|| format!("no agent {name}"))?;
+    if !m.status.live() {
+        return Err(format!("{name} is {}; resume it first", m.status.name()));
+    }
+    m.inbox.insert(0, format!("[atom: main redirects you; drop what you were doing] {text}"));
+    if m.status == Status::Running {
+        m.w.redirect = true;
+        m.cancel.store(true, Relaxed);
+    }
+    save_meta(&t);
+    Ok(format!("{name} redirected"))
+}
+
+/// Files a tool call changes, for supervision.
+fn changed_files(tool: &str, input: &Value) -> Vec<String> {
+    match tool {
+        "write" | "edit" => input["path"].as_str().map(String::from).into_iter().collect(),
+        "files" => [&input["path"], &input["to"]].iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        "patch" => input["diff"].as_str().unwrap_or("").lines().filter_map(|l| l.strip_prefix("+++ ")).map(|p| p.trim_start_matches("b/").to_string()).filter(|p| p != "/dev/null").collect(),
+        _ => vec![],
     }
 }
 
@@ -611,6 +731,7 @@ pub fn attach(dir: &Path) {
             steer: Arc::default(),
             cancel: Arc::default(),
             thread: false,
+            w: Watch::default(),
         });
     }
     for p in v["proposals"].as_array().into_iter().flatten() {

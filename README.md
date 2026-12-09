@@ -68,6 +68,7 @@ The model gets dedicated tools, so it rarely needs the shell for files:
 - **Running things:** `bash` runs detached, with no terminal. When a command stops for input, atom shows you the prompt and you answer or decline; `sudo` asks through pkexec. Long commands move to the background and report when they finish. `python` is a persistent session like a notebook: variables persist and plots come back as images.
 - **Web:** `fetch`, `search`.
 - **Planning and people:** `todo`, `ask` (the model asks you a question).
+- **Self-tuning:** `settings` lets the model change its own session: effort, model, compaction point, how much tool output it sees, read size, subagent model, reminder interval. `make_tool` turns a repeated command sequence into a project tool (`my_<name>`); parameters arrive as quoted shell variables, tools are stored in atom's data folder rather than the repo, and running one asks for approval like `bash`.
 - **Delegation:** `task` runs a subagent, optionally as a fork that shares your context and prompt cache, or in the background. `agent` runs a team (below).
 - **MCP:** servers from your config, over stdio or streamable HTTP. Big servers sit behind one `mcp` tool so their schemas don't ride along in every request.
 
@@ -80,6 +81,7 @@ The model can run persistent agents in parallel, each on any provider's model:
 - `spawn` starts one in the background; its report arrives when it finishes a turn, waking the main model if it's idle.
 - Agents `message` each other, the main model, or everyone.
 - Anyone can `propose` an idea; the others `vote` with reasons and the main model gets the tally and `decide`s.
+- The main model supervises: `watch` shows an agent's recent tool calls with ✓/✗ and the files it changed, `redirect` stops what it's doing and gives it a correction, and an agent that fails three calls in a row or runs 40 steps without reporting triggers an alert.
 - The main model can `pause`, `resume` and `stop` agents.
 - Every agent's conversation and the team's state are saved after each step. After a crash or restart, agents come back paused and resumable.
 
