@@ -6551,6 +6551,10 @@ mod tests {
         // A vote: bob votes on ann's proposal, main gets the tally and decides.
         let (_, out) = act("ann", json!({"action": "propose", "text": "switch to a table-driven lexer"}));
         assert!(out.contains("proposal 1 sent to 1 voter"), "{out}");
+        // A proposal wakes the voter. Wait for that turn to finish before
+        // measuring whether the decision itself starts another turn.
+        let proposal_report = main_hears(&|s| s.contains("agent bob reports"));
+        assert!(proposal_report.contains("agent bob reports"), "{proposal_report}");
         assert!(act("bob", json!({"action": "vote", "id": 1, "approve": true, "text": "faster"})).0);
         let got = main_hears(&|s| s.contains("tally"));
         assert!(got.contains("proposal 1 tally: 1 for, 0 against") && got.contains("bob: for faster"), "{got}");

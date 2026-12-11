@@ -2778,15 +2778,15 @@ while True:
         let def = query(&tmp, "definition", Some(&file), Some(2), Some(29), None)
             .unwrap()
             .expect("definition handled");
-        assert!(def.contains("src/foo.rs:1:4"), "{def}");
+        assert!(def.replace('\\', "/").contains("src/foo.rs:1:4"), "{def}");
         assert!(def.contains("fn helper() -> usize { 42 }"), "{def}");
 
         // 4. Query references (verifying UTF-16 -> UTF-8 column back-conversion across emoji!)
         let refs = query(&tmp, "references", Some(&file), Some(1), Some(4), None)
             .unwrap()
             .expect("references handled");
-        assert!(refs.contains("src/foo.rs:1:4"), "{refs}");
-        assert!(refs.contains("src/foo.rs:2:29"), "{refs}");
+        assert!(refs.replace('\\', "/").contains("src/foo.rs:1:4"), "{refs}");
+        assert!(refs.replace('\\', "/").contains("src/foo.rs:2:29"), "{refs}");
 
         // 5. Query hover (Markdown fences stripped cleanly)
         let hover = query(&tmp, "hover", Some(&file), Some(1), Some(4), None)
@@ -2810,14 +2810,14 @@ while True:
         let outline = query(&tmp, "outline", Some(&file), None, None, None)
             .unwrap()
             .expect("outline handled");
-        assert!(outline.contains("src/foo.rs:1 struct Demo"), "{outline}");
-        assert!(outline.contains("  src/foo.rs:1 method helper"), "{outline}");
+        assert!(outline.replace('\\', "/").contains("src/foo.rs:1 struct Demo"), "{outline}");
+        assert!(outline.replace('\\', "/").contains("  src/foo.rs:1 method helper"), "{outline}");
 
         // 8. Query workspace symbols (path = None uses active client!)
         let syms = query(&tmp, "symbols", None, None, None, Some("demo"))
             .unwrap()
             .expect("symbols handled");
-        assert!(syms.contains("src/foo.rs:1 fn helper_demo"), "{syms}");
+        assert!(syms.replace('\\', "/").contains("src/foo.rs:1 fn helper_demo"), "{syms}");
 
         // 9. Graceful shutdown via stop_all -> server receives shutdown + exit cleanly
         stop_all();
