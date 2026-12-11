@@ -8,38 +8,22 @@
   <a href="https://github.com/riz3y0/atom/actions/workflows/ci.yml">Builds</a>
 </p>
 
-**Pick a model. Give it a working directory. Keep your hands on the keyboard.**
-
-Atom is a terminal coding agent written in Rust. It can trace a symbol across a repository, edit its callers, and run the tests. Press **F2** to see which files it touched and what actually passed. Edit the code again and the earlier result goes stale.
-
-```text
- ✦ atom   ~/src/orbit (main)                         ✓ verified
- ──────────────────────────────────────────────────────────────
- ❯ Fix the parser for files without a final newline.
-
- ✓ ⌘ Symbol  references → parse_header
- ✓ ◈ Read    src/parser.rs
- ✓ ✎ Edit    src/parser.rs                             +2 −1
- ✓ ❯ Bash    cargo test parser
-
-   The parser now accepts a final line without a newline.
-   All 12 parser tests passed. I didn't run the full suite.
-```
-
-*Example session, condensed.* [How verification works](docs/manual.md#reliability--anti-hallucination-guardrails)
+Atom is a terminal coding agent written in Rust. Trace a symbol across a repository, edit its callers, and run tests in one session. Press **F2** to inspect what changed and which checks passed.
 
 ## Install
 
 **Linux x86-64** or **macOS on Apple silicon**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.1.0/install.sh | sh
+repo=https://raw.githubusercontent.com/riz3y0/atom
+curl -fsSL "$repo/v0.1.0/install.sh" | sh
 ```
 
 **Windows x64** · PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/riz3y0/atom/v0.1.0/install.ps1 | iex
+$repo = "https://raw.githubusercontent.com/riz3y0/atom"
+irm "$repo/v0.1.0/install.ps1" | iex
 ```
 
 The [shell](install.sh) and [PowerShell](install.ps1) installers check the download against the release’s SHA-256 manifest and run `atom --version` before replacing the executable. They use `.local/bin` under your home directory. Add that directory to your PATH if needed, or set `ATOM_INSTALL_DIR` to an absolute path before installing.

@@ -6870,10 +6870,15 @@ pub fn beta(z: i32) -> i32 {
             assert!(!ok && err.starts_with("blocked: don't poll with bare `sleep`"), "cmd={bad_sleep} err={err}");
         }
 
-        // Bounded readiness loop with `timeout ... until ... sleep 0.2` IS allowed!
+        // Stock macOS has no GNU timeout. Bound the same loop with the tool's own timeout.
+        let readiness = if cfg!(target_os = "macos") {
+            "until true; do sleep 0.2; done && echo ready"
+        } else {
+            "timeout 5 bash -c 'until true; do sleep 0.2; done' && echo ready"
+        };
         let (ok, out) = go(
             "bash",
-            json!({"command": "timeout 5 bash -c 'until true; do sleep 0.2; done' && echo ready"}),
+            json!({"command": readiness, "timeout": 5}),
             &c,
         );
         assert!(ok && out.contains("ready"), "{out}");
