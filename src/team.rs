@@ -9,11 +9,14 @@ use crate::config::{Config, write_atomic};
 use crate::providers::Provider;
 use crate::tools::{self, Ctx};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
+
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
@@ -57,10 +60,15 @@ struct Mate {
     report: String,
     /// Messages for its next turn; while it runs they go to `steer` instead.
     inbox: Vec<String>,
+    /// Passive notices (e.g. proposal outcomes) delivered next time it wakes without starting a turn on their own.
+    passive: Vec<String>,
     steer: Arc<Mutex<Vec<String>>>,
     cancel: Arc<AtomicBool>,
-    /// A thread is running its conversation.
+    /// A thread is running its conversation, and its unique thread id.
     thread: bool,
+    thread_id: u64,
+    /// Bumped on pause/stop/redirect so an unwinding cancelled turn never emits a bogus report after resume.
+    turn_gen: u64,
     w: Watch,
 }
 
@@ -69,9 +77,9 @@ struct Mate {
 struct Watch {
     /// Recent tool calls and their outcomes, one line each.
     log: std::collections::VecDeque<String>,
-    /// Files it changed this turn.
+    /// Files it changed this turn (only from succeeded calls).
     files: Vec<String>,
-    /// Tool steps this turn, and failures in a row.
+    /// Tool steps this turn, and consecutive non-read failures.
     steps: u32,
     fails: u32,
     alerted: bool,
@@ -106,10 +114,23 @@ struct Team {
     /// Told to the main agent once after a restart.
     notice: Option<String>,
     proposals: Vec<Proposal>,
+    /// Normalized path -> teammate name that most recently modified it, for conflict warnings.
+    file_owners: Option<HashMap<PathBuf, String>>,
+    /// True while shutdown() is waiting for teammate threads to save and exit.
+    shutting_down: bool,
     dir: Option<PathBuf>,
 }
 
-static TEAM: Mutex<Team> = Mutex::new(Team { mates: Vec::new(), main: Vec::new(), ui: Vec::new(), notice: None, proposals: Vec::new(), dir: None });
+static TEAM: Mutex<Team> = Mutex::new(Team {
+    mates: Vec::new(),
+    main: Vec::new(),
+    ui: Vec::new(),
+    notice: None,
+    proposals: Vec::new(),
+    file_owners: None,
+    shutting_down: false,
+    dir: None,
+});
 static CHANGED: Condvar = Condvar::new();
 
 fn team() -> MutexGuard<'static, Team> {
@@ -136,7 +157,7 @@ pub const MATE: &str = "You are teammate {name} in a team led by the main agent.
 pub fn def() -> Value {
     json!({
         "name": "agent",
-        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}. watch {name}: its recent tool calls and results and the files it changed. redirect {name, text}: stop what it's doing now and continue with your correction. wait {seconds?}: until a message or report arrives. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
+        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). Agents are PUSH-NOTIFIED: when an agent finishes or messages you, atom delivers its report and wakes you automatically even after your turn ends. NEVER poll status or watch in a loop or sleep waiting for agents — continue other work or end your turn cleanly and let them finish on their own. spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}: one-shot summary (never loop). watch {name}: inspect recent tool calls/changed files (use for stuck alerts or review, never to poll). redirect {name, text}: stop what it's doing now and continue with your correction. wait {seconds?}: block until a message or report arrives. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
         "input_schema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["spawn", "message", "status", "watch", "redirect", "wait", "pause", "resume", "stop", "propose", "vote", "decide", "models"]},
             "name": {"type": "string"}, "prompt": {"type": "string"}, "model": {"type": "string"}, "fork": {"type": "boolean"},
@@ -234,17 +255,14 @@ fn start(name: &str, prompt: &str, model: &str, fork: bool, sp: Spawn) -> Result
     if prompt.is_empty() {
         return Err("give the agent a prompt".into());
     }
-    if team().mates.iter().any(|m| m.name == name) {
-        return Err(format!("there is already an agent {name}; message it, or pick another name"));
-    }
     let cfg = config_for(model, &sp)?;
     let shown = if model.is_empty() { cfg.model.clone() } else { model.to_string() };
-    let fork = sp.fork.as_deref().filter(|_| fork);
+    let fork_snap = sp.fork.as_deref().filter(|_| fork);
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut a = Agent::ephemeral(cfg, sp.ctx.fork(), sp.auto.clone(), cancel.clone(), fork);
+    let mut a = Agent::ephemeral(cfg, sp.ctx.fork_subagent(fork_snap.is_some()), sp.auto.clone(), cancel.clone(), fork_snap);
     let mate = MATE.replace("{name}", &name);
     // A fork keeps the parent's system prompt (and so its cache); it learns its role in the prompt.
-    let first = if fork.is_some() {
+    let first = if fork_snap.is_some() {
         format!("{}\n{mate}\n\n{prompt}", crate::agent::FORK)
     } else {
         a.system += &format!("\n\n{mate}");
@@ -252,51 +270,145 @@ fn start(name: &str, prompt: &str, model: &str, fork: bool, sp: Spawn) -> Result
     };
     a.who = name.clone();
     a.fallback = sp.parent.clone().filter(|p| p.model != a.api.cfg.model || p.base_url != a.api.cfg.base_url);
-    a.persist = team().dir.as_ref().map(|d| d.join("agents").join(format!("{name}.json")));
     let steer = a.steer.clone();
+    let tid = NEXT_THREAD_ID.fetch_add(1, Relaxed);
     {
+        // Single lock check + insert eliminates TOCTOU duplicate-name race.
         let mut t = team();
-        t.mates.push(Mate { name: name.clone(), model: shown.clone(), status: Status::Running, doing: "starting".into(), report: String::new(), inbox: vec![], steer, cancel, thread: true, w: Watch::default() });
+        if t.mates.iter().any(|m| m.name == name) {
+            return Err(format!("there is already an agent {name}; message it, or pick another name"));
+        }
+        a.persist = t.dir.as_ref().map(|d| d.join("agents").join(format!("{name}.json")));
+        t.mates.push(Mate {
+            name: name.clone(),
+            model: shown.clone(),
+            status: Status::Running,
+            doing: "starting".into(),
+            report: String::new(),
+            inbox: vec![],
+            passive: vec![],
+            steer,
+            cancel,
+            thread: true,
+            thread_id: tid,
+            turn_gen: 0,
+            w: Watch::default(),
+        });
         save_meta(&t);
     }
     let n = name.clone();
-    thread::spawn(move || work(n, a, Some(first)));
-    Ok(format!("agent {name} started on {shown}; its report comes to you when it finishes a turn, so keep working"))
+    thread::spawn(move || work(n, tid, a, Some(first)));
+    Ok(format!("agent {name} started on {shown}; it is push-notified and delivers its report automatically when finished — keep working or finish your turn, do NOT poll status/watch"))
+}
+
+struct ThreadGuard {
+    name: String,
+    tid: u64,
+}
+
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        let mut t = team();
+        if let Some(m) = find(&mut t, &self.name) {
+            if m.thread_id == self.tid {
+                m.thread = false;
+            }
+        }
+        CHANGED.notify_all();
+    }
 }
 
 /// An agent's thread: a turn per batch of input, then a report to main,
-/// then wait for messages (or a resume), until stopped.
-fn work(name: String, mut a: Agent, mut next: Option<String>) {
+/// then wait for messages (or a resume), until stopped or shutting down.
+fn work(name: String, tid: u64, mut a: Agent, mut next: Option<String>) {
+    let _guard = ThreadGuard { name: name.clone(), tid };
+    let cwd = a.cwd().to_path_buf();
     loop {
-        let Some(input) = next.take().or_else(|| wait_input(&name)) else { return };
+        let Some(input) = next.take().or_else(|| wait_input(&name, tid)) else { return };
         a.cancel.store(false, Relaxed);
-        if let Some(m) = find(&mut team(), &name) {
+        let my_gen = {
+            let mut t = team();
+            if t.shutting_down {
+                return;
+            }
+            let Some(m) = find(&mut t, &name).filter(|m| m.thread_id == tid) else { return };
             m.status = Status::Running;
             m.doing = "thinking".into();
             (m.w.files, m.w.steps, m.w.fails, m.w.alerted) = (vec![], 0, 0, false);
-        }
+            m.turn_gen
+        };
+        let before_stats = a.stats();
         let (mut last, mut err) = (String::new(), None);
+        let mut pending_files: HashMap<String, Vec<String>> = HashMap::new();
+        let mut pending_tools: HashMap<String, String> = HashMap::new();
         a.turn(input, &mut |e| match e {
             Ev::TextStart => last.clear(),
             Ev::Text(t) => last.push_str(&t),
-            Ev::Tool { name: tool, input, .. } => {
-                if let Some(m) = find(&mut team(), &name) {
+            Ev::Tool { id, name: tool, input } => {
+                // Clear earlier narration so a stale step-1 message is never reported on later failure.
+                last.clear();
+                pending_tools.insert(id.clone(), tool.clone());
+                let touched = changed_files(&tool, &input);
+                if !touched.is_empty() {
+                    pending_files.insert(id, touched);
+                }
+                let mut t = team();
+                if let Some(m) = find(&mut t, &name).filter(|m| m.thread_id == tid) {
                     m.doing = format!("{tool} {}", tools::summary(&tool, &input)).chars().take(100).collect();
                     m.w.steps += 1;
                     m.w.note(format!("→ {}", m.doing));
-                    for f in changed_files(&tool, &input) {
+                }
+            }
+            Ev::ToolOut { id, ok, out } => {
+                let tool_name = pending_tools.remove(&id);
+                let files = pending_files.remove(&id).unwrap_or_default();
+                let mut t = team();
+                if !t.mates.iter().any(|m| m.name == name && m.thread_id == tid) {
+                    return;
+                }
+                let is_read = matches!(tool_name.as_deref(), Some("read" | "grep" | "glob"));
+                let mut conflict_notes = vec![];
+                if ok && !files.is_empty() {
+                    let active_others: Vec<String> = t
+                        .mates
+                        .iter()
+                        .filter(|m| m.name != name && m.status != Status::Stopped)
+                        .map(|m| m.name.clone())
+                        .collect();
+                    let owners = t.file_owners.get_or_insert_with(HashMap::new);
+                    for f in &files {
+                        let norm = tools::normalize_path(&cwd, f);
+                        if let Some(prev) = owners.get(&norm) {
+                            if prev != &name && active_others.iter().any(|o| o == prev) {
+                                conflict_notes.push((f.clone(), prev.clone()));
+                            }
+                        }
+                        owners.insert(norm, name.clone());
+                    }
+                }
+                for (f, prev) in conflict_notes {
+                    t.main.push(format!(
+                        "[atom: file conflict warning: agent {name} edited {f}, which was also edited by active agent {prev}. Review both changes before combining.]"
+                    ));
+                    t.ui.push(format!("file conflict: {name} & {prev} both edited {f}"));
+                    CHANGED.notify_all();
+                }
+                let Some(m) = find(&mut t, &name).filter(|m| m.thread_id == tid) else { return };
+                if ok {
+                    for f in files {
                         if !m.w.files.contains(&f) {
                             m.w.files.push(f);
                         }
                     }
                 }
-            }
-            Ev::ToolOut { ok, out, .. } => {
-                let mut t = team();
-                let Some(m) = find(&mut t, &name) else { return };
                 let first: String = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(100).collect();
                 m.w.note(format!("  {} {first}", if ok { "✓" } else { "✗" }));
-                m.w.fails = if ok { 0 } else { m.w.fails + 1 };
+                if !ok {
+                    m.w.fails += 1;
+                } else if !is_read {
+                    // Do not let an intervening read/grep/glob reset consecutive non-read failures.
+                    m.w.fails = 0;
+                }
                 // Tell main when an agent looks stuck, once per turn.
                 let why = if m.w.fails >= 3 {
                     Some(format!("its last {} tool calls failed", m.w.fails))
@@ -316,8 +428,48 @@ fn work(name: String, mut a: Agent, mut next: Option<String>) {
             Ev::Error(e) => err = Some(e),
             _ => {}
         });
+        // Roll teammate token & cost usage into the main session's totals.
+        let after_stats = a.stats();
+        let d_fresh = after_stats.fresh.saturating_sub(before_stats.fresh);
+        let d_cw = after_stats.cache_write.saturating_sub(before_stats.cache_write);
+        let d_cached = after_stats.cached.saturating_sub(before_stats.cached);
+        let d_out = after_stats.out.saturating_sub(before_stats.out);
+        let d_reas = after_stats.reasoning.saturating_sub(before_stats.reasoning);
+        let d_cost = (after_stats.cost - before_stats.cost).max(0.0);
+        if d_fresh + d_cw + d_cached + d_out + d_reas > 0 {
+            crate::agent::record_sub_usage(
+                &a.api.cfg.model,
+                crate::api::Usage {
+                    input: d_fresh,
+                    cache_write: d_cw,
+                    cache_read: d_cached,
+                    output: d_out,
+                    reasoning: d_reas,
+                    cost: (d_cost > 0.0).then_some(d_cost),
+                },
+            );
+        }
+
         let mut t = team();
-        let Some(m) = find(&mut t, &name) else { return };
+        if t.shutting_down {
+            save_meta(&t);
+            return;
+        }
+        let Some(m) = find(&mut t, &name).filter(|m| m.thread_id == tid) else { return };
+        match m.status {
+            Status::Stopped => {
+                m.w.redirect = false;
+                save_meta(&t);
+                return;
+            }
+            Status::Paused => {
+                m.w.redirect = false;
+                m.doing = "paused".into();
+                save_meta(&t);
+                continue;
+            }
+            _ => {}
+        }
         // Cut short by a redirect: go straight on with the correction.
         if m.w.redirect {
             m.w.redirect = false;
@@ -325,30 +477,24 @@ fn work(name: String, mut a: Agent, mut next: Option<String>) {
             save_meta(&t);
             continue;
         }
-        match m.status {
-            Status::Stopped => {
-                m.thread = false;
-                save_meta(&t);
-                return;
-            }
-            Status::Paused => {
-                m.doing = "paused".into();
-                save_meta(&t);
-                continue;
-            }
-            _ => {}
+        // If pause->resume happened while this cancelled turn was unwinding, skip emitting a bogus report.
+        if m.turn_gen != my_gen {
+            save_meta(&t);
+            continue;
         }
-        let report = match (last.trim(), err) {
+        let mut report = match (last.trim(), err) {
             ("", Some(e)) => format!("(failed: {e})"),
+            (r, Some(e)) => format!("(failed: {e})\npartial output:\n{r}"),
             ("", None) => "(no report)".into(),
-            (r, _) => r.to_string(),
+            (r, None) => r.to_string(),
         };
         // Its model was rejected and it ran on main's instead: say so, once.
-        let report = match a.fell_back.take() {
-            Some(n) => format!("{report}\n{n}"),
-            None => report,
-        };
-        let report = if m.w.files.is_empty() { report } else { format!("{report}\n[files changed: {}]", m.w.files.join(", ")) };
+        if let Some(n) = a.fell_back.take() {
+            report += &format!("\n{n}");
+        }
+        if !m.w.files.is_empty() {
+            report += &format!("\n[files changed: {}]", m.w.files.join(", "));
+        }
         m.status = Status::Idle;
         m.doing.clear();
         m.report = report.clone();
@@ -359,14 +505,16 @@ fn work(name: String, mut a: Agent, mut next: Option<String>) {
     }
 }
 
-/// Block until the agent has input to act on; None once it's stopped.
-fn wait_input(name: &str) -> Option<String> {
+/// Block until the agent has input to act on; None once it's stopped or shutting down.
+fn wait_input(name: &str, tid: u64) -> Option<String> {
     let mut t = team();
     loop {
-        let m = find(&mut t, name)?;
+        if t.shutting_down {
+            return None;
+        }
+        let m = find(&mut t, name).filter(|m| m.thread_id == tid)?;
         match m.status {
             Status::Stopped => {
-                m.thread = false;
                 save_meta(&t);
                 return None;
             }
@@ -375,8 +523,10 @@ fn wait_input(name: &str) -> Option<String> {
                 let mut msgs: Vec<String> = std::mem::take(&mut m.inbox);
                 msgs.extend(m.steer.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
                 if !msgs.is_empty() {
+                    let mut all = std::mem::take(&mut m.passive);
+                    all.extend(msgs);
                     save_meta(&t);
-                    return Some(msgs.join("\n\n"));
+                    return Some(all.join("\n\n"));
                 }
             }
         }
@@ -532,6 +682,7 @@ fn redirect(name: &str, text: &str) -> Result<String, String> {
     m.inbox.insert(0, format!("[atom: main redirects you; drop what you were doing] {text}"));
     if m.status == Status::Running {
         m.w.redirect = true;
+        m.turn_gen = m.turn_gen.wrapping_add(1);
         m.cancel.store(true, Relaxed);
     }
     save_meta(&t);
@@ -541,9 +692,20 @@ fn redirect(name: &str, text: &str) -> Result<String, String> {
 /// Files a tool call changes, for supervision.
 fn changed_files(tool: &str, input: &Value) -> Vec<String> {
     match tool {
-        "write" | "edit" => input["path"].as_str().map(String::from).into_iter().collect(),
-        "files" => [&input["path"], &input["to"]].iter().filter_map(|v| v.as_str().map(String::from)).collect(),
-        "patch" => input["diff"].as_str().unwrap_or("").lines().filter_map(|l| l.strip_prefix("+++ ")).map(|p| p.trim_start_matches("b/").to_string()).filter(|p| p != "/dev/null").collect(),
+        "write" | "edit" => input["path"].as_str().filter(|s| !s.is_empty()).map(String::from).into_iter().collect(),
+        "files" if input["op"].as_str() != Some("mkdir") => [&input["path"], &input["to"]]
+            .iter()
+            .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+            .collect(),
+        "patch" => input["diff"]
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .filter_map(|l| l.strip_prefix("+++ "))
+            .map(|p| p.split('\t').next().unwrap_or(p).trim())
+            .filter(|p| !p.is_empty() && *p != "/dev/null")
+            .map(|p| p.strip_prefix("b/").unwrap_or(p).to_string())
+            .collect(),
         _ => vec![],
     }
 }
@@ -555,6 +717,8 @@ fn halt(name: &str, to: Status) -> Result<String, String> {
         return Err(format!("{name} is already stopped"));
     }
     m.status = to;
+    m.w.redirect = false;
+    m.turn_gen = m.turn_gen.wrapping_add(1);
     m.cancel.store(true, Relaxed);
     save_meta(&t);
     Ok(format!("{name} {}; its conversation is kept, resume it any time", to.name()))
@@ -568,34 +732,41 @@ fn resume(name: &str, sp: Spawn) -> Result<String, String> {
     if m.status.live() {
         return Err(format!("{name} is already {}", m.status.name()));
     }
-    m.status = Status::Idle;
-    m.inbox.insert(0, note);
     if m.thread {
+        m.status = Status::Idle;
+        m.inbox.insert(0, note);
         save_meta(&t);
         return Ok(format!("{name} resumed"));
     }
-    // No thread (stopped, or from before a restart): rebuild it from disk.
+    // No thread (stopped, or from before a restart): validate and rebuild before mutating state.
     let path = dir.map(|d| d.join("agents").join(format!("{name}.json"))).ok_or("no session to resume from")?;
     let conv: Value = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or_else(|| format!("{name}'s conversation wasn't saved"))?;
+    let model = m.model.clone();
+    let cfg = config_for(&model, &Spawn { fork: None, ..sp.clone_parts() })?;
     let snap = Snapshot {
         system: conv["system"].as_str().unwrap_or("").into(),
         tools: conv["tools"].clone(),
         msgs: conv["msgs"].as_array().cloned().unwrap_or_default(),
-        mcp: None,
+        mcp: conv["mcp"].as_u64(),
         model: String::new(),
+        cache_key: format!("atom-mate-{name}"),
     };
-    let model = m.model.clone();
-    let cfg = config_for(&model, &Spawn { fork: None, ..sp.clone_parts() })?;
+    let saved_ctx = conv["ctx"].as_u64().unwrap_or(0);
     m.cancel = Arc::new(AtomicBool::new(false));
-    let mut a = Agent::ephemeral(cfg, sp.ctx.fork(), sp.auto.clone(), m.cancel.clone(), Some(&snap));
+    let mut a = Agent::ephemeral(cfg, sp.ctx.fork_subagent(false), sp.auto.clone(), m.cancel.clone(), Some(&snap));
+    a.set_ctx_tokens(saved_ctx);
     a.who = name.to_string();
     a.fallback = sp.parent.clone().filter(|p| p.model != a.api.cfg.model || p.base_url != a.api.cfg.base_url);
     a.persist = Some(path);
     m.steer = a.steer.clone();
+    let tid = NEXT_THREAD_ID.fetch_add(1, Relaxed);
+    m.status = Status::Idle;
+    m.inbox.insert(0, note);
     m.thread = true;
+    m.thread_id = tid;
     save_meta(&t);
     let n = name.to_string();
-    thread::spawn(move || work(n, a, None));
+    thread::spawn(move || work(n, tid, a, None));
     Ok(format!("{name} resumed from its saved conversation"))
 }
 
@@ -663,8 +834,14 @@ fn decide(id: usize, accept: bool, text: &str) -> Result<String, String> {
     let p = t.proposals.iter_mut().find(|p| p.id == id && p.open).ok_or_else(|| format!("no open proposal {id}"))?;
     p.open = false;
     let msg = format!("[atom: main {} proposal {id}] {text}", if accept { "accepted" } else { "rejected" });
+    // Steer running teammates immediately, but deliver passively to idle/paused teammates
+    // so they don't burn a full LLM turn just to acknowledge a proposal decision.
     for m in t.mates.iter_mut().filter(|m| m.status != Status::Stopped) {
-        post(m, msg.clone());
+        if m.status == Status::Running {
+            m.steer.lock().unwrap_or_else(|e| e.into_inner()).push(msg.clone());
+        } else {
+            m.passive.push(msg.clone());
+        }
     }
     save_meta(&t);
     Ok(format!("proposal {id} {}", if accept { "accepted" } else { "rejected" }))
@@ -681,8 +858,12 @@ pub fn main_news() -> bool {
 /// that were working.
 pub fn take_main() -> Vec<String> {
     let mut t = team();
+    let had_main = !t.main.is_empty();
     let mut v: Vec<String> = t.notice.take().into_iter().collect();
     v.append(&mut t.main);
+    if had_main {
+        save_meta(&t);
+    }
     v
 }
 
@@ -709,8 +890,19 @@ pub fn attach(dir: &Path) {
         m.status = Status::Stopped;
     }
     CHANGED.notify_all();
-    *t = Team { mates: vec![], main: vec![], ui: vec![], notice: None, proposals: vec![], dir: Some(dir.to_path_buf()) };
+    *t = Team {
+        mates: vec![],
+        main: vec![],
+        ui: vec![],
+        notice: None,
+        proposals: vec![],
+        file_owners: None,
+        shutting_down: false,
+        dir: Some(dir.to_path_buf()),
+    };
     let Some(v) = fs::read_to_string(dir.join("agents").join("team.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return };
+    // Restore unread main queue so crash/restart never drops reports, messages, or tallies.
+    t.main = v["main"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
     let mut woke = vec![];
     for m in v["mates"].as_array().into_iter().flatten() {
         let mut status = Status::parse(m["status"].as_str().unwrap_or(""));
@@ -720,7 +912,12 @@ pub fn attach(dir: &Path) {
             woke.push(format!("{name} ({})", if doing.is_empty() { status.name() } else { &doing }));
             status = Status::Paused;
         }
-        let inbox = m["inbox"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        let mut inbox: Vec<String> = m["inbox"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        // Preserve any steer messages that were in flight before restart/crash.
+        for s in m["steer"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+            inbox.push(s.to_string());
+        }
+        let passive: Vec<String> = m["passive"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
         t.mates.push(Mate {
             name,
             model: m["model"].as_str().unwrap_or("").into(),
@@ -728,9 +925,12 @@ pub fn attach(dir: &Path) {
             doing,
             report: m["report"].as_str().unwrap_or("").into(),
             inbox,
+            passive,
             steer: Arc::default(),
             cancel: Arc::default(),
             thread: false,
+            thread_id: 0,
+            turn_gen: 0,
             w: Watch::default(),
         });
     }
@@ -755,15 +955,30 @@ pub fn attach(dir: &Path) {
     }
 }
 
-/// On exit: working agents are paused (and resumable next time).
+/// On exit: pause working agents and wait (bounded ~2s) for teammate threads
+/// to finish saving their conversations cleanly before exiting.
 pub fn shutdown() {
     let mut t = team();
+    t.shutting_down = true;
     for m in &mut t.mates {
         if m.status.live() {
             m.status = Status::Paused;
+            m.w.redirect = false;
+            m.turn_gen = m.turn_gen.wrapping_add(1);
             m.cancel.store(true, Relaxed);
         }
     }
+    save_meta(&t);
+    CHANGED.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while t.mates.iter().any(|m| m.thread) {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+        if rem.is_zero() {
+            break;
+        }
+        t = CHANGED.wait_timeout(t, rem.min(Duration::from_millis(50))).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    t.shutting_down = false;
     save_meta(&t);
 }
 
@@ -773,7 +988,19 @@ fn save_meta(t: &Team) {
     let mates: Vec<Value> = t
         .mates
         .iter()
-        .map(|m| json!({"name": m.name, "model": m.model, "status": m.status.name(), "doing": m.doing, "report": m.report, "inbox": m.inbox}))
+        .map(|m| {
+            let steer: Vec<String> = m.steer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            json!({
+                "name": m.name,
+                "model": m.model,
+                "status": m.status.name(),
+                "doing": m.doing,
+                "report": m.report,
+                "inbox": m.inbox,
+                "steer": steer,
+                "passive": m.passive,
+            })
+        })
         .collect();
     let proposals: Vec<Value> = t
         .proposals
@@ -782,13 +1009,13 @@ fn save_meta(t: &Team) {
         .collect();
     let d = dir.join("agents");
     let _ = fs::create_dir_all(&d);
-    let _ = write_atomic(&d.join("team.json"), json!({"mates": mates, "proposals": proposals}).to_string().as_bytes());
+    let _ = write_atomic(&d.join("team.json"), json!({"mates": mates, "proposals": proposals, "main": t.main}).to_string().as_bytes());
 }
 
-/// An agent's conversation, saved after each step.
-pub fn save_conversation(path: &Path, system: &str, tools: &Value, msgs: &[Value]) {
+/// An agent's conversation, saved after each step (including MCP generation & context tokens).
+pub fn save_conversation(path: &Path, system: &str, tools: &Value, msgs: &[Value], mcp: Option<u64>, ctx: u64) {
     if let Some(d) = path.parent() {
         let _ = fs::create_dir_all(d);
     }
-    let _ = write_atomic(path, json!({"system": system, "tools": tools, "msgs": msgs}).to_string().as_bytes());
+    let _ = write_atomic(path, json!({"system": system, "tools": tools, "msgs": msgs, "mcp": mcp, "ctx": ctx}).to_string().as_bytes());
 }

@@ -13,7 +13,7 @@ use crate::config::{home, now_ms};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -75,6 +75,25 @@ fn head(p: &Path, n: usize) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
+/// The last `n` bytes of a file (if larger than `min_len`), skipping a leading partial line.
+fn tail(p: &Path, n: usize, min_len: u64) -> Option<String> {
+    let mut f = fs::File::open(p).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= min_len {
+        return None;
+    }
+    let start = len.saturating_sub(n as u64);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut b = vec![];
+    f.read_to_end(&mut b).ok()?;
+    let s = String::from_utf8_lossy(&b);
+    if start > 0 {
+        s.split_once('\n').map(|(_, rest)| rest.to_string())
+    } else {
+        Some(s.into_owned())
+    }
+}
+
 fn mtime(p: &Path) -> SystemTime {
     fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
@@ -88,22 +107,60 @@ fn short(s: &str, n: usize) -> String {
     o
 }
 
+fn claude_user_title(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        let t = s.trim();
+        return (!t.is_empty() && !t.starts_with('<')).then(|| short(t, 70));
+    }
+    content.as_array()?.iter().find_map(|b| {
+        (b["type"] == "text")
+            .then(|| b["text"].as_str())
+            .flatten()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.starts_with('<'))
+            .map(|t| short(t, 70))
+    })
+}
+
+fn is_codex_injected(s: &str) -> bool {
+    let t = s.trim_start();
+    ["<environment_context>", "<user_instructions>", "<INSTRUCTIONS>", "<permissions"]
+        .iter()
+        .any(|tag| t.starts_with(tag))
+}
+
 fn claude_sessions(cwd: &Path) -> Vec<Foreign> {
+    claude_sessions_in(&claude_dir(cwd))
+}
+
+fn claude_sessions_in(dir: &Path) -> Vec<Foreign> {
+    const HEAD_BYTES: usize = 256 << 10;
     let mut v = vec![];
-    for e in fs::read_dir(claude_dir(cwd)).into_iter().flatten().flatten() {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
         if p.extension().is_none_or(|x| x != "jsonl") {
             continue;
         }
         let (mut title, mut first) = (None, None);
-        for l in head(&p, 256 << 10).lines() {
+        for l in head(&p, HEAD_BYTES).lines() {
             let Ok(r) = serde_json::from_str::<Value>(l) else { continue };
-            if let Some(t) = r["aiTitle"].as_str() {
+            if let Some(t) = r["aiTitle"].as_str().filter(|t| !t.trim().is_empty()) {
                 title = Some(t.to_string());
                 break;
             }
             if first.is_none() && r["type"] == "user" && r["isMeta"] != true {
-                first = r["message"]["content"].as_str().filter(|s| !s.starts_with('<')).map(|s| short(s, 70));
+                first = claude_user_title(&r["message"]["content"]);
+            }
+        }
+        if title.is_none() {
+            if let Some(end_chunk) = tail(&p, 64 << 10, HEAD_BYTES as u64) {
+                for l in end_chunk.lines().rev() {
+                    let Ok(r) = serde_json::from_str::<Value>(l) else { continue };
+                    if let Some(t) = r["aiTitle"].as_str().filter(|t| !t.trim().is_empty()) {
+                        title = Some(t.to_string());
+                        break;
+                    }
+                }
             }
         }
         let Some(title) = title.or(first) else { continue };
@@ -114,8 +171,12 @@ fn claude_sessions(cwd: &Path) -> Vec<Foreign> {
 }
 
 fn codex_sessions(cwd: &Path) -> Vec<Foreign> {
+    codex_sessions_in(&home().join(".codex/sessions"), cwd)
+}
+
+fn codex_sessions_in(root: &Path, cwd: &Path) -> Vec<Foreign> {
     let mut v = vec![];
-    let mut stack = vec![home().join(".codex/sessions")];
+    let mut stack = vec![root.to_path_buf()];
     let cwd = cwd.to_string_lossy();
     while let Some(d) = stack.pop() {
         for e in fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -127,15 +188,31 @@ fn codex_sessions(cwd: &Path) -> Vec<Foreign> {
             if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-")) {
                 continue;
             }
-            let text = head(&p, 256 << 10);
-            let Some(meta) = text.lines().next().and_then(|l| serde_json::from_str::<Value>(l).ok()) else { continue };
+            let Ok(file) = fs::File::open(&p) else { continue };
+            let mut reader = BufReader::new(file);
+            let mut first_line = String::new();
+            if reader.read_line(&mut first_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let Ok(meta) = serde_json::from_str::<Value>(&first_line) else { continue };
             if meta["payload"]["cwd"].as_str() != Some(&*cwd) {
                 continue;
             }
+            // Only read up to 256KB for the title after line-1 cwd matches.
+            let mut rest = vec![];
+            let _ = reader.take(256 << 10).read_to_end(&mut rest);
+            let text = String::from_utf8_lossy(&rest);
             let title = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|r| {
                 let p = &r["payload"];
                 (p["type"] == "message" && p["role"] == "user")
-                    .then(|| p["content"].as_array()?.iter().find_map(|c| c["text"].as_str().filter(|t| !t.starts_with('<')).map(|t| short(t, 70))))
+                    .then(|| {
+                        p["content"].as_array()?.iter().find_map(|c| {
+                            c["text"]
+                                .as_str()
+                                .filter(|t| !t.trim().is_empty() && !is_codex_injected(t))
+                                .map(|t| short(t, 70))
+                        })
+                    })
                     .flatten()
             });
             let Some(title) = title else { continue };
@@ -252,10 +329,6 @@ fn clean_id(id: &str) -> String {
     if s.is_empty() { "call".into() } else { s }
 }
 
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// `offset`/`limit` of a read, carried over when set (1-based everywhere).
 fn page(mut v: Value, i: &Value) -> Value {
     for k in ["offset", "limit"] {
@@ -270,21 +343,48 @@ fn page(mut v: Value, i: &Value) -> Value {
 /// anything else keeps its input under a `claude_` name.
 fn from_claude(name: &str, i: &Value) -> (String, Value) {
     let path = i["file_path"].clone();
-    let at = || i["path"].as_str().unwrap_or(".").to_string();
     let v = match name {
         "Bash" => json!({"command": i["command"]}),
         "Read" => page(json!({"path": path}), i),
         "Write" => json!({"path": path, "content": i["content"]}),
         "Edit" => json!({"path": path, "old_string": i["old_string"], "new_string": i["new_string"], "replace_all": i["replace_all"].as_bool().unwrap_or(false)}),
+        "MultiEdit" => return ("edit".into(), json!({"path": path, "edits": i["edits"]})),
         "WebFetch" => json!({"url": i["url"]}),
         "WebSearch" => json!({"query": i["query"]}),
         "Task" | "Agent" => json!({"prompt": i["prompt"]}),
-        "Grep" => json!({"command": format!("rg -n {} {}", quote(i["pattern"].as_str().unwrap_or("")), quote(&at()))}),
-        "Glob" => json!({"command": format!("fd --glob {} {}", quote(i["pattern"].as_str().unwrap_or("")), quote(&at()))}),
+        "Grep" => {
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            if let Some(g) = i["glob"].as_str() {
+                v["glob"] = g.into();
+            }
+            if i["-i"] == true {
+                v["ignore_case"] = true.into();
+            }
+            if let Some(c) = i["-C"].as_u64().or(i["context"].as_u64()) {
+                v["context"] = c.into();
+            }
+            if i["output_mode"].as_str() == Some("files_with_matches") {
+                v["files_only"] = true.into();
+            }
+            if let Some(m) = i["head_limit"].as_u64() {
+                v["max"] = m.into();
+            }
+            return ("grep".into(), v);
+        }
+        "Glob" => {
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            return ("glob".into(), v);
+        }
         _ => return (format!("claude_{}", clean_id(name)), i.clone()),
     };
     let atom = match name {
-        "Bash" | "Grep" | "Glob" => "bash",
+        "Bash" => "bash",
         "Task" | "Agent" => "task",
         "WebFetch" => "fetch",
         "WebSearch" => "search",
@@ -300,7 +400,62 @@ fn to_claude(name: &str, i: &Value) -> (String, Value) {
         "bash" => json!({"command": i["command"], "description": "run by atom"}),
         "read" => page(json!({"file_path": path}), i),
         "write" => json!({"file_path": path, "content": i["content"]}),
-        "edit" => json!({"file_path": path, "old_string": i["old_string"], "new_string": i["new_string"], "replace_all": i["replace_all"].as_bool().unwrap_or(false)}),
+        "edit" => {
+            if let Some(edits) = i["edits"].as_array().filter(|a| !a.is_empty()) {
+                if edits.len() == 1 {
+                    let e = &edits[0];
+                    json!({
+                        "file_path": path,
+                        "old_string": e["old_string"],
+                        "new_string": e["new_string"],
+                        "replace_all": e["replace_all"].as_bool().unwrap_or(false),
+                    })
+                } else {
+                    let norm: Vec<Value> = edits
+                        .iter()
+                        .map(|e| {
+                            json!({
+                                "old_string": e["old_string"],
+                                "new_string": e["new_string"],
+                                "replace_all": e["replace_all"].as_bool().unwrap_or(false),
+                            })
+                        })
+                        .collect();
+                    return ("MultiEdit".into(), json!({"file_path": path, "edits": norm}));
+                }
+            } else {
+                json!({"file_path": path, "old_string": i["old_string"], "new_string": i["new_string"], "replace_all": i["replace_all"].as_bool().unwrap_or(false)})
+            }
+        }
+        "grep" => {
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            if let Some(g) = i["glob"].as_str() {
+                v["glob"] = g.into();
+            }
+            if i["ignore_case"] == true {
+                v["-i"] = true.into();
+            }
+            if let Some(c) = i["context"].as_u64() {
+                v["-C"] = c.into();
+            }
+            if i["files_only"] == true {
+                v["output_mode"] = "files_with_matches".into();
+            }
+            if let Some(m) = i["max"].as_u64() {
+                v["head_limit"] = m.into();
+            }
+            return ("Grep".into(), v);
+        }
+        "glob" => {
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            return ("Glob".into(), v);
+        }
         "fetch" => json!({"url": i["url"], "prompt": "Fetched by atom."}),
         "search" => json!({"query": i["query"]}),
         "task" => json!({"description": short(i["prompt"].as_str().unwrap_or("subtask"), 40), "prompt": i["prompt"], "subagent_type": "general-purpose"}),
@@ -331,23 +486,28 @@ pub fn import(f: &Foreign, budget_chars: usize) -> Res<Imported> {
     };
     conv.close();
     let msgs = conv.msgs;
-    // Keep the newest part that fits, starting at a user message with text
-    // in it; results there whose calls were cut off are dropped with them.
+    // Keep the newest part that fits, preferring a user message with text;
+    // if no later text user message fits, split at a clean tool-round boundary
+    // (assistant message right after a tool_result turn) so long tool-only
+    // sessions still respect `budget_chars`.
     let size = |m: &Value| m.to_string().len();
     let has_text = |m: &Value| m["role"] == "user" && m["content"].as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text"));
-    let (mut start, mut total) = (msgs.len(), 0);
+    let (mut text_start, mut round_start, mut total) = (None, None, 0usize);
     for i in (0..msgs.len()).rev() {
-        total += size(&msgs[i]);
-        if total > budget_chars && start < msgs.len() {
+        let m_size = size(&msgs[i]);
+        if total + m_size > budget_chars && (text_start.is_some() || round_start.is_some()) {
             break;
         }
+        total += m_size;
         if has_text(&msgs[i]) {
-            start = i;
+            text_start = Some(i);
+        } else if msgs[i]["role"] == "assistant" {
+            round_start = Some(i);
         }
     }
-    let start = if start == msgs.len() { 0 } else { start };
+    let start = text_start.or(round_start).unwrap_or(0);
     let mut msgs = msgs[start..].to_vec();
-    if start > 0 {
+    if start > 0 && msgs.first().is_some_and(|m| m["role"] == "user") {
         msgs[0]["content"].as_array_mut().unwrap().retain(|b| b["type"] != "tool_result");
     }
     let db = is_db(f.kind);
@@ -374,8 +534,24 @@ pub fn import(f: &Foreign, budget_chars: usize) -> Res<Imported> {
 
 fn claude_conv(recs: &[Value]) -> (Conv, Value) {
     let by: HashMap<&str, &Value> = recs.iter().filter_map(|r| Some((r["uuid"].as_str()?, r))).collect();
-    // The active branch ends at the newest main-chain record.
-    let leaf = recs.iter().rev().find(|r| r["uuid"].is_string() && r["isSidechain"] != true).and_then(|r| r["uuid"].as_str());
+    // Choose the last actual main-chain conversation entry (`user`/`assistant`),
+    // ignoring trailing standalone snapshots/progress records with parentUuid: null.
+    let leaf = recs
+        .iter()
+        .rev()
+        .find(|r| {
+            r["uuid"].is_string()
+                && r["isSidechain"] != true
+                && matches!(r["type"].as_str(), Some("user" | "assistant"))
+                && r["isMeta"] != true
+        })
+        .or_else(|| {
+            recs.iter()
+                .rev()
+                .find(|r| r["uuid"].is_string() && r["isSidechain"] != true && matches!(r["type"].as_str(), Some("user" | "assistant")))
+        })
+        .or_else(|| recs.iter().rev().find(|r| r["uuid"].is_string() && r["isSidechain"] != true))
+        .and_then(|r| r["uuid"].as_str());
     let mut chain = vec![];
     let mut cur = leaf;
     while let Some(u) = cur {
@@ -438,8 +614,8 @@ fn codex_conv(recs: &[Value]) -> (Conv, Value) {
                 for part in p["content"].as_array().into_iter().flatten() {
                     let s = part["text"].as_str().unwrap_or("");
                     match role {
-                        // Injected context blocks (<environment_context>, …) aren't the user's words.
-                        "user" if !s.starts_with('<') => c.text("user", s),
+                        // Injected system wrapper blocks (<environment_context>, …) aren't the user's words.
+                        "user" if !is_codex_injected(s) => c.text("user", s),
                         "assistant" => c.text("assistant", s),
                         _ => {}
                     }
@@ -509,7 +685,19 @@ fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\0', "").replace('\'', "''"))
 }
 
+/// Escape an argument for sqlite3 CLI dot-commands (e.g. `.backup "..."`).
+fn dot_arg(s: &str) -> String {
+    let clean = s
+        .replace('\0', "")
+        .replace(['\r', '\n'], "")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!("\"{clean}\"")
+}
+
 /// Run SQL through the sqlite3 CLI; rows of every statement come back as JSON.
+/// Writes stdin on a helper thread so SQL payloads >64KB can never deadlock
+/// against sqlite3's stdout/stderr pipes.
 fn sqlite(db: &Path, sql: &str, write: bool) -> Res<Vec<Value>> {
     let mut cmd = Command::new("sqlite3");
     if !write {
@@ -523,11 +711,15 @@ fn sqlite(db: &Path, sql: &str, write: bool) -> Res<Vec<Value>> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("sqlite3: {e} (it is needed for OpenCode sessions)"))?;
-    child.stdin.take().unwrap().write_all(sql.as_bytes()).map_err(|e| format!("sqlite3: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let payload = sql.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&payload));
     let out = child.wait_with_output().map_err(|e| format!("sqlite3: {e}"))?;
+    let write_res = writer.join().map_err(|_| "sqlite3: stdin writer panicked".to_string())?;
     if !out.status.success() {
         return Err(format!("sqlite3 {}: {}", db.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
+    write_res.map_err(|e| format!("sqlite3: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut rows = vec![];
     for v in serde_json::Deserializer::from_str(&text).into_iter::<Value>().flatten() {
@@ -636,34 +828,39 @@ fn opencode_conv(f: &Foreign) -> Res<(Conv, Value)> {
 /// An OpenCode tool call as the atom tool that does the same thing;
 /// anything else keeps its input under an `opencode_` name.
 fn from_opencode(name: &str, i: &Value) -> (String, Value) {
-    let at = || i["path"].as_str().unwrap_or(".").to_string();
-    let pattern = || quote(i["pattern"].as_str().unwrap_or(""));
     let v = match name {
         "shell" => json!({"command": i["command"]}),
         "read" => page(json!({"path": i["path"]}), i),
         "write" => json!({"path": i["path"], "content": i["content"]}),
         "edit" => json!({"path": i["path"], "old_string": i["oldString"], "new_string": i["newString"], "replace_all": i["replaceAll"].as_bool().unwrap_or(false)}),
+        "atom_edit" => return ("edit".into(), i.clone()),
         "grep" => {
-            let mut c = String::from("rg -n");
-            if i["literal"] == true {
-                c += " -F";
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            if let Some(g) = i["include"].as_str().or(i["glob"].as_str()) {
+                v["glob"] = g.into();
             }
             if i["caseSensitive"] == false {
-                c += " -i";
+                v["ignore_case"] = true.into();
             }
-            if let Some(g) = i["include"].as_str() {
-                c += &format!(" -g {}", quote(g));
-            }
-            json!({"command": format!("{c} {} {}", pattern(), quote(&at()))})
+            return ("grep".into(), v);
         }
-        "glob" => json!({"command": format!("fd --glob {} {}", pattern(), quote(&at()))}),
+        "glob" => {
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            return ("glob".into(), v);
+        }
         "webfetch" => json!({"url": i["url"]}),
         "websearch" => json!({"query": i["query"]}),
         "subagent" => json!({"prompt": i["prompt"]}),
         _ => return (format!("opencode_{}", clean_id(name)), i.clone()),
     };
     let atom = match name {
-        "shell" | "grep" | "glob" => "bash",
+        "shell" => "bash",
         "webfetch" => "fetch",
         "websearch" => "search",
         "subagent" => "task",
@@ -678,7 +875,43 @@ fn to_opencode(name: &str, i: &Value) -> (String, Value) {
         "bash" => json!({"command": i["command"]}),
         "read" => page(json!({"path": i["path"]}), i),
         "write" => json!({"path": i["path"], "content": i["content"]}),
-        "edit" => json!({"path": i["path"], "oldString": i["old_string"], "newString": i["new_string"], "replaceAll": i["replace_all"].as_bool().unwrap_or(false)}),
+        "edit" => {
+            if let Some(edits) = i["edits"].as_array().filter(|a| !a.is_empty()) {
+                if edits.len() == 1 {
+                    let e = &edits[0];
+                    json!({
+                        "path": i["path"],
+                        "oldString": e["old_string"],
+                        "newString": e["new_string"],
+                        "replaceAll": e["replace_all"].as_bool().unwrap_or(false),
+                    })
+                } else {
+                    return ("atom_edit".into(), i.clone());
+                }
+            } else {
+                json!({"path": i["path"], "oldString": i["old_string"], "newString": i["new_string"], "replaceAll": i["replace_all"].as_bool().unwrap_or(false)})
+            }
+        }
+        "grep" => {
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            if let Some(g) = i["glob"].as_str() {
+                v["include"] = g.into();
+            }
+            if i["ignore_case"] == true {
+                v["caseSensitive"] = false.into();
+            }
+            return ("grep".into(), v);
+        }
+        "glob" => {
+            let mut v = json!({"pattern": i["pattern"]});
+            if let Some(p) = i["path"].as_str() {
+                v["path"] = p.into();
+            }
+            return ("glob".into(), v);
+        }
         "fetch" => json!({"url": i["url"], "format": "markdown"}),
         "search" => json!({"query": i["query"]}),
         "task" => json!({"agent": "general", "description": short(i["prompt"].as_str().unwrap_or("subtask"), 40), "prompt": i["prompt"]}),
@@ -733,18 +966,33 @@ fn opencode_sql(origin: &Value, msgs: &[Value], model: &str) -> Option<String> {
                 "tool_use" => {
                     let (name, input) = to_opencode(b["name"].as_str().unwrap_or(""), &b["input"]);
                     let r = results.get(b["id"].as_str().unwrap_or(""));
+                    let is_err = r.is_some_and(|r| r["is_error"] == true);
                     let mut out = r.map(|r| result_text(&r["content"])).unwrap_or_default();
-                    if r.is_some_and(|r| r["is_error"] == true) {
-                        out = format!("Error: {out}");
-                    }
                     if out.trim().is_empty() {
-                        out = "(no output)".into();
+                        out = if is_err { "failed".into() } else { "(no output)".into() };
                     }
+                    let clipped = short(&out, RESULT_CHARS);
+                    let state = if is_err {
+                        json!({
+                            "status": "error",
+                            "input": input,
+                            "content": [{"type": "text", "text": clipped}],
+                            "error": {"message": clipped},
+                            "metadata": {},
+                        })
+                    } else {
+                        json!({
+                            "status": "completed",
+                            "input": input,
+                            "content": [{"type": "text", "text": clipped}],
+                            "metadata": {},
+                        })
+                    };
                     Some(json!({
                         "type": "tool",
                         "id": clean_id(b["id"].as_str().unwrap_or("")),
                         "name": name,
-                        "state": {"status": "completed", "input": input, "content": [{"type": "text", "text": short(&out, RESULT_CHARS)}], "metadata": {}},
+                        "state": state,
                         "time": {"created": now, "ran": now, "completed": now},
                     }))
                 }
@@ -810,6 +1058,31 @@ fn flatten(msgs: &[Value]) -> Turns {
     t
 }
 
+/// Append JSONL lines to `path`, inserting a leading `\n` if the existing
+/// non-empty file doesn't end with one, then `sync_data()`.
+fn append_jsonl(path: &Path, lines: &str) -> Res<()> {
+    let needs_nl = fs::File::open(path)
+        .ok()
+        .and_then(|mut r| {
+            let len = r.metadata().ok()?.len();
+            if len == 0 {
+                return Some(false);
+            }
+            r.seek(SeekFrom::End(-1)).ok()?;
+            let mut last = [0u8; 1];
+            r.read_exact(&mut last).ok()?;
+            Some(last[0] != b'\n')
+        })
+        .unwrap_or(false);
+    let mut f = fs::OpenOptions::new().append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if needs_nl {
+        f.write_all(b"\n").map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    f.write_all(lines.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.sync_data().map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// Append atom messages from `origin.exported` on to the original file.
 pub fn export(origin: &mut Value, msgs: &[Value], model: &str) -> Res<()> {
     let from = origin["exported"].as_u64().unwrap_or(0) as usize;
@@ -832,18 +1105,25 @@ pub fn export(origin: &mut Value, msgs: &[Value], model: &str) -> Res<()> {
                 return Err(format!("session {s} is gone from {}", path.display()));
             }
             if !bak.exists() {
-                sqlite(&path, &format!(".backup {}", sql_str(&bak.to_string_lossy())), false)?;
+                sqlite(&path, &format!(".backup {}\n", dot_arg(&bak.to_string_lossy())), false)?;
             }
             sqlite(&path, &sql, true)?;
         }
     } else {
-        let lines = if origin["kind"] == "codex" { codex_lines(&flatten(&msgs[from..end])) } else { claude_lines(origin, &msgs[from..end], model) };
+        let (lines, new_leaf) = if origin["kind"] == "codex" {
+            (codex_lines(&flatten(&msgs[from..end])), None)
+        } else {
+            claude_lines(origin, &msgs[from..end], model)
+        };
         if !lines.is_empty() {
             if !bak.exists() {
                 fs::copy(&path, &bak).map_err(|e| format!("backup {}: {e}", bak.display()))?;
             }
-            let mut f = fs::OpenOptions::new().append(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            f.write_all(lines.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+            append_jsonl(&path, &lines)?;
+            // Only advance `origin["leaf"]` after append + sync_data() succeeds.
+            if let Some(leaf) = new_leaf {
+                origin["leaf"] = leaf.into();
+            }
         }
     }
     origin["exported"] = end.into();
@@ -851,7 +1131,8 @@ pub fn export(origin: &mut Value, msgs: &[Value], model: &str) -> Res<()> {
 }
 
 /// Claude Code records for atom messages, with tools mapped to Claude Code's.
-fn claude_lines(origin: &mut Value, msgs: &[Value], model: &str) -> String {
+/// Returns `(jsonl_lines, new_leaf_uuid)` without mutating `origin`.
+fn claude_lines(origin: &Value, msgs: &[Value], model: &str) -> (String, Option<String>) {
     let mut out = String::new();
     let mut parent = origin["leaf"].as_str().map(String::from);
     let mut last_prompt = None;
@@ -918,10 +1199,7 @@ fn claude_lines(origin: &mut Value, msgs: &[Value], model: &str) -> String {
     if let Some((leaf, text)) = last_prompt {
         out += &format!("{}\n", json!({"type": "last-prompt", "lastPrompt": text, "leafUuid": leaf, "sessionId": origin["session"]}));
     }
-    if parent.is_some() {
-        origin["leaf"] = parent.into();
-    }
-    out
+    (out, parent)
 }
 
 fn codex_lines(turns: &Turns) -> String {
@@ -1038,7 +1316,7 @@ mod tests {
         assert!(m[0]["content"][0]["text"].as_str().unwrap().contains("started in Claude Code"));
         assert_eq!(m[0]["content"][1]["text"], "fix the parser");
         assert_eq!(m[1]["content"][0], json!({"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "/w/p.rs", "offset": 5}}));
-        assert_eq!(m[1]["content"][1]["input"]["command"], "rg -n 'fn parse' 'src'");
+        assert_eq!(m[1]["content"][1], json!({"type": "tool_use", "id": "t2", "name": "grep", "input": {"pattern": "fn parse", "path": "src"}}));
         assert_eq!(m[2]["content"][1]["content"], "src/p.rs:1");
         assert_eq!(m[3]["content"][0]["name"], "bash");
         assert_eq!(m[4]["content"][0]["content"], "(no result recorded)");
@@ -1193,14 +1471,16 @@ mod tests {
             .iter()
             .flat_map(|x| x["content"].as_array().unwrap())
             .filter(|b| b["type"] == "tool_use")
-            .map(|b| (b["name"].as_str().unwrap(), b["input"]["command"].as_str().unwrap_or("")))
+            .map(|b| (b["name"].as_str().unwrap(), b["input"]["command"].as_str().or(b["input"]["pattern"].as_str()).unwrap_or("")))
             .collect();
-        assert_eq!(calls, [("bash", "cargo test"), ("edit", ""), ("bash", "rg -n -g '*.rs' 'parse' 'src'"), ("bash", "sleep 99")]);
+        assert_eq!(calls, [("bash", "cargo test"), ("edit", ""), ("grep", "parse"), ("bash", "sleep 99")]);
+        let grep_call = m.iter().flat_map(|x| x["content"].as_array().unwrap()).find(|b| b["id"] == "call_3").unwrap();
+        assert_eq!(grep_call["input"], json!({"pattern": "parse", "path": "src", "glob": "*.rs"}));
         let result = |id: &str| m.iter().flat_map(|x| x["content"].as_array().unwrap()).find(|b| b["tool_use_id"] == id).unwrap().clone();
         assert_eq!((result("call_2")["content"].as_str(), result("call_2")["is_error"].as_bool()), (Some("no match"), Some(true)));
         assert_eq!(result("call_4")["content"], "(no result recorded)");
         // The part row comes ahead of the inline tool call.
-        assert!(all.find("Looking.").unwrap() < all.find("rg -n").unwrap());
+        assert!(all.find("Looking.").unwrap() < all.find("\"name\":\"grep\"").unwrap());
         assert_eq!(imp.origin["model"], model);
 
         // atom continues: a prompt, a tool round, an answer.
@@ -1249,6 +1529,169 @@ mod tests {
         assert!(m[0]["content"][0]["text"].as_str().unwrap().contains("messages are omitted"));
         assert!(m[0]["content"][1]["text"].as_str().unwrap().starts_with("question"));
         assert!(m.len() < 40 && m.last().unwrap()["content"][0]["type"] == "tool_result");
+    }
+
+    #[test]
+    fn long_tool_only_sessions_split_at_tool_round_boundary() {
+        let item = |p: Value| json!({"type": "response_item", "payload": p});
+        let mut lines = vec![item(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix everything"}]}))];
+        for i in 0..100 {
+            lines.push(item(json!({"type": "function_call", "name": "shell", "arguments": format!("{{\"command\":\"step {i}\"}}"), "call_id": format!("c{i}")})));
+            lines.push(item(json!({"type": "function_call_output", "call_id": format!("c{i}"), "output": format!("out {i} {}", "y".repeat(40))})));
+        }
+        let imp = import(&foreign("codex", tmp("rollout-100rounds.jsonl", &lines)), 2500).unwrap();
+        let m = &imp.msgs;
+        assert_well_formed(m);
+        assert_eq!(m[0]["role"], "user");
+        assert!(m[0]["content"][0]["text"].as_str().unwrap().contains("messages are omitted"));
+        assert!(m.len() < 30, "expected budget truncation, got {} msgs", m.len());
+        assert!(imp.chars < 3500, "expected chars near budget, got {}", imp.chars);
+    }
+
+    #[test]
+    fn claude_sessions_extracts_array_content_and_tail_ai_title() {
+        let d = std::env::temp_dir().join(format!("atom-claude-sess-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+
+        // Session 1: first user message has image + text array blocks.
+        let p1 = d.join("arr.jsonl");
+        let rec = json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
+                {"type": "text", "text": "debug this screenshot"}
+            ]}
+        });
+        fs::write(&p1, format!("{rec}\n")).unwrap();
+
+        // Session 2: aiTitle appears after >256KB of lines (in the tail).
+        let p2 = d.join("tail.jsonl");
+        let mut body = format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": "initial prompt"}}));
+        let pad = json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "x".repeat(4096)}]}});
+        let pad_line = format!("{pad}\n");
+        for _ in 0..70 {
+            body.push_str(&pad_line);
+        }
+        body.push_str(&format!("{}\n", json!({"type": "summary", "aiTitle": "Renamed Session Title"})));
+        fs::write(&p2, body).unwrap();
+
+        let mut list = claude_sessions_in(&d);
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].id.as_str(), list[0].title.as_str()), ("arr", "debug this screenshot"));
+        assert_eq!((list[1].id.as_str(), list[1].title.as_str()), ("tail", "Renamed Session Title"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn codex_sessions_filters_cwd_and_keeps_html_prompts() {
+        let d = std::env::temp_dir().join(format!("atom-codex-sess-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+
+        let other = d.join("rollout-other.jsonl");
+        fs::write(
+            &other,
+            format!(
+                "{}\n{}\n",
+                json!({"type": "session_meta", "payload": {"id": "o1", "cwd": "/other"}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "wrong dir"}]}})
+            ),
+        )
+        .unwrap();
+
+        let mine = d.join("rollout-mine.jsonl");
+        fs::write(
+            &mine,
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"type": "session_meta", "payload": {"id": "m1", "cwd": "/repo"}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>ctx</environment_context>"}]}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<permissions instructions>p</permissions>"}]}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<div>fix layout</div>"}]}})
+            ),
+        )
+        .unwrap();
+
+        let list = codex_sessions_in(&d, Path::new("/repo"));
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].id.as_str(), list[0].title.as_str()), ("m1", "<div>fix layout</div>"));
+        let imp = import(&list[0], 1 << 20).unwrap();
+        assert!(serde_json::to_string(&imp.msgs).unwrap().contains("<div>fix layout</div>"));
+        assert!(!serde_json::to_string(&imp.msgs).unwrap().contains("environment_context"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn claude_conv_ignores_trailing_standalone_snapshot_and_preserves_leaf_on_error() {
+        let recs = vec![
+            json!({"type": "user", "uuid": "u1", "parentUuid": null, "sessionId": "s", "message": {"role": "user", "content": "hi"}}),
+            json!({"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "s", "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}}),
+            json!({"type": "file-history-snapshot", "uuid": "snap1", "parentUuid": null}),
+        ];
+        let (conv, origin) = claude_conv(&recs);
+        assert_eq!(conv.msgs.len(), 2);
+        assert_eq!(origin["leaf"], "a1");
+
+        // Failed export must NOT advance origin["leaf"].
+        let mut bad_origin = json!({"kind": "claude", "path": "/nonexistent-dir-xyz/s.jsonl", "leaf": "a1", "exported": 0});
+        let msgs = vec![json!({"role": "user", "content": [{"type": "text", "text": "next"}]})];
+        assert!(export(&mut bad_origin, &msgs, "m").is_err());
+        assert_eq!(bad_origin["leaf"], "a1");
+
+        // Exporting onto a JSONL file missing a trailing newline inserts one cleanly.
+        let p = tmp("no-nl.jsonl", &[]);
+        fs::write(&p, r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"hi"}}"#).unwrap();
+        let mut ok_origin = json!({"kind": "claude", "path": p.to_string_lossy(), "leaf": "u1", "exported": 0});
+        export(&mut ok_origin, &msgs, "m").unwrap();
+        assert_ne!(ok_origin["leaf"], "u1");
+        let lines: Vec<Value> = fs::read_to_string(&p).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(lines.len() >= 2);
+    }
+
+    #[test]
+    fn grep_glob_batch_edits_and_opencode_is_error() {
+        let (n, i) = from_claude("Grep", &json!({"pattern": "foo", "path": "src", "glob": "*.rs", "-i": true, "-C": 2, "output_mode": "files_with_matches", "head_limit": 50}));
+        assert_eq!(n, "grep");
+        assert_eq!(i, json!({"pattern": "foo", "path": "src", "glob": "*.rs", "ignore_case": true, "context": 2, "files_only": true, "max": 50}));
+        let (cn, ci) = to_claude(&n, &i);
+        assert_eq!(cn, "Grep");
+        assert_eq!(ci, json!({"pattern": "foo", "path": "src", "glob": "*.rs", "-i": true, "-C": 2, "output_mode": "files_with_matches", "head_limit": 50}));
+
+        let (gn, gi) = from_claude("Glob", &json!({"pattern": "**/*.rs", "path": "src"}));
+        assert_eq!((gn.as_str(), gi.clone()), ("glob", json!({"pattern": "**/*.rs", "path": "src"})));
+        assert_eq!(to_claude(&gn, &gi), ("Glob".into(), json!({"pattern": "**/*.rs", "path": "src"})));
+
+        // Batch edit export: 1-element unwraps to Edit/edit, >1 uses MultiEdit/atom_edit.
+        let one = json!({"path": "a.rs", "edits": [{"old_string": "a", "new_string": "b"}]});
+        assert_eq!(to_claude("edit", &one), ("Edit".into(), json!({"file_path": "a.rs", "old_string": "a", "new_string": "b", "replace_all": false})));
+        assert_eq!(to_opencode("edit", &one), ("edit".into(), json!({"path": "a.rs", "oldString": "a", "newString": "b", "replaceAll": false})));
+
+        let multi = json!({"path": "a.rs", "edits": [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]});
+        let (mn, mi) = to_claude("edit", &multi);
+        assert_eq!(mn, "MultiEdit");
+        assert_eq!(mi["edits"].as_array().unwrap().len(), 2);
+        assert_eq!(from_claude(&mn, &mi).0, "edit");
+        let (on, oi) = to_opencode("edit", &multi);
+        assert_eq!(on, "atom_edit");
+        assert_eq!(from_opencode(&on, &oi), ("edit".into(), multi));
+
+        // OpenCode grep/glob native round-trip.
+        let (ogn, ogi) = from_opencode("grep", &json!({"pattern": "fn", "path": "src", "include": "*.rs", "caseSensitive": false}));
+        assert_eq!((ogn.as_str(), ogi.clone()), ("grep", json!({"pattern": "fn", "path": "src", "glob": "*.rs", "ignore_case": true})));
+        assert_eq!(to_opencode(&ogn, &ogi), ("grep".into(), json!({"pattern": "fn", "path": "src", "include": "*.rs", "caseSensitive": false})));
+        assert_eq!(to_opencode("glob", &json!({"pattern": "*.toml", "path": "."})), ("glob".into(), json!({"pattern": "*.toml", "path": "."})));
+
+        // opencode_sql maps is_error=true to status: "error".
+        let origin = json!({"session": "ses_1"});
+        let msgs = vec![
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "false"}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "exit 1", "is_error": true}]}),
+        ];
+        let sql = opencode_sql(&origin, &msgs, "m").unwrap();
+        assert!(sql.contains(r#""status":"error""#), "{sql}");
+        assert!(sql.contains(r#""error":{"message":"exit 1"}"#), "{sql}");
     }
 }
 

@@ -1,10 +1,11 @@
 //! Every provider usable on this machine: Claude Code login, API keys in the
 //! environment, OpenCode and Codex credentials, and local model servers.
 
-use crate::config::{Auth, Config};
+use crate::config::{Auth, Config, is_env_var, url_host};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -76,17 +77,32 @@ pub fn from_config(cfg: &Config) -> Provider {
     }
 }
 
-/// Atom's config first (its default, then its `providers`), then everything
-/// `discover` finds; one per name.
-pub fn all(cfg: &Config) -> Vec<Provider> {
+fn norm_url(u: &str) -> String {
+    u.trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn merge_providers(cfg: &Config, configured_extra: Vec<Provider>, discovered: Vec<Provider>) -> Vec<Provider> {
     let mut v = vec![from_config(cfg)];
-    v.extend(configured(&cfg.raw, &|k| std::env::var(k).ok()));
-    for p in discover(&crate::config::home(), &|k| std::env::var(k).ok()) {
-        if !v.iter().any(|x| x.name == p.name) {
-            v.push(p);
+    v.extend(configured_extra);
+    let def_auth = v[0].auth;
+    let def_base = norm_url(&v[0].base_url);
+    for p in discovered {
+        if v.iter().any(|x| x.name == p.name) {
+            continue;
         }
+        if p.auth == def_auth && norm_url(&p.base_url) == def_base {
+            continue;
+        }
+        v.push(p);
     }
     v
+}
+
+/// Atom's config first (its default, then its `providers`), then everything
+/// `discover` finds; one per name, skipping discovered duplicates of `default`.
+pub fn all(cfg: &Config) -> Vec<Provider> {
+    let env = |k: &str| std::env::var(k).ok();
+    merge_providers(cfg, configured(&cfg.raw, &env), discover(&crate::config::home(), &env))
 }
 
 /// The extra providers in config.json: "providers": {"name": {"auth",
@@ -97,17 +113,23 @@ pub fn configured(raw: &Value, env: &dyn Fn(&str) -> Option<String>) -> Vec<Prov
         let auth = match p["auth"].as_str().unwrap_or("openai") {
             "claude" => Auth::Claude,
             "anthropic" => Auth::Anthropic,
+            "google" => Auth::Google,
             _ => Auth::OpenAI,
         };
         let key = p["api_key"].as_str().unwrap_or("");
-        let (api_key, env_var) = match key.strip_prefix('$') {
+        let (api_key, env_var) = match key.strip_prefix('$').filter(|var| is_env_var(var)) {
             Some(var) => (env(var).unwrap_or_default(), Some(var.to_string())),
             None => (key.to_string(), None),
         };
-        let base_url = match (auth, p["base_url"].as_str()) {
-            (Auth::Claude, _) | (_, None) if auth != Auth::OpenAI => "https://api.anthropic.com".to_string(),
+        let base_url = match (auth, p["base_url"].as_str().filter(|b| !b.is_empty())) {
+            (Auth::Claude, _) => "https://api.anthropic.com".to_string(),
+            (Auth::Anthropic, None) => "https://api.anthropic.com".to_string(),
+            (Auth::Google, None) => crate::config::ANTIGRAVITY_ENDPOINTS[0].to_string(),
             (_, Some(b)) => b.trim_end_matches('/').to_string(),
-            _ => continue,
+            (Auth::OpenAI, None) => match ENDPOINTS.iter().find(|e| e.0 == name.as_str() && e.1 == Auth::OpenAI) {
+                Some(&(_, _, b)) => b.to_string(),
+                None => continue,
+            },
         };
         v.push(Provider { name: name.clone(), auth, base_url, api_key, source: "config.json".into(), env_var });
     }
@@ -128,6 +150,16 @@ fn gather(home: &Path, env: &dyn Fn(&str) -> Option<String>, probe: bool) -> Vec
             base_url: "https://api.anthropic.com".into(),
             api_key: String::new(),
             source: "Claude Code login".into(),
+            env_var: None,
+        });
+    }
+    if crate::config::google_login_exists(home) {
+        v.push(Provider {
+            name: "google".into(),
+            auth: Auth::Google,
+            base_url: crate::config::ANTIGRAVITY_ENDPOINTS[0].into(),
+            api_key: String::new(),
+            source: "Google Antigravity login".into(),
             env_var: None,
         });
     }
@@ -199,9 +231,11 @@ fn opencode(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<Provider> 
             continue;
         }
         let base = opts["baseURL"].as_str().map(|b| b.trim_end_matches('/').to_string());
-        let anthropic = id.contains("anthropic") || p["npm"].as_str().is_some_and(|n| n.contains("anthropic"));
+        let anthropic_host = base.as_deref().is_some_and(|b| url_host(b).eq_ignore_ascii_case("api.anthropic.com"));
+        let anthropic = id.contains("anthropic") || p["npm"].as_str().is_some_and(|n| n.contains("anthropic")) || anthropic_host;
         let known = ENDPOINTS.iter().find(|e| e.0 == id.as_str());
         let (auth_kind, default_base) = match known {
+            Some(&(_, _, b)) if anthropic_host => (Auth::Anthropic, b.to_string()),
             Some(&(_, a, b)) => (a, b.to_string()),
             None if anthropic => (Auth::Anthropic, String::new()),
             None => (Auth::OpenAI, String::new()),
@@ -248,8 +282,50 @@ fn read_json(path: &Path) -> Option<Value> {
 }
 
 fn strip_jsonc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    // Pass 1: strip // line comments and /* ... */ block comments, preserving strings.
+    let mut no_comments = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            no_comments.push(c);
+            match c {
+                '\\' => no_comments.extend(chars.next()),
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                no_comments.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        no_comments.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                }
+                no_comments.push(' ');
+            }
+            _ => no_comments.push(c),
+        }
+    }
+    // Pass 2: remove trailing commas before `}` or `]`, preserving strings.
+    let mut out = String::with_capacity(no_comments.len());
+    let mut chars = no_comments.chars().peekable();
     let mut in_str = false;
     while let Some(c) = chars.next() {
         if in_str {
@@ -266,36 +342,31 @@ fn strip_jsonc(s: &str) -> String {
                 in_str = true;
                 out.push(c);
             }
-            '/' if chars.peek() == Some(&'/') => {
-                for n in chars.by_ref() {
-                    if n == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut prev = ' ';
-                for n in chars.by_ref() {
-                    if prev == '*' && n == '/' {
-                        break;
-                    }
-                    prev = n;
-                }
-            }
-            ',' if !matches!(chars.clone().find(|n| !n.is_whitespace()), Some('}' | ']')) => out.push(c),
-            ',' => {}
+            ',' if matches!(chars.clone().find(|n| !n.is_whitespace()), Some('}' | ']')) => {}
             _ => out.push(c),
         }
     }
     out
 }
 
-/// Whether something answers GET {base}/models within 300ms.
+/// Whether an OpenAI-compatible model server answers GET {base}/models within 300ms.
 fn answers(base: &str) -> bool {
-    match ureq::get(&format!("{base}/models")).timeout(Duration::from_millis(300)).call() {
-        Ok(_) | Err(ureq::Error::Status(..)) => true,
+    match crate::api::shared_http().get(&format!("{base}/models")).timeout(Duration::from_millis(300)).call() {
+        Ok(r) if r.status() == 200 => {
+            let mut buf = String::new();
+            let _ = r.into_reader().take(2 << 20).read_to_string(&mut buf);
+            serde_json::from_str::<Value>(&buf)
+                .ok()
+                .is_some_and(|v| v.get("data").is_some() || v.get("models").is_some())
+        }
+        Err(ureq::Error::Status(401, r)) => {
+            let _ = r.into_string();
+            true
+        }
+        Ok(r) | Err(ureq::Error::Status(_, r)) => {
+            let _ = r.into_string();
+            false
+        }
         Err(_) => false,
     }
 }
@@ -423,19 +494,101 @@ mod tests {
         assert_eq!(owner("openrouter:x", &known), "openrouter");
     }
 
-    #[test]
-    fn local_probe_needs_an_answer_on_models() {
+    fn serve_once(resp: &'static [u8]) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
                 let mut buf = [0u8; 1024];
                 let _ = s.read(&mut buf);
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                let _ = s.write_all(resp);
             }
         });
-        assert!(answers(&format!("http://127.0.0.1:{port}/v1")));
+        port
+    }
+
+    #[test]
+    fn local_probe_needs_an_answer_on_models() {
+        let p_data = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
+        assert!(answers(&format!("http://127.0.0.1:{p_data}/v1")));
+        let p_models = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"models\":[]}");
+        assert!(answers(&format!("http://127.0.0.1:{p_models}/v1")));
+        let p_401 = serve_once(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert!(answers(&format!("http://127.0.0.1:{p_401}/v1")));
+        let p_html = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n<html></html>");
+        assert!(!answers(&format!("http://127.0.0.1:{p_html}/v1")));
+        let p_empty_json = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        assert!(!answers(&format!("http://127.0.0.1:{p_empty_json}/v1")));
+        let p_404 = serve_once(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert!(!answers(&format!("http://127.0.0.1:{p_404}/v1")));
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         assert!(!answers(&format!("http://127.0.0.1:{closed}/v1")));
+    }
+
+    #[test]
+    fn strip_jsonc_handles_trailing_comma_before_comments() {
+        let raw = r#"{
+            "a": 1, // trailing comment before brace
+        }"#;
+        let v: Value = serde_json::from_str(&strip_jsonc(raw)).unwrap();
+        assert_eq!(v["a"], 1);
+
+        let block = r#"{"url": "https://a.test/x, /* not a comment */", "arr": [1, /* c */ ], }"#;
+        let v2: Value = serde_json::from_str(&strip_jsonc(block)).unwrap();
+        assert_eq!(v2["url"], "https://a.test/x, /* not a comment */");
+        assert_eq!(v2["arr"], serde_json::json!([1]));
+    }
+
+    #[test]
+    fn configured_allows_openai_without_base_url_and_opencode_detects_anthropic_host() {
+        let raw = serde_json::json!({"providers": {
+            "openai": {"auth": "openai", "api_key": "$OA_KEY"}
+        }});
+        let v = configured(&raw, &|k| (k == "OA_KEY").then(|| "sk-1".into()));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].base_url, "https://api.openai.com/v1");
+        assert_eq!(v[0].api_key, "sk-1");
+
+        let home = fake_home("oc-ant");
+        put(
+            home.join(".config/opencode/opencode.json"),
+            r#"{"provider": {"custom_claude": {"options": {"baseURL": "https://api.anthropic.com/", "apiKey": "sk-ant"}}}}"#,
+        );
+        let list = gather(&home, &|_| None, false);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].auth, Auth::Anthropic);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn merge_providers_deduplicates_default_endpoint() {
+        let cfg = Config {
+            raw: Value::Null,
+            auth: Auth::Anthropic,
+            base_url: "https://api.anthropic.com".into(),
+            api_key: "sk-1".into(),
+            model: "m".into(),
+            max_tokens: 100,
+            effort: None,
+            compact_at: 1000,
+            fallbacks: false,
+            threads: false,
+            eager: false,
+            fast: false,
+            keepalive_min: 0,
+            show_thinking: true,
+            compact_auto: false,
+            compact_cap: 1000,
+            search: Default::default(),
+            subagent_model: None,
+        };
+        let discovered = vec![
+            Provider { name: "anthropic".into(), auth: Auth::Anthropic, base_url: "https://api.anthropic.com/".into(), api_key: "sk-1".into(), source: "env".into(), env_var: None },
+            Provider { name: "claude".into(), auth: Auth::Claude, base_url: "https://api.anthropic.com".into(), api_key: String::new(), source: "claude".into(), env_var: None },
+            Provider { name: "openai".into(), auth: Auth::OpenAI, base_url: "https://api.openai.com/v1".into(), api_key: "sk-2".into(), source: "env".into(), env_var: None },
+        ];
+        let out = merge_providers(&cfg, vec![], discovered);
+        let names: Vec<&str> = out.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["default", "claude", "openai"]);
     }
 }

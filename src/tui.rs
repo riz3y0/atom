@@ -2,10 +2,10 @@
 //! Each frame is diffed against the previous one; only changed rows are written.
 
 use crate::Res;
-use crate::agent::{Agent, Cmd, Ev, Stats};
+use crate::agent::{Agent, AskReq, Cmd, Ev, Stats};
 use crate::config::{self, Auth, Config, data_dir};
 use crate::providers::{self, Provider};
-use crate::tools;
+use crate::tools::{self, CheckpointSummary};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
     KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
@@ -16,8 +16,10 @@ use crossterm::terminal::{
 };
 use crossterm::{cursor, queue};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -27,15 +29,452 @@ use unicode_width::UnicodeWidthChar;
 const RST: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
-const REV: &str = "\x1b[7m";
-const RED: &str = "\x1b[31m";
-const GREEN: &str = "\x1b[32m";
-const YELLOW: &str = "\x1b[33m";
-const ACCENT: &str = "\x1b[38;5;208m";
+const ITALIC: &str = "\x1b[3m";
+const UNDER: &str = "\x1b[4m";
+const STRIKE: &str = "\x1b[9m";
+
+// Harmonized "Nebula Violet" truecolor semantic palette
+const RED: &str = "\x1b[38;2;251;113;133m"; // soft rose-coral
+const GREEN: &str = "\x1b[38;2;110;231;183m"; // soft emerald-mint
+const YELLOW: &str = "\x1b[38;2;252;211;77m"; // warm amber-gold
+const MAGENTA: &str = "\x1b[38;2;196;132;255m"; // vivid orchid-purple
+const CYAN: &str = "\x1b[38;2;125;211;252m"; // crisp ice-cyan
+
+// Signature Nebula Violet accents
+const ACCENT: &str = "\x1b[38;2;180;116;255m"; // luminous amethyst-violet
+const VIOLET_DEEP: &str = "\x1b[38;2;114;72;255m"; // #7248FF
+const VIOLET: &str = "\x1b[38;2;156;98;255m"; // #9C62FF
+const ORCHID: &str = "\x1b[38;2;210;138;255m"; // #D28AFF
+const LAVENDER: &str = "\x1b[38;2;236;214;255m"; // #ECD6FF
+const PINK_GLOW: &str = "\x1b[38;2;244;114;182m"; // #F472B6
+const PLUM_MUTED: &str = "\x1b[38;2;134;116;172m"; // #8674AC
+const PLUM_FAINT: &str = "\x1b[38;2;86;72;120m"; // #564878
+
+// Subtle dark-velvet & diff surface tints (always terminated cleanly with RST)
+const BG_VELVET: &str = "\x1b[48;2;28;20;48m";
+const BG_SELECT: &str = "\x1b[48;2;56;38;98m";
+const BG_DIFF_ADD: &str = "\x1b[48;2;18;44;38m";
+const BG_DIFF_DEL: &str = "\x1b[48;2;54;22;38m";
+const BG_DIFF_HUNK: &str = "\x1b[48;2;36;26;66m";
+const BG_CARD_HDR: &str = "\x1b[48;2;34;24;58m";
+
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ORBIT_EMBLEM: [&str; 4] = ["✦", "◈", "✧", "◇"];
 /// Re-send the cache shortly before its 5-minute TTL runs out.
 const PING_EVERY: Duration = Duration::from_secs(240);
 const MAX_INPUT_ROWS: usize = 8;
+const CTRL_C_WINDOW: Duration = Duration::from_millis(2500);
+const ASK_ENTER_GUARD: Duration = Duration::from_millis(300);
+const TOAST_DURATION: Duration = Duration::from_millis(2200);
+const ESC_REWIND_WINDOW: Duration = Duration::from_millis(900);
+const TOOL_FLASH_DURATION: Duration = Duration::from_millis(350);
+const MENU_SLIDE_DURATION: Duration = Duration::from_millis(110);
+
+fn ease_out_cubic(t: f64) -> f64 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { ((x as f64) + ((y as f64) - (x as f64)) * t).round().clamp(0.0, 255.0) as u8 };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// Smooth cyclical cosmic purple spectrum:
+/// Deep Indigo -> Electric Violet -> Luminous Orchid -> Neon Rose -> Soft Lavender -> Deep Indigo.
+fn purple_spectrum(t: f64) -> (u8, u8, u8) {
+    const STOPS: [(u8, u8, u8); 5] = [
+        (100, 66, 245),  // Deep Indigo
+        (152, 88, 255),  // Electric Violet
+        (208, 128, 255), // Luminous Orchid
+        (244, 114, 182), // Neon Rose
+        (186, 144, 255), // Soft Lavender
+    ];
+    let p = t.rem_euclid(1.0) * STOPS.len() as f64;
+    let i = (p.floor() as usize) % STOPS.len();
+    let j = (i + 1) % STOPS.len();
+    lerp_rgb(STOPS[i], STOPS[j], p - p.floor())
+}
+
+fn fg_rgb(rgb: (u8, u8, u8)) -> String {
+    format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2)
+}
+
+/// Smoothly color each non-space character across `purple_spectrum`.
+fn gradient_text(text: &str, phase: f64, span: f64) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let denom = chars.len().saturating_sub(1).max(1) as f64;
+    let mut out = String::with_capacity(text.len() * 20 + 8);
+    let mut last_rgb: Option<(u8, u8, u8)> = None;
+    for (i, ch) in chars.into_iter().enumerate() {
+        if ch == ' ' {
+            out.push(' ');
+            continue;
+        }
+        let rgb = purple_spectrum(phase + (i as f64 / denom) * span);
+        if last_rgb != Some(rgb) {
+            out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
+            last_rgb = Some(rgb);
+        }
+        out.push(ch);
+    }
+    out.push_str(RST);
+    out
+}
+
+/// Claude Code-style luminous sweeping Gaussian highlight band (~1.8s smooth sweep).
+fn shimmer_text(text: &str, elapsed_ms: u128, base: (u8, u8, u8), peak: (u8, u8, u8)) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return String::new();
+    }
+    const PERIOD_MS: u128 = 1800;
+    let cyc = ((elapsed_ms % PERIOD_MS) as f64) / (PERIOD_MS as f64);
+    let center = -0.35 + cyc * 1.70;
+    let sigma = 0.19;
+    let denom = n.saturating_sub(1).max(1) as f64;
+    let mut out = String::with_capacity(text.len() * 20 + 4);
+    let mut last_rgb: Option<(u8, u8, u8)> = None;
+    for (i, ch) in chars.into_iter().enumerate() {
+        if ch == ' ' {
+            out.push(' ');
+            continue;
+        }
+        let pos = i as f64 / denom;
+        let d = (pos - center) / sigma;
+        let glow = (-0.5 * d * d).exp();
+        let rgb = lerp_rgb(base, peak, glow);
+        if last_rgb != Some(rgb) {
+            out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
+            last_rgb = Some(rgb);
+        }
+        out.push(ch);
+    }
+    out.push_str(RST);
+    out
+}
+
+/// Full-width hairline `─` in a smooth purple fade, with an animated travelling energy pulse when `pulse` is true.
+fn gradient_rule(w: usize, phase: f64, pulse: bool) -> String {
+    if w == 0 {
+        return String::new();
+    }
+    let denom = w.saturating_sub(1).max(1) as f64;
+    let pulse_pos = phase.rem_euclid(1.0);
+    let mut out = String::with_capacity(w * 18 + 4);
+    let mut last_rgb: Option<(u8, u8, u8)> = None;
+    for i in 0..w {
+        let x = i as f64 / denom;
+        let arch = (x * std::f64::consts::PI).sin().powf(0.65);
+        let base = lerp_rgb((56, 42, 92), (124, 80, 214), arch);
+        let rgb = if pulse {
+            let mut dist = (x - pulse_pos).abs();
+            if dist > 0.5 {
+                dist = 1.0 - dist;
+            }
+            let wave = (-(dist / 0.085).powi(2)).exp();
+            let halo = (-(dist / 0.22).powi(2)).exp() * 0.50;
+            let c1 = lerp_rgb(base, (192, 122, 255), halo);
+            lerp_rgb(c1, (248, 224, 255), wave)
+        } else {
+            base
+        };
+        if last_rgb != Some(rgb) {
+            out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
+            last_rgb = Some(rgb);
+        }
+        out.push('─');
+    }
+    out.push_str(RST);
+    out
+}
+
+/// Rounded top border `╭───╮` with a travelling neon-orchid light pulse while running.
+fn pulse_border_top(w: usize, phase: f64) -> String {
+    if w < 2 {
+        return "─".repeat(w);
+    }
+    let inner = w - 2;
+    let pulse_pos = phase.rem_euclid(1.0);
+    let denom = w.saturating_sub(1).max(1) as f64;
+    let mut out = String::with_capacity(w * 18 + 8);
+    let mut last_rgb: Option<(u8, u8, u8)> = None;
+    for i in 0..w {
+        let ch = if i == 0 {
+            '╭'
+        } else if i == inner + 1 {
+            '╮'
+        } else {
+            '─'
+        };
+        let x = i as f64 / denom;
+        let mut dist = (x - pulse_pos).abs();
+        if dist > 0.5 {
+            dist = 1.0 - dist;
+        }
+        let wave = (-(dist / 0.08).powi(2)).exp();
+        let halo = (-(dist / 0.20).powi(2)).exp() * 0.55;
+        let c1 = lerp_rgb((118, 78, 210), (210, 138, 255), halo);
+        let rgb = lerp_rgb(c1, (250, 216, 255), wave);
+        if last_rgb != Some(rgb) {
+            out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
+            last_rgb = Some(rgb);
+        }
+        out.push(ch);
+    }
+    out.push_str(RST);
+    out
+}
+
+/// Real-time 3D-projected Rutherford/Bohr Atom rendered onto a high-resolution Unicode Braille grid
+/// with depth-buffered purple-violet shading, 3 tilted precessing orbits, 3 orbiting electrons with
+/// 14-step fading comet trails, pulsing quantum nucleus, and smooth `boot_p` (0.0 -> 1.0) orbital ignition.
+fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<String> {
+    if cols == 0 || rows == 0 {
+        return vec![];
+    }
+    let boot_p = boot_p.clamp(0.0, 1.0);
+
+    #[derive(Clone, Copy)]
+    struct Cell {
+        bits: u8,
+        z: f64,
+        rgb: (u8, u8, u8),
+        prio: u8,
+        overlay: Option<char>,
+        bold: bool,
+    }
+    let mut grid = vec![
+        Cell { bits: 0, z: -1e9, rgb: (0, 0, 0), prio: 0, overlay: None, bold: false };
+        cols * rows
+    ];
+
+    const BRAILLE_BIT: [[u8; 4]; 2] = [
+        [0x01, 0x02, 0x04, 0x40],
+        [0x08, 0x10, 0x20, 0x80],
+    ];
+
+    let pw = (cols * 2) as f64;
+    let ph = (rows * 4) as f64;
+    let cx_p = (pw - 1.0) * 0.5;
+    let cy_p = (ph - 1.0) * 0.5;
+    // Slight horizontal expansion makes the 3-orbit atom fill the wide terminal canvas gracefully
+    // while keeping all 3 tilted orbits strictly inside [0, pw) x [0, ph).
+    let ry = (ph * 0.49).min(pw * 0.46);
+    let rx = (ry * 1.42).min(pw * 0.46);
+
+    let plot_dot = |grid: &mut [Cell], sx: isize, sy: isize, z: f64, rgb: (u8, u8, u8), prio: u8| {
+        if sx < 0 || sy < 0 || (sx as usize) >= cols * 2 || (sy as usize) >= rows * 4 {
+            return;
+        }
+        let cx = (sx as usize) / 2;
+        let cy = (sy as usize) / 4;
+        let dx = (sx as usize) % 2;
+        let dy = (sy as usize) % 4;
+        let cell = &mut grid[cy * cols + cx];
+        cell.bits |= BRAILLE_BIT[dx][dy];
+        if prio > cell.prio || (prio == cell.prio && z >= cell.z) {
+            cell.prio = prio;
+            cell.z = z;
+            cell.rgb = rgb;
+        }
+    };
+
+    let set_overlay = |grid: &mut [Cell], cx: usize, cy: usize, ch: char, z: f64, rgb: (u8, u8, u8), prio: u8, bold: bool| {
+        if cx >= cols || cy >= rows {
+            return;
+        }
+        let cell = &mut grid[cy * cols + cx];
+        if prio > cell.prio || (prio == cell.prio && z >= cell.z) {
+            cell.prio = prio;
+            cell.z = z;
+            cell.rgb = rgb;
+            cell.overlay = Some(ch);
+            cell.bold = bold;
+        }
+    };
+
+    let pi = std::f64::consts::PI;
+    let rolls = [0.0, pi / 3.0, -pi / 3.0];
+    let speeds = [1.55_f64, 1.95_f64, 1.30_f64];
+    let offsets = [0.35_f64, 2.45_f64, 4.65_f64];
+    let precess = 0.08 * (t_secs * 0.42).sin();
+
+    // Helper: project orbital parameter `theta` on orbit `k` to sub-pixel coords + 3D depth `z`.
+    let project = |k: usize, theta: f64, scale: f64| -> (f64, f64, f64) {
+        let inc = 0.36 + 0.055 * (t_secs * 0.65 + (k as f64) * 2.1).sin();
+        let x0 = theta.cos() * scale;
+        let z0 = theta.sin() * scale;
+        let y1 = -z0 * inc.sin();
+        let z1 = z0 * inc.cos();
+        let roll = rolls[k] + precess * if k == 0 { 1.0 } else { -0.6 };
+        let (sr, cr) = roll.sin_cos();
+        let px = x0 * cr - y1 * sr;
+        let py = x0 * sr + y1 * cr;
+        (cx_p + px * rx, cy_p + py * ry, z1)
+    };
+
+    // 1. Draw the 3 tilted 3D elliptical orbital rings with smooth boot sweep & depth shading.
+    let samples = ((cols + rows) * 5).clamp(110, 260);
+    for k in 0..3 {
+        let raw_p = (boot_p - 0.08 - (k as f64) * 0.09) / 0.56;
+        if raw_p <= 0.0 {
+            continue;
+        }
+        let op = ease_out_cubic(raw_p);
+        let scale = 0.35 + 0.65 * op;
+        let max_angle = pi * op;
+        let steps = ((samples as f64 * op).ceil() as usize).max(12);
+        for s in 0..=steps {
+            let frac = (s as f64) / (steps as f64);
+            // Sweep symmetrically in both directions from theta = 0.
+            for dir in [-1.0_f64, 1.0_f64] {
+                let theta = dir * frac * max_angle;
+                let (sx, sy, z) = project(k, theta, scale);
+                let shimmer = 0.5 + 0.5 * (theta * 2.0 - t_secs * 1.4 + (k as f64) * 1.3).sin();
+                let rgb = if z >= 0.0 {
+                    let front_t = (z / 0.95).clamp(0.0, 1.0);
+                    let base = lerp_rgb((152, 92, 246), (218, 152, 255), front_t);
+                    lerp_rgb(base, (238, 198, 255), shimmer * 0.28)
+                } else {
+                    let back_t = ((-z) / 0.95).clamp(0.0, 1.0);
+                    lerp_rgb((128, 82, 212), (76, 50, 144), back_t)
+                };
+                plot_dot(&mut grid, sx.round() as isize, sy.round() as isize, z, rgb, 1);
+            }
+        }
+    }
+
+    // 2. Pulsing Quantum Nucleus at exact center.
+    let mx = cols / 2;
+    let my = rows / 2;
+    let pulse = 0.5 + 0.5 * (t_secs * 2.9).sin();
+    let nuc_core_rgb = lerp_rgb((224, 184, 255), (255, 242, 255), pulse);
+    let nuc_aura_rgb = lerp_rgb((176, 108, 255), (244, 114, 182), pulse);
+
+    if boot_p < 0.08 {
+        set_overlay(&mut grid, mx, my, '·', 0.05, (186, 134, 255), 4, false);
+    } else if boot_p < 0.22 {
+        set_overlay(&mut grid, mx, my, '✦', 0.05, nuc_core_rgb, 4, true);
+    } else {
+        // Soft Braille micro-halo directly around center cell.
+        let halo_r = 1.6 + 0.7 * pulse;
+        for a in 0..8 {
+            let ang = (a as f64) * pi * 0.25 + t_secs * 0.9;
+            let hx = (cx_p + ang.cos() * halo_r * 1.3).round() as isize;
+            let hy = (cy_p + ang.sin() * halo_r).round() as isize;
+            plot_dot(&mut grid, hx, hy, 0.02, lerp_rgb((156, 98, 255), (236, 156, 255), pulse), 3);
+        }
+        let aura_ch = if pulse > 0.55 { '✦' } else { '◈' };
+        if cols >= 20 && mx >= 1 && mx + 1 < cols {
+            set_overlay(&mut grid, mx - 1, my, aura_ch, 0.04, nuc_aura_rgb, 3, false);
+            set_overlay(&mut grid, mx + 1, my, aura_ch, 0.04, nuc_aura_rgb, 3, false);
+        }
+        set_overlay(&mut grid, mx, my, '◉', 0.08, nuc_core_rgb, 4, true);
+    }
+
+    // 3. Draw 3 luminous orbiting electrons with 14-step fading comet phosphor trails.
+    let elec_raw = (boot_p - 0.45) / 0.50;
+    if elec_raw > 0.0 {
+        let ep = ease_out_cubic(elec_raw);
+        let trail_steps = ((14.0 * ep).round() as usize).max(1);
+        for k in 0..3 {
+            let head_theta = t_secs * speeds[k] + offsets[k];
+            for step in (1..=trail_steps).rev() {
+                let frac = (step as f64) / 14.0; // 0 = near head, 1 = tail end
+                let theta = head_theta - (step as f64) * 0.082;
+                let (sx, sy, z) = project(k, theta, 1.0);
+                let mut rgb = if frac < 0.25 {
+                    lerp_rgb((252, 206, 238), (244, 114, 182), frac / 0.25)
+                } else if frac < 0.60 {
+                    lerp_rgb((244, 114, 182), (210, 138, 255), (frac - 0.25) / 0.35)
+                } else {
+                    lerp_rgb((156, 98, 255), (86, 56, 178), (frac - 0.60) / 0.40)
+                };
+                if z < -0.15 {
+                    rgb = lerp_rgb(rgb, (76, 50, 144), 0.35);
+                }
+                let fade = ep * (1.0 - frac * 0.45);
+                rgb = lerp_rgb((76, 50, 144), rgb, fade);
+                let rx_p = sx.round() as isize;
+                let ry_p = sy.round() as isize;
+                plot_dot(&mut grid, rx_p, ry_p, z + 0.02, rgb, 2);
+                if step <= 4 {
+                    plot_dot(&mut grid, rx_p + 1, ry_p, z + 0.01, lerp_rgb(rgb, (210, 138, 255), 0.35), 2);
+                }
+            }
+            // Crisp electron head glyph.
+            let (sx, sy, z) = project(k, head_theta, 1.0);
+            let ex = (sx.round() as isize).clamp(0, (cols * 2 - 1) as isize) as usize / 2;
+            let ey = (sy.round() as isize).clamp(0, (rows * 4 - 1) as isize) as usize / 4;
+            let (ch, rgb, bold) = if z >= 0.15 {
+                ('◉', lerp_rgb((244, 114, 182), (255, 236, 252), 0.45 + 0.35 * ep), true)
+            } else if z >= -0.25 {
+                ('●', lerp_rgb((210, 138, 255), (244, 114, 182), 0.65), true)
+            } else {
+                ('◦', (168, 122, 232), false)
+            };
+            // Keep nucleus dominant unless the electron passes strictly in front of it.
+            let prio = if ex == mx && ey == my && z <= 0.20 { 3 } else { 5 };
+            set_overlay(&mut grid, ex, ey, ch, z + 0.15, rgb, prio, bold);
+        }
+    }
+
+    // 4. Emit compact ANSI rows with run-length color coalescing.
+    let mut out = Vec::with_capacity(rows);
+    for cy in 0..rows {
+        let mut line = String::with_capacity(cols * 8);
+        let mut last_style: Option<((u8, u8, u8), bool)> = None;
+        let mut any_styled = false;
+        for cx in 0..cols {
+            let cell = grid[cy * cols + cx];
+            let glyph = if let Some(ch) = cell.overlay {
+                ch
+            } else if cell.bits != 0 {
+                char::from_u32(0x2800 + cell.bits as u32).unwrap_or(' ')
+            } else {
+                ' '
+            };
+            if glyph == ' ' {
+                if last_style.is_some() {
+                    line.push_str(RST);
+                    last_style = None;
+                }
+                line.push(' ');
+            } else {
+                let style = (cell.rgb, cell.bold);
+                if last_style != Some(style) {
+                    if last_style.is_some_and(|(_, b)| b && !cell.bold) {
+                        line.push_str(RST);
+                    }
+                    if cell.bold && !last_style.is_some_and(|(_, b)| b) {
+                        line.push_str(BOLD);
+                    }
+                    line.push_str(&format!("\x1b[38;2;{};{};{}m", cell.rgb.0, cell.rgb.1, cell.rgb.2));
+                    last_style = Some(style);
+                    any_styled = true;
+                }
+                line.push(glyph);
+            }
+        }
+        if any_styled && last_style.is_some() {
+            line.push_str(RST);
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn color_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").ok().as_deref() != Some("dumb")
+    })
+}
 
 const EFFORTS: [(&str, &str); 6] = [
     ("low", "fastest, fewest tokens"),
@@ -46,49 +485,93 @@ const EFFORTS: [(&str, &str); 6] = [
     ("default", "the model's default"),
 ];
 
+const SLIM_MODES: [(&str, &str); 3] = [
+    ("auto", "cache-aware: prune only when the provider isn't caching"),
+    ("on", "always prune stale tool output (default)"),
+    ("off", "append-only (preserve prompt cache prefix)"),
+];
+
+#[derive(Clone)]
 struct Entry {
-    /// Text the entry completes to (and submits when `run`).
+    /// Text shown in the left column of the popup.
     label: String,
     desc: String,
+    /// When true, Enter submits immediately; otherwise it completes into the input.
     run: bool,
+    /// When set, completion replaces `input[start..end]` with `replacement` instead of replacing the whole input.
+    replace: Option<(usize, usize, String)>,
+    /// Informational placeholder row (not selectable/actionable).
+    placeholder: bool,
 }
 
 /// (name, description, takes an argument)
-const COMMANDS: [(&str, &str, bool); 13] = [
+const COMMANDS: [(&str, &str, bool); 29] = [
     ("help", "keys and commands", false),
     ("clear", "start a new session", false),
     ("compact", "summarize the conversation to free context", false),
+    ("prune", "instantly drop stale old tool outputs (0 API cost)", false),
+    ("slim", "context diet mode: on (always prune, default), auto (cache-aware), off (append-only)", true),
     ("model", "show or set the model", true),
     ("effort", "low, medium, high, xhigh, max, or default", true),
     ("fast", "toggle fast output mode (supported models, premium price)", false),
     ("resume", "switch to a saved session of this directory", true),
     ("fork", "branch this session into a new one", false),
+    ("undo", "revert files and conversation to a checkpoint", true),
+    ("rewind", "alias for /undo: rewind to a checkpoint", true),
+    ("checkpoints", "list saved file checkpoints", false),
+    ("copy", "copy last reply (or /copy code)", false),
+    ("diff", "show workspace git diff summary", false),
+    ("review", "adversarial diff review (bugs, edge cases, callers)", false),
+    ("map", "show ranked PageRank repo-map & symbols", false),
+    ("lsp", "show active LSP servers and diagnostics", false),
+    ("memory", "show learned project memories for this repo", false),
+    ("jobs", "list background shell jobs", false),
+    ("cost", "show token usage, cache savings, and estimated cost", false),
+    ("export", "export this session transcript to markdown [path]", false),
+    ("search", "search saved sessions for text", true),
     ("mcp", "MCP servers and their tools", false),
+    ("skills", "installed and suggested skills", false),
     ("agents", "the agent team: who is doing what", false),
     ("login", "switch provider or account", false),
     ("providers", "providers found on this machine, with model counts", false),
     ("exit", "quit (resume later with atom -c)", false),
 ];
-const KEYS: &str = "!cmd runs a shell command (its output joins the next turn) · ctrl+o expands reasoning · ctrl+b sends a running command to the background · enter while busy queues (queued messages go together as one) · ctrl+enter sends everything queued now (a running command goes to the background, a generating model is interrupted) · ctrl+v pastes a clipboard image · enter send · shift+enter, alt+enter or ctrl+j newline · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll (shift+drag selects text) · ctrl+l redraw · ctrl+c clear/quit";
+
+const KEYS: &str = "!cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
 enum Msg {
     Term(Event),
     Ev(Ev),
+    ImagePasted(Result<String, String>),
+    FilesLoaded(Vec<String>),
+    DiscoveryDone,
 }
 
 pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     let auto = Arc::new(AtomicBool::new(yolo));
     let cancel = Arc::new(AtomicBool::new(false));
-    let opts = Opts {
-        model: cfg.model.clone(),
-        effort: cfg.effort.clone(),
-        fast: cfg.fast,
-        keepalive_min: cfg.keepalive_min,
-        anthropic: cfg.auth != Auth::OpenAI,
-    };
-    let net_cfg = cfg.clone();
     let agent = Agent::new(cfg, resume, auto.clone(), cancel.clone())?;
-    let (history, stats, detach, sid, steer) = (agent.history(), agent.stats(), agent.detach(), agent.session_id(), agent.steer.clone());
+    let opts = Opts {
+        model: agent.shown_model(),
+        effort: agent.api.cfg.effort.clone(),
+        fast: agent.api.cfg.fast,
+        keepalive_min: agent.api.cfg.keepalive_min,
+        anthropic: agent.anthropic(),
+        slim: agent.slim_active(),
+    };
+    let net_cfg = agent.home_config();
+    let pending_model = agent.has_pending_model();
+    let (history, stats, detach, sid, steer, branch, todos, checkpoints, verified) = (
+        agent.history(),
+        agent.stats(),
+        agent.detach(),
+        agent.session_id(),
+        agent.steer.clone(),
+        agent.git_branch(),
+        agent.todos(),
+        agent.checkpoints(),
+        agent.verified_state(),
+    );
     let (tx, rx) = mpsc::channel::<Msg>();
     let (ctx, crx) = mpsc::channel::<Cmd>();
     spawn_agent(agent, crx, tx.clone());
@@ -99,10 +582,16 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
         eprintln!("{p}");
     }));
     let paused = Arc::new(AtomicBool::new(false));
-    spawn_input(tx.clone(), paused.clone());
+    let pause_ack = Arc::new(AtomicBool::new(false));
+    spawn_input(tx.clone(), paused.clone(), pause_ack.clone());
 
-    let mut ui = Ui::new(ctx, auto, cancel, paused, opts, stats);
+    let mut ui = Ui::new(ctx, auto, cancel, paused, pause_ack, opts, stats);
     (ui.cfg, ui.tx, ui.detach, ui.steer) = (Some(net_cfg), Some(tx), detach, steer);
+    ui.pending_model = pending_model;
+    ui.git_branch = branch;
+    ui.todos = todos;
+    ui.checkpoints = checkpoints;
+    ui.verified = verified;
     ui.has_convo = !history.is_empty();
     for (role, t) in history {
         ui.items.push(Item::new(match role {
@@ -114,9 +603,6 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     ui.session = sid;
     if pick {
         ui.set_input("/resume ");
-    }
-    if ui.items.is_empty() {
-        ui.note("type a task, or / for commands");
     }
     // Off the agent thread: a prompt sent right away never waits on it.
     // The request also opens the shared connection pool.
@@ -148,6 +634,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     leave();
     tools::kill_jobs();
     crate::mcp::stop();
+    crate::lsp::stop_all();
     crate::team::shutdown();
     println!("atom: session saved · resume with `atom -c`");
     Ok(())
@@ -181,25 +668,25 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
             match c {
                 Cmd::Prompt(t) => a.turn(t, &mut emit),
                 Cmd::Compact => a.compact_now(&mut emit),
+                Cmd::Prune => a.prune_now(&mut emit),
+                Cmd::ContextMode(m) => a.set_context_mode(m, &mut emit),
                 Cmd::Resume(id) => a.resume(&id, &mut emit),
                 Cmd::Fork => a.fork_session(&mut emit),
-                Cmd::Clear => {
-                    if let Err(e) = a.clear() {
-                        emit(Ev::Error(e));
+                Cmd::Clear => match a.clear() {
+                    Ok(()) => {
+                        emit(Ev::Session { id: a.session_id(), history: vec![], forked: false });
+                        emit(Ev::State(a.session_state()));
+                        emit(Ev::Stats(a.stats()));
+                        emit(Ev::Todos(a.todos()));
+                        emit(Ev::Checkpoints(a.checkpoints()));
+                        emit(Ev::Verified(a.verified_state()));
+                        emit(Ev::Info("new session".into()));
                     }
-                    emit(Ev::Session(a.session_id(), vec![]));
-                    emit(Ev::Stats(a.stats()));
-                }
-                // Model and effort are fixed per thread: start a new one.
+                    Err(e) => emit(Ev::Error(e)),
+                },
                 Cmd::Model(m) => a.set_model(m, &mut emit),
-                Cmd::Effort(e) => {
-                    a.api.cfg.effort = e;
-                    a.api.reset_thread();
-                }
-                Cmd::Fast(f) => {
-                    a.api.cfg.fast = f;
-                    a.api.reset_thread();
-                }
+                Cmd::Effort(e) => a.set_effort(e, &mut emit),
+                Cmd::Fast(f) => a.set_fast(f, &mut emit),
                 Cmd::Config(c) => a.set_config(c, &mut emit),
                 Cmd::SetModels(m) => a.set_models(m, &mut emit),
                 Cmd::Providers(p) => a.set_providers(p),
@@ -207,28 +694,46 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
                 Cmd::Wake => a.wake(&mut emit),
                 Cmd::Ping => a.ping(&mut emit),
                 Cmd::Warm(cache) => a.warm(cache, &mut emit),
+                Cmd::Undo(id) => a.undo(id, &mut emit),
+                Cmd::Checkpoints => a.list_checkpoints(&mut emit),
+                Cmd::Export(path) => a.export_session(path.as_deref(), &mut emit),
+                Cmd::SearchSessions(q) => a.search_sessions(&q, &mut emit),
+                Cmd::Diff => a.diff_summary(&mut emit),
+                Cmd::Jobs => a.jobs_summary(&mut emit),
+                Cmd::Review => a.review_diff(&mut emit),
+                Cmd::RepoMap(q) => a.repo_map_summary(q.as_deref(), &mut emit),
+                Cmd::LspStatus => a.lsp_status(&mut emit),
+                Cmd::Memory => a.memory_summary(&mut emit),
             }
         }
     });
 }
 
-/// Reads terminal events; `paused` hands stdin to a cooked-mode prompt.
-fn spawn_input(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>) {
+/// Reads terminal events; `paused` hands stdin to a cooked-mode prompt, with `ack` handshake.
+fn spawn_input(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>, ack: Arc<AtomicBool>) {
     thread::spawn(move || {
         loop {
             if paused.load(Relaxed) {
-                thread::sleep(Duration::from_millis(30));
+                ack.store(true, Relaxed);
+                thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            match event::poll(Duration::from_millis(100)) {
-                Ok(true) => match event::read() {
-                    Ok(e) => {
-                        if tx.send(Msg::Term(e)).is_err() {
-                            break;
-                        }
+            ack.store(false, Relaxed);
+            match event::poll(Duration::from_millis(30)) {
+                Ok(true) => {
+                    if paused.load(Relaxed) {
+                        ack.store(true, Relaxed);
+                        continue;
                     }
-                    Err(_) => break,
-                },
+                    match event::read() {
+                        Ok(e) => {
+                            if tx.send(Msg::Term(e)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 Ok(false) => {}
                 Err(_) => break,
             }
@@ -242,6 +747,7 @@ struct Opts {
     fast: bool,
     keepalive_min: u64,
     anthropic: bool,
+    slim: bool,
 }
 
 enum Kind {
@@ -249,9 +755,25 @@ enum Kind {
     Text(String),
     /// Reasoning: live while `end` is None, then one folded line.
     Think { text: String, start: Instant, end: Option<Instant> },
-    Tool { id: String, name: String, input: Value, start: Instant, tail: String, done: Option<(bool, String)> },
+    Tool {
+        id: String,
+        name: String,
+        input: Value,
+        start: Instant,
+        dur: Option<Duration>,
+        tail: String,
+        done: Option<(bool, String)>,
+    },
     Note(String),
     Error(String),
+}
+
+/// Cached finalized paragraphs for O(1)-per-frame streaming markdown rendering.
+struct StreamCache {
+    prefix_lines: Vec<String>,
+    prefix_bytes: usize,
+    w: usize,
+    expand: bool,
 }
 
 /// A transcript entry with its rendered rows, cached per width.
@@ -261,11 +783,14 @@ struct Item {
     w: usize,
     /// Bytes of streamed text revealed so far (smooths bursty streams).
     shown: usize,
+    cache: Option<StreamCache>,
+    /// Timestamp when a tool finished, used for the brief 350ms completion pulse.
+    done_at: Option<Instant>,
 }
 
 impl Item {
     fn new(kind: Kind) -> Self {
-        Item { kind, lines: vec![], w: 0, shown: usize::MAX }
+        Item { kind, lines: vec![], w: 0, shown: usize::MAX, cache: None, done_at: None }
     }
 
     /// For text that streams in: revealed progressively.
@@ -273,8 +798,17 @@ impl Item {
         Item { shown: 0, ..Item::new(kind) }
     }
 
+    fn invalidate(&mut self) {
+        self.w = 0;
+        self.cache = None;
+    }
+
     fn live(&self) -> bool {
         matches!(self.kind, Kind::Tool { done: None, .. } | Kind::Think { end: None, .. })
+    }
+
+    fn animating(&self) -> bool {
+        self.done_at.is_some()
     }
 
     fn text_len(&self) -> usize {
@@ -289,41 +823,70 @@ impl Item {
     }
 }
 
+struct AskPrompt {
+    req: AskReq,
+    tx: mpsc::Sender<char>,
+    shown_at: Instant,
+    scroll: usize,
+    /// Interactive selection: 0 = Yes, 1 = Always for session, 2 = No.
+    sel: usize,
+}
+
+struct ReplyPrompt {
+    prompt: String,
+    options: Vec<String>,
+    sel: usize,
+    tx: mpsc::Sender<Option<String>>,
+}
+
 struct Ui {
     cmd: mpsc::Sender<Cmd>,
     /// For background lookups (discovery, connection warm-up).
     cfg: Option<Config>,
     tx: Option<mpsc::Sender<Msg>>,
     detach: Arc<std::sync::atomic::AtomicU64>,
-    /// ctrl+enter messages the running turn hasn't taken yet.
+    /// ctrl+enter / alt+s messages the running turn hasn't taken yet.
     steer: Arc<Mutex<Vec<String>>>,
     auto: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    pause_ack: Arc<AtomicBool>,
     o: Opts,
     stats: Stats,
     cwd: String,
+    git_branch: Option<String>,
     items: Vec<Item>,
     /// Rows scrolled up from the bottom (0 = follow output).
     scroll: usize,
     last_total: usize,
+    last_h: usize,
     input: Vec<char>,
     cur: usize,
+    kill_buf: String,
     sel: usize,
+    menu_scroll: usize,
+    dismissed_at: Option<usize>,
     hist: Vec<String>,
     hidx: usize,
     draft: String,
     running: bool,
+    interrupted: bool,
     started: Instant,
     status: String,
-    ask: Option<(String, mpsc::Sender<char>)>,
-    /// A running command's input prompt, and the message draft set aside for it.
-    reply: Option<(String, mpsc::Sender<Option<String>>)>,
+    transient_status: Option<String>,
+    ask: Option<AskPrompt>,
+    /// The `ask` tool's question, queued follow-ups, and the draft set aside for it.
+    reply: Option<ReplyPrompt>,
+    reply_queue: VecDeque<ReplyPrompt>,
     set_aside: (Vec<char>, usize),
     queue: VecDeque<String>,
     prev: Vec<String>,
+    prev_cursor: Option<(u16, u16, bool)>,
     has_convo: bool,
     models: Vec<(String, Option<u64>)>,
+    models_loading: bool,
+    /// True while a CLI `-m` alias/model is waiting for initial model discovery to resolve it.
+    pending_model: bool,
     providers: Vec<Provider>,
     models_asked: bool,
     session: String,
@@ -332,8 +895,28 @@ struct Ui {
     last_reveal: Instant,
     /// ctrl+o: show full reasoning of finished thinking blocks.
     expand: bool,
+    /// ctrl+e (when input empty) / alt+e: expand tool outputs & diffs.
+    expand_tools: bool,
     /// Loaded when the /resume picker opens.
     sessions: Vec<crate::agent::SessionInfo>,
+    todos: Vec<(String, String)>,
+    checkpoints: Vec<CheckpointSummary>,
+    /// Live verification badge state: None = neutral, Some(true) = verified passing, Some(false) = unverified/failed.
+    verified: Option<bool>,
+    /// Cached workspace file list for `@file` autocomplete.
+    files: Vec<String>,
+    files_loaded_at: Option<Instant>,
+    files_loading: bool,
+    ctrl_c_at: Option<Instant>,
+    /// Welcome screen 3D atom & orbital ignition entrance timer (reset on /clear).
+    boot_at: Instant,
+    /// Auto-dismissing status micro-toast `(message, shown_at, is_warn)`.
+    toast: Option<(String, Instant, bool)>,
+    /// Double-Esc quick rewind window when idle with checkpoints.
+    esc_rewind_at: Option<Instant>,
+    /// Popup menu slide-open transition timer & active menu category.
+    menu_open_at: Option<Instant>,
+    menu_kind: u8,
     last_cache: Instant,
     last_conn: Instant,
     pings: u64,
@@ -346,6 +929,7 @@ impl Ui {
         auto: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
+        pause_ack: Arc<AtomicBool>,
         o: Opts,
         stats: Stats,
     ) -> Self {
@@ -367,35 +951,60 @@ impl Ui {
             auto,
             cancel,
             paused,
+            pause_ack,
             o,
             stats,
             cwd,
+            git_branch: None,
             items: vec![],
             scroll: 0,
             last_total: 0,
+            last_h: 24,
             input: vec![],
             cur: 0,
+            kill_buf: String::new(),
             sel: 0,
+            menu_scroll: 0,
+            dismissed_at: None,
             hidx: hist.len(),
             hist,
             draft: String::new(),
             running: false,
+            interrupted: false,
             started: Instant::now(),
             status: String::new(),
+            transient_status: None,
             ask: None,
             reply: None,
+            reply_queue: VecDeque::new(),
             set_aside: (vec![], 0),
             queue: VecDeque::new(),
             prev: vec![],
+            prev_cursor: None,
             has_convo: false,
             models: vec![],
+            models_loading: false,
+            pending_model: false,
             providers: vec![],
             models_asked: false,
             session: String::new(),
             turn_chars: 0,
             last_reveal: Instant::now(),
             expand: false,
+            expand_tools: false,
             sessions: vec![],
+            todos: vec![],
+            checkpoints: vec![],
+            verified: None,
+            files: vec![],
+            files_loaded_at: None,
+            files_loading: false,
+            ctrl_c_at: None,
+            boot_at: Instant::now(),
+            toast: None,
+            esc_rewind_at: None,
+            menu_open_at: None,
+            menu_kind: 0,
             last_cache: Instant::now(),
             last_conn: Instant::now(),
             pings: 0,
@@ -403,8 +1012,62 @@ impl Ui {
         }
     }
 
-    fn discover(&self, explicit: bool) {
+    fn show_toast(&mut self, msg: impl Into<String>, warn: bool) {
+        self.toast = Some((msg.into(), Instant::now(), warn));
+    }
+
+    fn current_menu_kind(&self) -> u8 {
+        if self.ask.is_some() || self.reply.is_some() {
+            return 0;
+        }
+        if self.input.first() == Some(&'/') {
+            let s: String = self.input.iter().collect();
+            if s.starts_with("/model ") {
+                return 2;
+            }
+            if s.starts_with("/resume ") {
+                return 3;
+            }
+            if s.starts_with("/undo ") || s.starts_with("/rewind ") {
+                return 4;
+            }
+            if s.starts_with("/effort ") {
+                return 5;
+            }
+            if s.starts_with("/copy ") {
+                return 6;
+            }
+            if s.starts_with("/slim ") {
+                return 8;
+            }
+            if !s.contains(char::is_whitespace) {
+                return 1;
+            }
+            return 0;
+        }
+        if let Some((start, _, _)) = at_token(&self.input, self.cur) {
+            if self.dismissed_at != Some(start) {
+                return 7;
+            }
+        }
+        0
+    }
+
+    fn sync_menu_anim(&mut self) {
+        let k = self.current_menu_kind();
+        if k == 0 {
+            self.menu_kind = 0;
+            self.menu_open_at = None;
+        } else if k != self.menu_kind {
+            self.menu_kind = k;
+            self.menu_open_at = Some(Instant::now());
+        }
+    }
+
+    fn discover(&mut self, explicit: bool) {
         let (Some(mut cfg), Some(tx)) = (self.cfg.clone(), self.tx.clone()) else { return };
+        self.models_loading = true;
+        let suppress_hint = self.pending_model;
         cfg.model = self.o.model.clone();
         thread::spawn(move || {
             let ev = |e| {
@@ -412,6 +1075,7 @@ impl Ui {
             };
             // Every other provider lists its models in parallel, with a short timeout.
             let found = providers::all(&cfg);
+            let on_default = providers::owner(&cfg.model, &found) == "default";
             ev(Ev::Providers(found.clone()));
             let others: Vec<_> = found
                 .into_iter()
@@ -419,7 +1083,8 @@ impl Ui {
                 .map(|p| {
                     let raw = cfg.raw.clone();
                     thread::spawn(move || {
-                        let list = config::for_provider(&raw, &p).and_then(|c| crate::api::Api::new(c).models_within(Duration::from_secs(3)).ok());
+                        let list = config::for_provider(&raw, &p)
+                            .and_then(|c| crate::api::Api::new(c).models_within(Duration::from_secs(3)).ok());
                         (p.name, list.unwrap_or_default())
                     })
                 })
@@ -429,8 +1094,10 @@ impl Ui {
             let mut ok = false;
             match crate::api::Api::new(cfg.clone()).models() {
                 Ok(l) => {
-                    if let Some(h) = crate::agent::model_hint(&cfg.model, &l) {
-                        ev(Ev::Error(h));
+                    if !suppress_hint && on_default {
+                        if let Some(h) = crate::agent::model_hint(&cfg.model, &l) {
+                            ev(Ev::Error(h));
+                        }
                     }
                     list = l;
                     ok = true;
@@ -445,6 +1112,7 @@ impl Ui {
             if ok || !list.is_empty() {
                 ev(Ev::Models(list));
             }
+            let _ = tx.send(Msg::DiscoveryDone);
         });
     }
 
@@ -454,47 +1122,90 @@ impl Ui {
         }
     }
 
-    /// Save a clipboard image and put its path in the input; it's attached
-    /// when the prompt is sent.
+    fn ensure_files(&mut self) {
+        if self.files_loading {
+            return;
+        }
+        if self.files_loaded_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+            return;
+        }
+        let Some(tx) = self.tx.clone() else { return };
+        self.files_loading = true;
+        let cwd = std::env::current_dir().unwrap_or_default();
+        thread::spawn(move || {
+            let list = tools::list_workspace_files(&cwd, 2000);
+            let _ = tx.send(Msg::FilesLoaded(list));
+        });
+    }
+
+    /// Save a clipboard image on a background thread and send its path back.
     fn paste_image(&mut self) {
-        let grab_raw = |cmd: &str, args: &[&str]| {
-            std::process::Command::new(cmd).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
-        };
-        let grab = |cmd: &str, args: &[&str]| {
-            std::process::Command::new(cmd)
-                .args(args)
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()
-                .filter(|o| o.status.success() && crate::media::sniff(&o.stdout).is_some())
-                .map(|o| o.stdout)
-        };
-        let img = if cfg!(target_os = "macos") {
-            // AppleScript hands the PNG over as «data PNGf<hex>».
-            grab_raw("osascript", &["-e", "the clipboard as «class PNGf»"]).and_then(|o| {
-                let s = String::from_utf8_lossy(&o);
-                let hex = s.trim().strip_prefix("«data PNGf")?.strip_suffix('»')?.to_string();
-                (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()
-            })
-        } else if cfg!(windows) {
-            let ps = "Add-Type -AssemblyName System.Windows.Forms; $i = [Windows.Forms.Clipboard]::GetImage(); if ($i) { $m = New-Object IO.MemoryStream; $i.Save($m, [Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($m.ToArray()) }";
-            grab_raw("powershell", &["-NoProfile", "-STA", "-Command", ps]).and_then(|o| crate::media::unbase64(String::from_utf8_lossy(&o).trim()))
-        } else {
-            grab("wl-paste", &["--no-newline", "--type", "image/png"]).or_else(|| grab("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]))
-        }
-        .filter(|b| crate::media::sniff(b).is_some());
-        let Some(img) = img else {
-            return self.note("no image in the clipboard (paste text with your terminal's paste key)");
-        };
-        let dir = data_dir().join("pastes");
-        let p = dir.join(format!("paste-{}.png", config::now_ms()));
-        if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&p, &img)).is_err() {
-            return self.note("could not save the pasted image");
-        }
-        let lead = if self.cur > 0 && self.input[self.cur - 1] != ' ' { " " } else { "" };
-        for c in format!("{lead}{} ", p.display()).chars() {
-            self.insert(c);
-        }
+        let Some(tx) = self.tx.clone() else { return };
+        thread::spawn(move || {
+            let grab_raw = |cmd: &str, args: &[&str]| {
+                std::process::Command::new(cmd)
+                    .args(args)
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| o.stdout)
+            };
+            let grab = |cmd: &str, args: &[&str]| {
+                std::process::Command::new(cmd)
+                    .args(args)
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success() && crate::media::sniff(&o.stdout).is_some())
+                    .map(|o| o.stdout)
+            };
+            let wsl_ps = "Add-Type -AssemblyName System.Windows.Forms; $i = [Windows.Forms.Clipboard]::GetImage(); if ($i) { $m = New-Object IO.MemoryStream; $i.Save($m, [Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($m.ToArray()) }";
+            let img = if cfg!(target_os = "macos") {
+                grab("pngpaste", &["-"]).or_else(|| {
+                    grab_raw("osascript", &["-e", "the clipboard as «class PNGf»"]).and_then(|o| {
+                        let s = String::from_utf8_lossy(&o);
+                        let hex = s.trim().strip_prefix("«data PNGf")?.strip_suffix('»')?.to_string();
+                        (0..hex.len())
+                            .step_by(2)
+                            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                            .collect::<Option<Vec<u8>>>()
+                    })
+                })
+            } else if cfg!(windows) {
+                grab_raw("powershell", &["-NoProfile", "-STA", "-Command", wsl_ps])
+                    .and_then(|o| crate::media::unbase64(String::from_utf8_lossy(&o).trim()))
+            } else {
+                grab("wl-paste", &["--no-newline", "--type", "image/png"])
+                    .or_else(|| grab("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]))
+                    .or_else(|| grab("xsel", &["--clipboard", "--output"]))
+                    .or_else(|| {
+                        let is_wsl = std::env::var_os("WSL_DISTRO_NAME").is_some()
+                            || std::fs::read_to_string("/proc/version")
+                                .map(|v| v.to_lowercase().contains("microsoft"))
+                                .unwrap_or(false);
+                        if !is_wsl {
+                            return None;
+                        }
+                        grab_raw("powershell.exe", &["-NoProfile", "-STA", "-Command", wsl_ps])
+                            .and_then(|o| crate::media::unbase64(String::from_utf8_lossy(&o).trim()))
+                    })
+            }
+            .filter(|b| crate::media::sniff(b).is_some());
+
+            let res = match img {
+                None => Err("no image in the clipboard (paste text with your terminal's paste key)".into()),
+                Some(bytes) => {
+                    let dir = data_dir().join("pastes");
+                    let p = dir.join(format!("paste-{}.png", config::now_ms()));
+                    match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&p, &bytes)) {
+                        Ok(_) => Ok(p.display().to_string()),
+                        Err(_) => Err("could not save the pasted image".into()),
+                    }
+                }
+            };
+            let _ = tx.send(Msg::ImagePasted(res));
+        });
     }
 
     fn send(&self, c: Cmd) {
@@ -515,7 +1226,7 @@ impl Ui {
         if let Some(it) = self.items.last_mut() {
             if let Kind::Think { end: e @ None, .. } = &mut it.kind {
                 *e = Some(Instant::now());
-                it.w = 0;
+                it.invalidate();
                 it.shown = usize::MAX;
             }
         }
@@ -533,30 +1244,96 @@ impl Ui {
     }
 
     fn wake(&self) -> Option<Duration> {
-        // ~60 fps while text is being revealed, spinner rate otherwise.
-        if self.items.iter().rev().take(4).any(Item::revealing) {
+        let mut soonest: Option<Duration> = None;
+        let mut consider = |d: Duration| {
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+        // ~60 fps while ANY item is revealing or a popup menu is sliding open.
+        if self.items.iter().any(Item::revealing) || self.menu_open_at.is_some() {
             return Some(Duration::from_millis(16));
         }
-        if self.running || self.items.iter().rev().take(20).any(Item::live) {
-            return Some(Duration::from_millis(80));
+        // ~25 fps on the welcome screen (real-time 3D ASCII atom!) or during brief 350ms tool completion flash.
+        if self.items.is_empty() || self.items.iter().any(Item::animating) {
+            consider(Duration::from_millis(40));
         }
-        if crate::agent::background_running() || crate::agent::news() {
-            return Some(Duration::from_millis(500));
+        // ~16 fps while running, shimmering, or showing a pulsing danger modal.
+        if self.running
+            || self.transient_status.is_some()
+            || self.items.iter().any(Item::live)
+            || self.ask.as_ref().is_some_and(|a| a.req.danger.is_some())
+        {
+            consider(Duration::from_millis(60));
         }
-        self.ping_due().map(|t| t.saturating_duration_since(Instant::now()))
+        if let Some(t) = self.ctrl_c_at {
+            if let Some(rem) = CTRL_C_WINDOW.checked_sub(t.elapsed()) {
+                consider(rem.max(Duration::from_millis(50)));
+            } else {
+                consider(Duration::from_millis(10));
+            }
+        }
+        if let Some((_, t, _)) = &self.toast {
+            if let Some(rem) = TOAST_DURATION.checked_sub(t.elapsed()) {
+                consider(rem.max(Duration::from_millis(50)));
+            } else {
+                consider(Duration::from_millis(10));
+            }
+        }
+        if let Some(t) = self.esc_rewind_at {
+            if let Some(rem) = ESC_REWIND_WINDOW.checked_sub(t.elapsed()) {
+                consider(rem.max(Duration::from_millis(50)));
+            } else {
+                consider(Duration::from_millis(10));
+            }
+        }
+        if crate::agent::background_running() || crate::agent::news().has_news() {
+            consider(Duration::from_millis(500));
+        }
+        if !self.running {
+            if let Some(t) = self.ping_due() {
+                consider(t.saturating_duration_since(Instant::now()));
+            }
+        }
+        soonest
+    }
+
+    fn clear_rewind_hint(&mut self) {
+        if self.esc_rewind_at.take().is_some()
+            && self.toast.as_ref().is_some_and(|(m, _, _)| m.contains("press Esc again"))
+        {
+            self.toast = None;
+        }
     }
 
     fn tick(&mut self) {
+        if self.ctrl_c_at.is_some_and(|t| t.elapsed() >= CTRL_C_WINDOW) {
+            self.ctrl_c_at = None;
+        }
+        if self.toast.as_ref().is_some_and(|(_, t, _)| t.elapsed() >= TOAST_DURATION) {
+            self.toast = None;
+        }
+        if self.esc_rewind_at.is_some_and(|t| t.elapsed() >= ESC_REWIND_WINDOW) {
+            self.clear_rewind_hint();
+        }
         // Teammates' messages and reports, one short line each.
         for n in crate::team::ui_notes() {
             self.note(n);
         }
         // Background work finished while idle: the model goes on with it.
-        if !self.running && self.has_convo && crate::agent::news() {
-            self.note("background work finished; the model continues");
-            self.begin("thinking");
-            self.send(Cmd::Wake);
-            return;
+        if !self.running && self.has_convo {
+            let news = crate::agent::news();
+            if news.has_news() {
+                if let Some(summary) = news.news_detail() {
+                    self.note(format!("background work finished ({summary}); the model continues"));
+                } else {
+                    self.note("background work finished; the model continues");
+                }
+                self.begin("thinking");
+                self.send(Cmd::Wake);
+                return;
+            }
         }
         if !self.running && self.ping_due().is_some_and(|t| Instant::now() >= t) {
             self.send(Cmd::Ping);
@@ -588,16 +1365,67 @@ impl Ui {
             Msg::Ev(e) => self.on_ev(e),
             Msg::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => self.on_key(k),
             Msg::Term(Event::Paste(s)) => {
-                for c in s.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                    self.insert(c);
+                if self.ask.is_some() {
+                    return;
                 }
+                if self.reply.is_some() {
+                    let clean = sanitize_reply_paste(&s);
+                    let chars: Vec<char> = clean.chars().collect();
+                    if !chars.is_empty() {
+                        let n = chars.len();
+                        self.input.splice(self.cur..self.cur, chars);
+                        self.cur += n;
+                    }
+                    return;
+                }
+                self.ctrl_c_at = None;
+                self.clear_rewind_hint();
+                let clean = sanitize_paste(&s);
+                self.splice_input(&clean);
             }
             Msg::Term(Event::Mouse(m)) => match m.kind {
-                MouseEventKind::ScrollUp => self.scroll += 3,
-                MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(3),
+                MouseEventKind::ScrollUp => {
+                    if let Some(ask) = &mut self.ask {
+                        ask.scroll = ask.scroll.saturating_sub(3);
+                    } else {
+                        self.scroll += 3;
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(ask) = &mut self.ask {
+                        ask.scroll = ask.scroll.saturating_add(3);
+                    } else {
+                        self.scroll = self.scroll.saturating_sub(3);
+                    }
+                }
                 _ => {}
             },
-            Msg::Term(Event::Resize(..)) => self.prev.clear(),
+            Msg::Term(Event::Resize(..)) => {
+                self.prev.clear();
+                self.prev_cursor = None;
+            }
+            Msg::ImagePasted(Ok(path)) => {
+                if self.reply.is_some() {
+                    return;
+                }
+                let formatted = if path.contains(char::is_whitespace) {
+                    format!("\"{path}\"")
+                } else {
+                    path
+                };
+                let lead = if self.cur > 0 && self.input[self.cur - 1] != ' ' { " " } else { "" };
+                self.splice_input(&format!("{lead}{formatted} "));
+            }
+            Msg::ImagePasted(Err(e)) => self.note(e),
+            Msg::FilesLoaded(list) => {
+                self.files = list;
+                self.files_loaded_at = Some(Instant::now());
+                self.files_loading = false;
+            }
+            Msg::DiscoveryDone => {
+                self.models_loading = false;
+                self.pending_model = false;
+            }
             _ => {}
         }
     }
@@ -606,16 +1434,23 @@ impl Ui {
         match e {
             Ev::Waiting => {
                 self.close_think();
+                self.transient_status = None;
                 self.status = "waiting for model".into();
+            }
+            Ev::Status(s) => {
+                let clean = sanitize_raw(&s).trim().to_string();
+                self.transient_status = if clean.is_empty() { None } else { Some(clean) };
             }
             Ev::TextStart => {
                 self.close_think();
+                self.transient_status = None;
                 self.items.push(Item::streaming(Kind::Text(String::new())));
                 self.status = "writing".into();
                 self.last_cache = Instant::now();
             }
             Ev::Text(t) => {
                 self.turn_chars += t.len();
+                self.transient_status = None;
                 if let Some(Item { kind: Kind::Text(s), w, .. }) = self.items.last_mut() {
                     s.push_str(&t);
                     *w = 0;
@@ -625,11 +1460,13 @@ impl Ui {
             }
             Ev::Thinking => {
                 self.open_think();
+                self.transient_status = None;
                 self.status = "thinking".into();
                 self.last_cache = Instant::now();
             }
             Ev::Reasoning(t) => {
                 self.turn_chars += t.len();
+                self.transient_status = None;
                 self.open_think();
                 if let Some(Item { kind: Kind::Think { text, .. }, w, .. }) = self.items.last_mut() {
                     text.push_str(&t);
@@ -638,13 +1475,23 @@ impl Ui {
             }
             Ev::ToolGen(n) => {
                 self.close_think();
+                self.transient_status = None;
                 self.status = format!("writing {n} call");
                 self.last_cache = Instant::now();
             }
             Ev::Tool { id, name, input } => {
                 self.close_think();
-                self.status = format!("{name} {}", tools::summary(&name, &input));
-                self.items.push(Item::new(Kind::Tool { id, name, input, start: Instant::now(), tail: String::new(), done: None }));
+                self.transient_status = None;
+                self.status = format!("{name} {}", sanitize_raw(&tools::summary(&name, &input)));
+                self.items.push(Item::new(Kind::Tool {
+                    id,
+                    name,
+                    input,
+                    start: Instant::now(),
+                    dur: None,
+                    tail: String::new(),
+                    done: None,
+                }));
             }
             Ev::ToolTail { id, text } => {
                 if let Some(Item { kind: Kind::Tool { tail, .. }, .. }) = self.tool(&id) {
@@ -653,30 +1500,54 @@ impl Ui {
             }
             Ev::ToolOut { id, ok, out } => {
                 if let Some(it) = self.tool(&id) {
-                    if let Kind::Tool { done, .. } = &mut it.kind {
+                    if let Kind::Tool { start, dur, done, .. } = &mut it.kind {
+                        *dur = Some(start.elapsed());
                         *done = Some((ok, out));
                     }
-                    it.w = 0;
+                    it.done_at = Some(Instant::now());
+                    it.invalidate();
                 }
                 self.status = "thinking".into();
             }
-            Ev::Ask(q, tx) => {
+            Ev::Ask(req, tx) => {
                 self.status = "waiting for approval".into();
-                self.ask = Some((q, tx));
+                self.ask = Some(AskPrompt { req, tx, shown_at: Instant::now(), scroll: 0, sel: 0 });
             }
-            Ev::Input(prompt, tx) => {
-                self.status = "waiting for your input".into();
-                self.set_aside = (std::mem::take(&mut self.input), self.cur);
-                self.cur = 0;
-                self.reply = Some((prompt, tx));
+            Ev::Input { prompt, options, tx } => {
+                let rp = ReplyPrompt { prompt, options, sel: 0, tx };
+                if self.reply.is_none() {
+                    self.status = "waiting for your input".into();
+                    self.set_aside = (std::mem::take(&mut self.input), self.cur);
+                    self.cur = 0;
+                    self.reply = Some(rp);
+                } else {
+                    self.reply_queue.push_back(rp);
+                }
             }
             Ev::Stats(s) => self.stats = s,
-            Ev::Session(id, history) => {
+            Ev::Todos(t) => self.todos = t,
+            Ev::Checkpoints(c) => self.checkpoints = c,
+            Ev::Verified(v) => self.verified = v,
+            Ev::State(s) => {
+                self.o.model = s.model;
+                self.o.effort = s.effort;
+                self.o.fast = s.fast;
+                self.o.anthropic = s.anthropic;
+                self.o.slim = s.slim;
+            }
+            Ev::Session { id, history, forked } => {
                 self.session = id;
-                if !history.is_empty() {
+                if forked {
+                    self.has_convo = true;
+                } else {
                     self.items.clear();
                     self.scroll = 0;
-                    self.has_convo = true;
+                    self.last_total = 0;
+                    self.has_convo = !history.is_empty();
+                    self.verified = None;
+                    if history.is_empty() {
+                        self.boot_at = Instant::now();
+                    }
                     for (role, t) in history {
                         self.items.push(Item::new(match role {
                             "user" => Kind::User(t),
@@ -684,7 +1555,6 @@ impl Ui {
                             _ => Kind::Note(format!("● {t}")),
                         }));
                     }
-                    self.note("resumed session");
                 }
             }
             Ev::Providers(list) => {
@@ -692,202 +1562,374 @@ impl Ui {
                 self.send(Cmd::Providers(list));
             }
             Ev::Models(list) => {
+                self.models_loading = false;
+                self.pending_model = false;
                 self.models = list.iter().map(|m| (m.id.clone(), m.ctx)).collect();
                 self.send(Cmd::SetModels(list));
             }
             Ev::Model(m) => {
+                self.pending_model = false;
                 self.note(format!("model → {m}"));
                 self.o.model = m;
             }
-            Ev::Info(s) => self.note(s),
+            Ev::Info(s) => {
+                if s == "new session" && self.items.is_empty() {
+                    self.show_toast("new session started", false);
+                } else {
+                    self.note(s);
+                }
+            }
             Ev::Steered(t) => {
                 self.close_think();
                 self.items.push(Item::new(Kind::User(t)));
             }
             Ev::Error(s) => {
                 self.close_think();
+                self.transient_status = None;
                 self.items.push(Item::new(Kind::Error(s)));
             }
             Ev::Done => {
                 self.close_think();
                 self.running = false;
+                self.transient_status = None;
                 self.ask = None;
+                let had_reply = self.reply.take().is_some();
+                self.reply_queue.clear();
+                if had_reply {
+                    (self.input, self.cur) = std::mem::take(&mut self.set_aside);
+                }
                 self.has_convo = true;
                 self.pings = 0;
                 self.last_cache = Instant::now();
                 self.last_conn = Instant::now();
-                // Everything waiting goes as one message: ctrl+enter messages
-                // that missed the turn (it ended or was interrupted), then the queue.
+                let was_interrupted = std::mem::replace(&mut self.interrupted, false);
                 let mut batch = std::mem::take(&mut *self.steer.lock().unwrap());
-                batch.extend(self.queue.drain(..));
+                if !was_interrupted {
+                    batch.extend(self.queue.drain(..));
+                }
                 if !batch.is_empty() {
                     self.start(batch.join("\n\n"));
+                } else if was_interrupted && !self.queue.is_empty() {
+                    let n = self.queue.len();
+                    self.note(format!(
+                        "{n} queued message{} kept (ctrl+x to edit, ctrl+enter or alt+s to send)",
+                        if n == 1 { "" } else { "s" }
+                    ));
                 }
             }
         }
     }
 
-    /// Popup entries for the input: commands, then model or effort pickers.
+    /// Popup entries for the input: slash commands, model/effort/resume/undo pickers, and `@file` fuzzy picker.
     fn menu(&self) -> Vec<Entry> {
-        if self.ask.is_some() || self.reply.is_some() || self.input.first() != Some(&'/') {
+        if self.ask.is_some() || self.reply.is_some() {
             return vec![];
         }
-        let s: String = self.input.iter().collect();
-        let entry = |label: String, desc: String, run| Entry { label, desc, run };
-        if let Some(q) = s.strip_prefix("/model ").map(str::trim) {
-            // One list across providers: plain names, the provider shown beside
-            // each; picking a name finds its provider. A name two providers
-            // offer keeps its prefix on the non-default one, to tell them apart.
-            let q = q.to_lowercase();
-            let bare = |id: &str| providers::split(id, &self.providers).1.to_string();
-            let home = self.cfg.as_ref().map(|c| c.base_url.split("://").nth(1).unwrap_or(&c.base_url).split('/').next().unwrap_or("").to_string());
-            let mut list: Vec<(String, &str, Option<u64>, bool)> = self
-                .models
+        let entry = |label: String, desc: String, run: bool| Entry {
+            label,
+            desc,
+            run,
+            replace: None,
+            placeholder: false,
+        };
+        let placeholder = |msg: &str| Entry {
+            label: msg.into(),
+            desc: String::new(),
+            run: false,
+            replace: None,
+            placeholder: true,
+        };
+
+        if self.input.first() == Some(&'/') {
+            let s: String = self.input.iter().collect();
+            if let Some(q) = s.strip_prefix("/model ").map(str::trim) {
+                if self.models.is_empty() && self.models_loading {
+                    return vec![placeholder("loading models…")];
+                }
+                let q = q.to_lowercase();
+                let bare = |id: &str| providers::split(id, &self.providers).1.to_string();
+                let home = self
+                    .cfg
+                    .as_ref()
+                    .map(|c| c.base_url.split("://").nth(1).unwrap_or(&c.base_url).split('/').next().unwrap_or("").to_string());
+                let mut list: Vec<(String, &str, Option<u64>, bool)> = self
+                    .models
+                    .iter()
+                    .filter(|(id, _)| id.to_lowercase().contains(&q))
+                    .map(|(id, ctx)| {
+                        let owner = providers::owner(id, &self.providers);
+                        let b = bare(id);
+                        let dup = owner != "default" && self.models.iter().any(|(o, _)| o != id && bare(o) == b);
+                        (if dup { id.clone() } else { b }, owner, *ctx, *id == self.o.model)
+                    })
+                    .collect();
+                list.sort_by(|a, b| (!a.3, a.0.to_lowercase()).cmp(&(!b.3, b.0.to_lowercase())));
+                let mut m: Vec<Entry> = list
+                    .into_iter()
+                    .map(|(name, owner, ctx, cur)| {
+                        let mut d = if owner == "default" {
+                            home.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| "default".into())
+                        } else {
+                            owner.to_string()
+                        };
+                        if let Some(c) = ctx {
+                            d += &format!(" · {} context", k(c));
+                        }
+                        if cur {
+                            d += " · current";
+                        }
+                        entry(format!("/model {name}"), d, true)
+                    })
+                    .collect();
+                m.sort_by_key(|e| e.label != format!("/model {q}"));
+                return m;
+            }
+            if let Some(q) = s.strip_prefix("/resume ").map(|q| q.trim().to_lowercase()) {
+                return self
+                    .sessions
+                    .iter()
+                    .filter(|x| x.title.to_lowercase().contains(&q) || x.id.contains(&q))
+                    .map(|x| {
+                        let cur = if x.id == self.session { " · current" } else { "" };
+                        let title = sanitize_raw(&x.title);
+                        entry(format!("/resume {}", x.id), format!("{}{cur} · {title}", x.age), true)
+                    })
+                    .collect();
+            }
+            if let Some((prefix, q)) = s
+                .strip_prefix("/undo ")
+                .map(|q| ("undo", q.trim().to_lowercase()))
+                .or_else(|| s.strip_prefix("/rewind ").map(|q| ("rewind", q.trim().to_lowercase())))
+            {
+                if self.checkpoints.is_empty() {
+                    return vec![placeholder("no checkpoints yet")];
+                }
+                return self
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .filter(|cp| {
+                        q.is_empty()
+                            || cp.id.to_string().contains(&q)
+                            || cp.label.to_lowercase().contains(&q)
+                            || cp.files.iter().any(|f| f.to_lowercase().contains(&q))
+                    })
+                    .map(|cp| {
+                        let nf = cp.files.len();
+                        let label = sanitize_raw(&cp.label);
+                        entry(
+                            format!("/{prefix} {}", cp.id),
+                            format!("{nf} file{} · {}", if nf == 1 { "" } else { "s" }, trunc(&label, 52)),
+                            true,
+                        )
+                    })
+                    .collect();
+            }
+            if let Some(q) = s.strip_prefix("/effort ").map(str::trim) {
+                return EFFORTS
+                    .iter()
+                    .filter(|(e, _)| e.starts_with(q))
+                    .map(|(e, d)| entry(format!("/effort {e}"), d.to_string(), true))
+                    .collect();
+            }
+            if let Some(q) = s.strip_prefix("/slim ").map(str::trim) {
+                let q = q.to_lowercase();
+                return SLIM_MODES
+                    .iter()
+                    .filter(|(m, _)| m.starts_with(&q))
+                    .map(|(m, d)| entry(format!("/slim {m}"), d.to_string(), true))
+                    .collect();
+            }
+            if let Some(q) = s.strip_prefix("/copy ").map(str::trim) {
+                if "code".starts_with(q) {
+                    return vec![entry("/copy code".into(), "copy the last fenced code block".into(), true)];
+                }
+                return vec![];
+            }
+            if s.contains(char::is_whitespace) {
+                return vec![];
+            }
+            let q = &s[1..];
+            return COMMANDS
                 .iter()
-                .filter(|(id, _)| id.to_lowercase().contains(&q))
-                .map(|(id, ctx)| {
-                    let owner = providers::owner(id, &self.providers);
-                    let b = bare(id);
-                    let dup = owner != "default" && self.models.iter().any(|(o, _)| o != id && bare(o) == b);
-                    (if dup { id.clone() } else { b }, owner, *ctx, *id == self.o.model)
-                })
+                .filter(|c| c.0.starts_with(q))
+                .map(|&(n, d, arg)| entry(format!("/{n}{}", if arg { " " } else { "" }), d.to_string(), !arg))
                 .collect();
-            list.sort_by(|a, b| (!a.3, a.0.to_lowercase()).cmp(&(!b.3, b.0.to_lowercase())));
-            let mut m: Vec<Entry> = list
+        }
+
+        // `@file` fuzzy path autocomplete.
+        if let Some((start, end, query)) = at_token(&self.input, self.cur) {
+            if self.dismissed_at == Some(start) {
+                return vec![];
+            }
+            if self.files.is_empty() && self.files_loading {
+                return vec![placeholder("scanning workspace files…")];
+            }
+            let matches = fuzzy_rank_files(&self.files, &query, 30);
+            return matches
                 .into_iter()
-                .map(|(name, owner, ctx, cur)| {
-                    let mut d = if owner == "default" { home.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| "default".into()) } else { owner.to_string() };
-                    if let Some(c) = ctx {
-                        d += &format!(" · {} context", k(c));
+                .map(|path| {
+                    let rep = if path.contains(char::is_whitespace) {
+                        format!("@\"{path}\" ")
+                    } else {
+                        format!("@{path} ")
+                    };
+                    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+                    Entry {
+                        label: format!("@{path}"),
+                        desc: dir.to_string(),
+                        run: false,
+                        replace: Some((start, end, rep)),
+                        placeholder: false,
                     }
-                    if cur {
-                        d += " · current";
-                    }
-                    entry(format!("/model {name}"), d, true)
-                })
-                .collect();
-            m.sort_by_key(|e| e.label != format!("/model {q}"));
-            return m;
-        }
-        if let Some(q) = s.strip_prefix("/resume ").map(|q| q.trim().to_lowercase()) {
-            return self
-                .sessions
-                .iter()
-                .filter(|x| x.title.to_lowercase().contains(&q) || x.id.contains(&q))
-                .map(|x| {
-                    let cur = if x.id == self.session { " · current" } else { "" };
-                    entry(format!("/resume {}", x.id), format!("{}{cur} · {}", x.age, x.title), true)
                 })
                 .collect();
         }
-        if let Some(q) = s.strip_prefix("/effort ").map(str::trim) {
-            return EFFORTS
-                .iter()
-                .filter(|(e, _)| e.starts_with(q))
-                .map(|(e, d)| entry(format!("/effort {e}"), d.to_string(), true))
-                .collect();
-        }
-        if s.contains(char::is_whitespace) {
-            return vec![];
-        }
-        COMMANDS
-            .iter()
-            .filter(|c| c.0.starts_with(&s[1..]))
-            .map(|&(n, d, arg)| entry(format!("/{n}{}", if arg { " " } else { "" }), d.to_string(), !arg))
-            .collect()
+
+        vec![]
     }
 
     fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
-        if let Some((_, tx)) = &self.ask {
-            let a = match k.code {
-                KeyCode::Char('y') | KeyCode::Enter => 'y',
-                KeyCode::Char('a') | KeyCode::BackTab => 'a',
-                KeyCode::Char('n') | KeyCode::Esc => 'n',
-                KeyCode::Char('c') if ctrl => 'n',
-                _ => return,
-            };
-            let _ = tx.send(a);
-            self.ask = None;
-            if a == 'a' {
-                self.auto.store(true, Relaxed);
-            }
+
+        // 1. Isolated approval modal.
+        if self.ask.is_some() {
+            self.on_key_ask(k, ctrl);
             return;
         }
+
+        // 2. Strictly isolated `reply` mode (passwords/secrets NEVER leak to history, LLM, or kill_buf).
         if self.reply.is_some() {
-            let answer = match k.code {
-                KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => Some(Some(self.input.iter().collect())),
-                KeyCode::Esc => Some(None),
-                KeyCode::Char('c') if ctrl => Some(None),
-                _ => None,
-            };
-            if let Some(a) = answer {
-                if let Some((_, tx)) = self.reply.take() {
-                    let _ = tx.send(a);
-                }
-                (self.input, self.cur) = std::mem::take(&mut self.set_aside);
-                self.status = "running".into();
-                return;
-            }
+            self.on_key_reply(k, ctrl, alt);
+            return;
         }
+
+        // Clear double-Ctrl+C warning on any non-Ctrl+C key.
+        if !(ctrl && !alt && matches!(k.code, KeyCode::Char('c'))) {
+            self.ctrl_c_at = None;
+        }
+        // Clear double-Esc rewind window (and its hint toast) on any non-Esc key.
+        if !matches!(k.code, KeyCode::Esc) {
+            self.clear_rewind_hint();
+        }
+
         self.prewarm();
+
+        // 3. Popup menu navigation & completion.
         let menu = self.menu();
         if !menu.is_empty() {
+            let actionable = menu.iter().any(|e| !e.placeholder);
             let sel = self.sel.min(menu.len() - 1);
-            let e = &menu[sel];
+            let e = menu[sel].clone();
             match k.code {
-                KeyCode::Up => return self.sel = sel.saturating_sub(1),
-                KeyCode::Down => return self.sel = (sel + 1).min(menu.len() - 1),
-                KeyCode::Tab => return self.set_input(&e.label.clone()),
-                KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
-                    if !e.run {
-                        return self.set_input(&e.label.clone());
-                    }
-                    let label = e.label.clone();
-                    self.set_input("");
-                    return self.submit(label);
+                KeyCode::Up if actionable => {
+                    self.sel = sel.saturating_sub(1);
+                    return;
                 }
-                KeyCode::Esc => return self.set_input(""),
+                KeyCode::Down if actionable => {
+                    self.sel = (sel + 1).min(menu.len() - 1);
+                    return;
+                }
+                KeyCode::Tab if actionable && !e.placeholder => {
+                    self.apply_menu_entry(&e, false);
+                    return;
+                }
+                KeyCode::Enter if actionable && !e.placeholder && !k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+                    self.apply_menu_entry(&e, true);
+                    return;
+                }
+                KeyCode::Esc => {
+                    if let Some((start, _, _)) = at_token(&self.input, self.cur) {
+                        self.dismissed_at = Some(start);
+                    } else {
+                        self.set_input("");
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
-        let page = (terminal::size().map_or(24, |(_, h)| h as usize)).saturating_sub(8).max(1);
+
+        let page = self.last_h.saturating_sub(8).max(1);
         match k.code {
-            KeyCode::Char('c') if ctrl => {
+            KeyCode::Char('c') if ctrl && !alt => {
                 if self.running {
                     self.interrupt();
                 } else if !self.input.is_empty() {
                     self.set_input("");
-                } else {
+                } else if self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_WINDOW) {
                     self.quit = true;
+                } else {
+                    self.ctrl_c_at = Some(Instant::now());
                 }
             }
-            KeyCode::Char('d') if ctrl && self.input.is_empty() => self.quit = true,
-            KeyCode::Char('l') if ctrl => self.prev.clear(),
-            KeyCode::Char('o') if ctrl => {
+            KeyCode::Char('d') if ctrl && !alt && self.input.is_empty() => self.quit = true,
+            KeyCode::Char('l') if ctrl && !alt => {
+                self.prev.clear();
+                self.prev_cursor = None;
+            }
+            KeyCode::Char('o') if ctrl && !alt => {
                 self.expand = !self.expand;
                 for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Think { .. })) {
-                    it.w = 0;
+                    it.invalidate();
                 }
+                self.show_toast(
+                    if self.expand { "thinking blocks expanded" } else { "thinking blocks collapsed" },
+                    false,
+                );
+            }
+            // Toggle expanded tool outputs: Ctrl+E when input is empty, or Alt+E anytime.
+            KeyCode::Char('e') if (ctrl && !alt && self.input.is_empty()) || (alt && !ctrl) => {
+                self.toggle_expand_tools();
             }
             // Keep running commands alive as background jobs; the turn goes on.
-            KeyCode::Char('b') if ctrl && self.running => {
+            KeyCode::Char('b') if ctrl && !alt && self.running => {
                 self.detach.fetch_add(1, Relaxed);
             }
-            KeyCode::Char('v') if ctrl => self.paste_image(),
+            KeyCode::Char('v') if ctrl && !alt => self.paste_image(),
+            // Pop last queued message back into the editor for editing/cancellation.
+            KeyCode::Char('x') if ctrl && !alt => {
+                if let Some(popped) = self.queue.pop_back() {
+                    if self.input.is_empty() {
+                        self.set_input(&popped);
+                    } else {
+                        self.splice_input(&format!("\n{popped}"));
+                    }
+                }
+            }
             KeyCode::Esc if self.running => self.interrupt(),
-            KeyCode::Esc => self.scroll = 0,
+            KeyCode::Esc => {
+                if self.scroll > 0 {
+                    self.scroll = 0;
+                    self.clear_rewind_hint();
+                } else if self.input.is_empty() && !self.checkpoints.is_empty() {
+                    if self.esc_rewind_at.is_some_and(|t| t.elapsed() < ESC_REWIND_WINDOW) {
+                        self.esc_rewind_at = None;
+                        self.toast = None;
+                        self.set_input("/undo ");
+                    } else {
+                        self.esc_rewind_at = Some(Instant::now());
+                        self.show_toast("press Esc again to open /undo checkpoints", false);
+                    }
+                } else {
+                    self.scroll = 0;
+                }
+            }
             KeyCode::BackTab => {
-                self.auto.fetch_xor(true, Relaxed);
+                let prev = self.auto.fetch_xor(true, Relaxed);
+                self.show_toast(
+                    if !prev { "⏵⏵ auto-accept enabled" } else { "auto-accept disabled" },
+                    false,
+                );
             }
             KeyCode::PageUp => self.scroll += page,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(page),
             KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => self.insert('\n'),
-            KeyCode::Char('j') if ctrl => self.insert('\n'),
-            // Send now: the message joins the running turn at its next step,
-            // and running commands move to the background so that is soon.
-            KeyCode::Enter if ctrl && !matches!(self.input.first(), Some('/' | '!')) => self.send_now(),
+            KeyCode::Char('j') if ctrl && !alt => self.insert('\n'),
+            // Send now / steer: Ctrl+Enter or Alt+S (non-Kitty terminal fallback).
+            KeyCode::Enter if ctrl && !alt && !matches!(self.input.first(), Some('/' | '!')) => self.send_now(),
+            KeyCode::Char('s') if alt && !ctrl && !matches!(self.input.first(), Some('/' | '!')) => self.send_now(),
             KeyCode::Enter => {
                 let t = self.input.iter().collect::<String>().trim().to_string();
                 if !t.is_empty() {
@@ -895,78 +1937,408 @@ impl Ui {
                     self.submit(t);
                 }
             }
-            KeyCode::Char('a') if ctrl => self.cur = 0,
-            KeyCode::Char('e') if ctrl => self.cur = self.input.len(),
-            KeyCode::Char('u') if ctrl => {
-                self.input.drain(..self.cur);
-                self.cur = 0;
+            // Line-scoped Emacs/readline shortcuts + kill/yank ring.
+            KeyCode::Char('a') if ctrl && !alt => self.cur = self.line_start(),
+            KeyCode::Char('e') if ctrl && !alt => self.cur = self.line_end(),
+            KeyCode::Char('u') if ctrl && !alt => {
+                let start = self.line_start();
+                if self.cur > start {
+                    self.kill_buf = self.input.drain(start..self.cur).collect();
+                    self.cur = start;
+                    self.reset_menu_sel();
+                    self.on_input_changed();
+                }
             }
-            KeyCode::Char('k') if ctrl => self.input.truncate(self.cur),
-            KeyCode::Char('w') if ctrl => self.del_word(),
-            KeyCode::Backspace if ctrl || alt => self.del_word(),
-            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Char('k') if ctrl && !alt => {
+                let end = self.line_end();
+                if end > self.cur {
+                    self.kill_buf = self.input.drain(self.cur..end).collect();
+                    self.reset_menu_sel();
+                    self.on_input_changed();
+                } else if self.cur < self.input.len() && self.input[self.cur] == '\n' {
+                    self.input.remove(self.cur);
+                    self.kill_buf = "\n".into();
+                    self.reset_menu_sel();
+                    self.on_input_changed();
+                }
+            }
+            KeyCode::Char('w') if ctrl && !alt => self.del_word_back(true),
+            KeyCode::Backspace if ctrl || alt => self.del_word_back(true),
+            KeyCode::Char('d') if alt && !ctrl => self.del_word_fwd(),
+            KeyCode::Delete if ctrl => self.del_word_fwd(),
+            KeyCode::Char('y') if ctrl && !alt => {
+                if !self.kill_buf.is_empty() {
+                    let y = self.kill_buf.clone();
+                    self.splice_input(&y);
+                }
+            }
+            KeyCode::Char('b') if alt && !ctrl => self.move_word_left(),
+            KeyCode::Char('f') if alt && !ctrl => self.move_word_right(),
+            KeyCode::Left if ctrl || alt => self.move_word_left(),
+            KeyCode::Right if ctrl || alt => self.move_word_right(),
+            // Plain char input (guard Alt+<char>; allow AltGr = Ctrl+Alt on Windows).
+            KeyCode::Char(c) if (!ctrl && !alt) || (cfg!(windows) && ctrl && alt) => self.insert(c),
             KeyCode::Backspace if self.cur > 0 => {
                 self.cur -= 1;
                 self.input.remove(self.cur);
-                self.sel = 0;
+                self.reset_menu_sel();
+                self.on_input_changed();
             }
             KeyCode::Delete if self.cur < self.input.len() => {
                 self.input.remove(self.cur);
+                self.reset_menu_sel();
+                self.on_input_changed();
             }
-            KeyCode::Char('d') if ctrl && self.cur < self.input.len() => {
+            KeyCode::Char('d') if ctrl && !alt && self.cur < self.input.len() => {
                 self.input.remove(self.cur);
+                self.reset_menu_sel();
+                self.on_input_changed();
             }
             KeyCode::Left => self.cur = self.cur.saturating_sub(1),
             KeyCode::Right => self.cur = (self.cur + 1).min(self.input.len()),
             KeyCode::Home if self.input.is_empty() => self.scroll = usize::MAX / 2,
             KeyCode::End if self.input.is_empty() => self.scroll = 0,
-            KeyCode::Home => self.cur = 0,
-            KeyCode::End => self.cur = self.input.len(),
-            KeyCode::Up => self.hist_move(-1),
-            KeyCode::Down => self.hist_move(1),
+            KeyCode::Home => self.cur = self.line_start(),
+            KeyCode::End => self.cur = self.line_end(),
+            KeyCode::Up => {
+                if self.on_first_line() {
+                    self.hist_move(-1);
+                } else {
+                    self.move_line_vert(-1);
+                }
+            }
+            KeyCode::Down => {
+                if self.on_last_line() {
+                    self.hist_move(1);
+                } else {
+                    self.move_line_vert(1);
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn on_key_ask(&mut self, k: KeyEvent, ctrl: bool) {
+        let Some(ask) = &mut self.ask else { return };
+        let dangerous = ask.req.danger.is_some();
+        match k.code {
+            KeyCode::Up => {
+                if dangerous {
+                    ask.sel = 0;
+                } else {
+                    ask.sel = ask.sel.saturating_sub(1);
+                }
+                return;
+            }
+            KeyCode::Down => {
+                if dangerous {
+                    ask.sel = 2;
+                } else {
+                    ask.sel = (ask.sel + 1).min(2);
+                }
+                return;
+            }
+            KeyCode::PageUp => {
+                ask.scroll = ask.scroll.saturating_sub(8);
+                return;
+            }
+            KeyCode::PageDown => {
+                ask.scroll = ask.scroll.saturating_add(8);
+                return;
+            }
+            _ => {}
+        }
+        let guarded = ask.shown_at.elapsed() < ASK_ENTER_GUARD;
+        let a = match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => 'y',
+            KeyCode::Char('1') if !ctrl && !dangerous => 'y',
+            KeyCode::Char('2') if !ctrl && !dangerous => 'a',
+            KeyCode::Char('3') if !ctrl => 'n',
+            KeyCode::Enter if !guarded && (!dangerous || ask.sel == 2) => match ask.sel {
+                0 => 'y',
+                1 => 'a',
+                _ => 'n',
+            },
+            KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::BackTab if !ctrl && !dangerous => 'a',
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc if !ctrl => 'n',
+            KeyCode::Char('c') if ctrl => 'n',
+            _ => return,
+        };
+        if let Some(ask) = self.ask.take() {
+            let _ = ask.tx.send(a);
+            if a == 'a' {
+                self.auto.store(true, Relaxed);
+            }
+        }
+    }
+
+    fn finish_reply(&mut self, answer: Option<String>) {
+        if let Some(rp) = self.reply.take() {
+            let _ = rp.tx.send(answer);
+        }
+        self.input.clear();
+        self.cur = 0;
+        if let Some(next) = self.reply_queue.pop_front() {
+            self.reply = Some(next);
+            self.status = "waiting for your input".into();
+        } else {
+            (self.input, self.cur) = std::mem::take(&mut self.set_aside);
+            self.status = "running".into();
+        }
+    }
+
+    fn on_key_reply(&mut self, k: KeyEvent, ctrl: bool, alt: bool) {
+        let Some(rp) = &mut self.reply else { return };
+        match k.code {
+            KeyCode::Enter if !ctrl && !alt && !k.modifiers.contains(KeyModifiers::SHIFT) => {
+                let text = if self.input.is_empty() && !rp.options.is_empty() {
+                    rp.options[rp.sel.min(rp.options.len() - 1)].clone()
+                } else {
+                    self.input.iter().collect()
+                };
+                self.finish_reply(Some(text));
+            }
+            KeyCode::Esc => self.finish_reply(None),
+            KeyCode::Char('c') if ctrl => self.finish_reply(None),
+            KeyCode::Up if !rp.options.is_empty() => {
+                rp.sel = rp.sel.saturating_sub(1);
+            }
+            KeyCode::Down if !rp.options.is_empty() => {
+                rp.sel = (rp.sel + 1).min(rp.options.len() - 1);
+            }
+            KeyCode::Backspace if ctrl || alt => self.del_word_back(false),
+            KeyCode::Backspace if self.cur > 0 => {
+                self.cur -= 1;
+                self.input.remove(self.cur);
+            }
+            KeyCode::Delete if self.cur < self.input.len() => {
+                self.input.remove(self.cur);
+            }
+            KeyCode::Left => self.cur = self.cur.saturating_sub(1),
+            KeyCode::Right => self.cur = (self.cur + 1).min(self.input.len()),
+            KeyCode::Home => self.cur = 0,
+            KeyCode::Char('a') if ctrl && !alt => self.cur = 0,
+            KeyCode::End => self.cur = self.input.len(),
+            KeyCode::Char('e') if ctrl && !alt => self.cur = self.input.len(),
+            KeyCode::Char('u') if ctrl && !alt => {
+                self.input.drain(..self.cur);
+                self.cur = 0;
+            }
+            KeyCode::Char('w') if ctrl && !alt => self.del_word_back(false),
+            KeyCode::Char(c) if (!ctrl && !alt || (cfg!(windows) && ctrl && alt)) && !c.is_control() => {
+                self.input.insert(self.cur, c);
+                self.cur += 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_menu_entry(&mut self, e: &Entry, submit_if_run: bool) {
+        if let Some((start, end, rep)) = &e.replace {
+            let end = (*end).min(self.input.len());
+            let start = (*start).min(end);
+            let chars: Vec<char> = rep.chars().collect();
+            let n = chars.len();
+            self.input.splice(start..end, chars);
+            self.cur = start + n;
+            self.reset_menu_sel();
+            return;
+        }
+        if submit_if_run && e.run {
+            let label = e.label.clone();
+            self.set_input("");
+            self.submit(label);
+        } else {
+            self.set_input(&e.label);
+        }
+    }
+
+    fn toggle_expand_tools(&mut self) {
+        self.expand_tools = !self.expand_tools;
+        for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Tool { .. })) {
+            it.invalidate();
+        }
+        self.show_toast(
+            if self.expand_tools { "tool outputs & diffs expanded" } else { "tool outputs & diffs collapsed" },
+            false,
+        );
+    }
+
+    fn reset_menu_sel(&mut self) {
+        self.sel = 0;
+        self.menu_scroll = 0;
+        self.dismissed_at = None;
+    }
+
+    fn check_at_trigger(&mut self) {
+        if at_token(&self.input, self.cur).is_some() {
+            self.ensure_files();
         }
     }
 
     fn insert(&mut self, c: char) {
         self.input.insert(self.cur, c);
         self.cur += 1;
-        self.sel = 0;
-        if c == ' ' && self.input.iter().collect::<String>() == "/resume " {
+        self.reset_menu_sel();
+        self.on_input_changed();
+    }
+
+    fn splice_input(&mut self, s: &str) {
+        let chars: Vec<char> = s.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+        let n = chars.len();
+        self.input.splice(self.cur..self.cur, chars);
+        self.cur += n;
+        self.reset_menu_sel();
+        self.on_input_changed();
+    }
+
+    fn on_input_changed(&mut self) {
+        let s: String = self.input.iter().collect();
+        if s == "/resume " || (s.starts_with("/resume ") && self.sessions.is_empty()) {
             self.sessions = crate::agent::list_sessions(&std::env::current_dir().unwrap_or_default());
         }
-        if self.models.is_empty() && !self.models_asked && self.input.starts_with(&['/', 'm', 'o', 'd', 'e', 'l', ' ']) {
+        if s.starts_with("/model ") && self.models.is_empty() && !self.models_asked && !self.models_loading {
             self.models_asked = true;
             self.discover(true);
         }
+        self.check_at_trigger();
+        self.sync_menu_anim();
     }
 
     fn set_input(&mut self, s: &str) {
         self.input = s.chars().collect();
         self.cur = self.input.len();
-        self.sel = 0;
-        if s == "/resume " {
-            self.sessions = crate::agent::list_sessions(&std::env::current_dir().unwrap_or_default());
-            if self.sessions.is_empty() {
-                self.note("no saved sessions in this directory yet");
-            }
+        self.reset_menu_sel();
+        self.on_input_changed();
+        if s == "/resume " && self.sessions.is_empty() {
+            self.note("no saved sessions in this directory yet");
         }
     }
 
-    fn del_word(&mut self) {
+    fn line_start(&self) -> usize {
+        self.input[..self.cur].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.input[self.cur..].iter().position(|&c| c == '\n').map_or(self.input.len(), |i| self.cur + i)
+    }
+
+    fn on_first_line(&self) -> bool {
+        !self.input[..self.cur].contains(&'\n')
+    }
+
+    fn on_last_line(&self) -> bool {
+        !self.input[self.cur..].contains(&'\n')
+    }
+
+    fn move_line_vert(&mut self, dir: isize) {
+        let cur_start = self.line_start();
+        let target_col: usize = self.input[cur_start..self.cur].iter().map(|&c| cw(c)).sum();
+        let (next_start, next_end) = if dir < 0 {
+            if cur_start == 0 {
+                return;
+            }
+            let prev_end = cur_start - 1;
+            let prev_start = self.input[..prev_end].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+            (prev_start, prev_end)
+        } else {
+            let cur_end = self.line_end();
+            if cur_end >= self.input.len() {
+                return;
+            }
+            let ns = cur_end + 1;
+            let ne = self.input[ns..].iter().position(|&c| c == '\n').map_or(self.input.len(), |i| ns + i);
+            (ns, ne)
+        };
+        let mut col = 0usize;
+        let mut pos = next_start;
+        while pos < next_end {
+            let w = cw(self.input[pos]);
+            if col + w > target_col {
+                break;
+            }
+            col += w;
+            pos += 1;
+        }
+        self.cur = pos;
+    }
+
+    fn move_word_left(&mut self) {
         let mut i = self.cur;
         while i > 0 && self.input[i - 1].is_whitespace() {
             i -= 1;
         }
-        while i > 0 && !self.input[i - 1].is_whitespace() {
-            i -= 1;
+        if i > 0 && is_word_char(self.input[i - 1]) {
+            while i > 0 && is_word_char(self.input[i - 1]) {
+                i -= 1;
+            }
+        } else {
+            while i > 0 && !self.input[i - 1].is_whitespace() && !is_word_char(self.input[i - 1]) {
+                i -= 1;
+            }
         }
-        self.input.drain(i..self.cur);
         self.cur = i;
     }
 
+    fn move_word_right(&mut self) {
+        let n = self.input.len();
+        let mut i = self.cur;
+        while i < n && self.input[i].is_whitespace() {
+            i += 1;
+        }
+        if i < n && is_word_char(self.input[i]) {
+            while i < n && is_word_char(self.input[i]) {
+                i += 1;
+            }
+        } else {
+            while i < n && !self.input[i].is_whitespace() && !is_word_char(self.input[i]) {
+                i += 1;
+            }
+        }
+        self.cur = i;
+    }
+
+    fn del_word_back(&mut self, record_kill: bool) {
+        let start = self.cur;
+        self.move_word_left();
+        if self.cur < start {
+            let killed: String = self.input.drain(self.cur..start).collect();
+            if record_kill {
+                self.kill_buf = killed;
+                self.reset_menu_sel();
+                self.on_input_changed();
+            }
+        }
+    }
+
+    fn del_word_fwd(&mut self) {
+        let start = self.cur;
+        let n = self.input.len();
+        let mut i = start;
+        while i < n && self.input[i].is_whitespace() {
+            i += 1;
+        }
+        if i < n && is_word_char(self.input[i]) {
+            while i < n && is_word_char(self.input[i]) {
+                i += 1;
+            }
+        } else {
+            while i < n && !self.input[i].is_whitespace() && !is_word_char(self.input[i]) {
+                i += 1;
+            }
+        }
+        if i > start {
+            self.kill_buf = self.input.drain(start..i).collect();
+            self.reset_menu_sel();
+            self.on_input_changed();
+        }
+    }
+
     fn hist_move(&mut self, d: isize) {
-        if self.input.contains(&'\n') || self.hist.is_empty() {
+        if self.hist.is_empty() {
             return;
         }
         let i = (self.hidx as isize + d).clamp(0, self.hist.len() as isize) as usize;
@@ -1013,7 +2385,7 @@ impl Ui {
         }
     }
 
-    /// ctrl+enter: what you typed joins the queue and the whole queue goes
+    /// ctrl+enter / alt+s: what you typed joins the queue and the whole queue goes
     /// now: into the running turn (a running command moves to the
     /// background, a generating model is interrupted), or at once when idle.
     fn send_now(&mut self) {
@@ -1032,36 +2404,52 @@ impl Ui {
             return self.start(batch.join("\n\n"));
         }
         self.steer.lock().unwrap().extend(batch);
-        if self.items.iter().rev().take(50).any(Item::live) {
+        self.interrupted = false;
+        if self.items.iter().any(Item::live) {
             self.detach.fetch_add(1, Relaxed);
         } else {
-            self.interrupt();
+            self.cancel.store(true, Relaxed);
+            self.status = "steering".into();
         }
     }
 
     /// Messages waiting to go, shown just above the input.
     fn queued_rows(&self, w: usize) -> Vec<String> {
         let steer = self.steer.lock().map(|s| s.clone()).unwrap_or_default();
-        let all: Vec<(&str, &String)> = steer.iter().map(|t| ("sending", t)).chain(self.queue.iter().map(|t| ("queued", t))).collect();
+        let all: Vec<(&str, &String)> = steer
+            .iter()
+            .map(|t| ("sending", t))
+            .chain(self.queue.iter().map(|t| ("queued", t)))
+            .collect();
         let mut v: Vec<String> = all
             .iter()
             .take(4)
             .map(|(label, t)| {
-                let line = trunc(t.lines().next().unwrap_or(""), w.saturating_sub(16));
-                format!(" {DIM}↳ {label}: {line}{RST}")
+                let first = sanitize_raw(t.lines().next().unwrap_or(""));
+                let line = trunc(&first, w.saturating_sub(14));
+                format!(" {ORCHID}↳{RST} {PLUM_MUTED}{label}:{RST} {LAVENDER}{line}{RST}")
             })
             .collect();
         if all.len() > 4 {
-            v.push(format!(" {DIM}  +{} more{RST}", all.len() - 4));
+            v.push(format!(" {PLUM_MUTED}  +{} more{RST}", all.len() - 4));
         }
-        if !self.queue.is_empty() && self.running {
-            v.push(format!(" {DIM}  ctrl+enter sends {} now{RST}", if self.queue.len() == 1 { "it" } else { "them" }));
+        if !self.queue.is_empty() {
+            let hint = if self.running {
+                format!(
+                    "ctrl+enter / alt+s sends {} now · ctrl+x edits last",
+                    if self.queue.len() == 1 { "it" } else { "them" }
+                )
+            } else {
+                "ctrl+enter / alt+s sends · ctrl+x pops to editor".into()
+            };
+            v.push(format!(" {PLUM_FAINT}  {}{RST}", trunc(&hint, w.saturating_sub(4))));
         }
         v
     }
 
     fn start(&mut self, t: String) {
         self.turn_chars = 0;
+        self.interrupted = false;
         self.items.push(Item::new(Kind::User(t.clone())));
         self.begin("thinking");
         self.send(Cmd::Prompt(t));
@@ -1074,7 +2462,8 @@ impl Ui {
     }
 
     fn interrupt(&mut self) {
-        // Queued messages survive: they are usually the reason for the interrupt.
+        // Queued messages stay in the queue rather than firing blindly on Done.
+        self.interrupted = true;
         self.cancel.store(true, Relaxed);
         self.status = "interrupting".into();
     }
@@ -1084,7 +2473,7 @@ impl Ui {
         match name {
             "help" | "?" => {
                 for (n, d, _) in COMMANDS {
-                    self.note(format!("/{n:<9} {d}"));
+                    self.note(format!("/{n:<12} {d}"));
                 }
                 self.note(KEYS);
             }
@@ -1099,18 +2488,81 @@ impl Ui {
                     self.note(l);
                 }
             }
-            _ if self.running => self.note("busy; press esc to interrupt first"),
-            "clear" | "new" => {
-                self.send(Cmd::Clear);
-                self.items.clear();
-                self.has_convo = false;
-                self.note("new session");
+            "skills" => {
+                for l in crate::skills::listing(&std::env::current_dir().unwrap_or_default()).lines() {
+                    self.note(l.to_string());
+                }
             }
+            "cost" => self.show_cost(),
+            "copy" => self.copy_last(arg),
+            "jobs" if self.running => {
+                let list = tools::jobs_list();
+                for l in list.lines() {
+                    self.note(l.to_string());
+                }
+            }
+            "lsp" if self.running => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                for l in crate::lsp::status(&cwd).lines() {
+                    self.note(l.to_string());
+                }
+            }
+            _ if self.running => self.note("busy; press esc to interrupt first"),
+            "clear" | "new" => self.send(Cmd::Clear),
             "compact" => {
                 self.begin("compacting");
                 self.send(Cmd::Compact);
             }
+            "prune" => self.send(Cmd::Prune),
+            "slim" => {
+                if arg.is_empty() {
+                    self.send(Cmd::ContextMode(None));
+                } else {
+                    let low = arg.to_ascii_lowercase();
+                    match low.as_str() {
+                        "auto" | "on" | "slim" | "off" | "cache" => {
+                            self.send(Cmd::ContextMode(Some(low)));
+                        }
+                        _ => self.note("usage: /slim [auto|on|off]"),
+                    }
+                }
+            }
             "fork" => self.send(Cmd::Fork),
+            "undo" | "rewind" => {
+                if arg.is_empty() {
+                    self.send(Cmd::Undo(None));
+                } else if let Ok(id) = arg.parse::<usize>() {
+                    self.send(Cmd::Undo(Some(id)));
+                } else {
+                    self.note("usage: /undo [checkpoint-id]");
+                }
+            }
+            "checkpoints" => self.send(Cmd::Checkpoints),
+            "export" => {
+                let p = (!arg.is_empty()).then(|| arg.to_string());
+                self.send(Cmd::Export(p));
+            }
+            "diff" => self.send(Cmd::Diff),
+            "review" => {
+                self.turn_chars = 0;
+                self.interrupted = false;
+                self.begin("reviewing diff");
+                self.send(Cmd::Review);
+            }
+            "map" => {
+                let q = (!arg.is_empty()).then(|| arg.to_string());
+                self.send(Cmd::RepoMap(q));
+            }
+            "lsp" => self.send(Cmd::LspStatus),
+            "memory" => self.send(Cmd::Memory),
+            "jobs" => self.send(Cmd::Jobs),
+            "search" => {
+                if arg.is_empty() {
+                    self.note("usage: /search <query>");
+                } else {
+                    self.send(Cmd::SearchSessions(arg.to_string()));
+                }
+            }
             "model" if arg.is_empty() => self.note(format!("model: {} · type /model and a space to pick", self.o.model)),
             "model" => self.send(Cmd::Model(arg.into())),
             "effort" => match arg {
@@ -1127,13 +2579,15 @@ impl Ui {
             "fast" => {
                 self.o.fast = !self.o.fast;
                 self.send(Cmd::Fast(self.o.fast));
-                self.note(if self.o.fast { "fast mode on (premium price; cache restarts)" } else { "fast mode off" });
+                self.note(if self.o.fast {
+                    "fast mode on (premium price; cache restarts)"
+                } else {
+                    "fast mode off"
+                });
             }
             "resume" if arg.is_empty() => self.set_input("/resume "),
-            "resume" => {
-                self.items.clear();
-                self.send(Cmd::Resume(arg.into()));
-            }
+            // Do NOT clear `self.items` until `Ev::Session` actually arrives!
+            "resume" => self.send(Cmd::Resume(arg.into())),
             "login" => self.login(),
             "providers" => {
                 let lines: Vec<String> = self
@@ -1155,19 +2609,82 @@ impl Ui {
         }
     }
 
+    fn show_cost(&mut self) {
+        let s = self.stats;
+        let pct = if s.limit > 0 { (s.ctx * 100 / s.limit).min(100) } else { 0 };
+        let cost_str = if s.cost <= 0.00001 {
+            "$0.00".into()
+        } else if s.cost < 0.01 {
+            format!("${:.4}", s.cost)
+        } else {
+            format!("${:.2}", s.cost)
+        };
+        self.note(format!(
+            "model: {} · context: {}/{} ({pct}%) · estimated cost: {cost_str}",
+            self.o.model,
+            k(s.ctx),
+            k(s.limit)
+        ));
+        let total_in = s.fresh + s.cache_write + s.cached;
+        let saved_pct = if total_in > 0 { s.cached * 100 / total_in } else { 0 };
+        let mut tok = format!(
+            "tokens: fresh {} · cache write {} · cached {} ({}% last hit, {}% session cached) · out {}",
+            k(s.fresh),
+            k(s.cache_write),
+            k(s.cached),
+            s.hit,
+            saved_pct,
+            k(s.out)
+        );
+        if s.reasoning > 0 {
+            tok += &format!(" · reasoning {}", k(s.reasoning));
+        }
+        self.note(tok);
+        if s.saved_tokens > 0 {
+            self.note(format!("pruned: ~{} tokens saved", k(s.saved_tokens)));
+        }
+    }
+
+    fn copy_last(&mut self, arg: &str) {
+        let last = self.items.iter().rev().find_map(|it| match &it.kind {
+            Kind::Text(t) if !t.trim().is_empty() => Some(t.as_str()),
+            _ => None,
+        });
+        let Some(reply) = last else {
+            return self.note("nothing to copy yet");
+        };
+        let (text, what) = if arg.eq_ignore_ascii_case("code") {
+            match extract_last_code_block(reply) {
+                Some(code) => (code, "code block"),
+                None => return self.note("no fenced code block in the last reply"),
+            }
+        } else {
+            (reply.trim().to_string(), "reply")
+        };
+        let n = text.chars().count();
+        copy_to_clipboard(&text);
+        self.show_toast(format!("copied {n} chars ({what}) to clipboard"), false);
+    }
+
     /// Runs the cooked-mode login prompt on the main screen, then swaps the provider.
     fn login(&mut self) {
+        self.pause_ack.store(false, Relaxed);
         self.paused.store(true, Relaxed);
-        thread::sleep(Duration::from_millis(150));
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.pause_ack.load(Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         leave();
         let r = config::login();
         let _ = enter();
         self.prev.clear();
+        self.prev_cursor = None;
         self.paused.store(false, Relaxed);
         match r.map(|_| config::load()) {
             Ok(Some(c)) => {
                 self.o.model = c.model.clone();
-                self.o.anthropic = c.auth != Auth::OpenAI;
+                self.o.anthropic = matches!(c.auth, Auth::Claude | Auth::Anthropic);
+                self.pending_model = false;
                 self.cfg = Some(c.clone());
                 self.send(Cmd::Config(c));
                 self.discover(false);
@@ -1181,8 +2698,24 @@ impl Ui {
     // ---- drawing ----
 
     fn draw(&mut self) {
-        let (rows, (cx, cy)) = self.frame();
-        let w = width();
+        // Query terminal size ONCE per frame to avoid resize races.
+        let (tw, th) = terminal::size().map_or((80, 24), |(w, h)| (w as usize, h as usize));
+        let w = tw.max(20);
+        let h = th.max(6);
+        self.last_h = h;
+
+        let (mut rows, (cx, cy)) = self.frame(w, h);
+        if !color_enabled() {
+            for r in &mut rows {
+                *r = strip_ansi(r);
+            }
+        }
+        let cursor_vis = self.ask.is_none();
+        let cur_state = (cx, cy, cursor_vis);
+        if rows == self.prev && self.prev_cursor == Some(cur_state) {
+            return;
+        }
+
         let mut o: Vec<u8> = Vec::with_capacity(16 << 10);
         let _ = queue!(o, BeginSynchronizedUpdate, cursor::Hide);
         if self.prev.len() != rows.len() {
@@ -1200,31 +2733,52 @@ impl Ui {
                 let _ = queue!(o, Clear(ClearType::UntilNewLine));
             }
         }
-        let _ = queue!(o, cursor::MoveTo(cx, cy), cursor::Show, EndSynchronizedUpdate);
+        if cursor_vis {
+            let _ = queue!(o, cursor::MoveTo(cx, cy), cursor::Show);
+        }
+        let _ = queue!(o, EndSynchronizedUpdate);
         let mut out = std::io::stdout();
         let _ = out.write_all(&o);
         let _ = out.flush();
         self.prev = rows;
+        self.prev_cursor = Some(cur_state);
     }
 
-    fn frame(&mut self) -> (Vec<String>, (u16, u16)) {
-        let (w, h) = (width(), terminal::size().map_or(24, |(_, h)| h as usize).max(8));
-        let (boxed, cr, cc) = self.input_box(w);
+    fn frame(&mut self, w: usize, h: usize) -> (Vec<String>, (u16, u16)) {
+        let show_rule = h >= 12;
+        let todo = if h >= 8 { self.todo_bar(w) } else { None };
+        let fixed_chrome = 3 + usize::from(show_rule) + usize::from(todo.is_some());
+        let max_box_h = h.saturating_sub(fixed_chrome).max(3);
+        let (boxed, cr, cc) = self.input_box(w, max_box_h);
         let status = self.status_row(w);
         let footer = self.footer(w);
-        let body = h.saturating_sub(3 + boxed.len());
+        let body = h.saturating_sub(fixed_chrome + boxed.len());
         let mut view = self.viewport(w, body);
-        let mut menu = self.menu_rows(w);
-        if menu.is_empty() {
-            menu = self.queued_rows(w);
+        let mut overlay = self.menu_rows(w, body);
+        if overlay.is_empty() {
+            overlay = self.queued_rows(w);
         }
-        let k = menu.len().min(view.len());
+        let k = overlay.len().min(view.len());
         let start = view.len() - k;
-        for (j, m) in menu.into_iter().take(k).enumerate() {
+        for (j, m) in overlay.into_iter().take(k).enumerate() {
             view[start + j] = m;
         }
-        let mut rows = vec![self.header(w)];
+        let mut rows = Vec::with_capacity(h);
+        rows.push(self.header(w));
+        if show_rule {
+            let (phase, pulse) = if self.running {
+                (self.started.elapsed().as_secs_f64() * 0.42, true)
+            } else if self.items.is_empty() {
+                (self.boot_at.elapsed().as_secs_f64() * 0.16, true)
+            } else {
+                (0.0, false)
+            };
+            rows.push(gradient_rule(w, phase, pulse));
+        }
         rows.extend(view);
+        if let Some(tb) = todo {
+            rows.push(tb);
+        }
         rows.push(status);
         let top = rows.len();
         rows.extend(boxed);
@@ -1235,129 +2789,634 @@ impl Ui {
 
     fn header(&self, w: usize) -> String {
         let s = &self.stats;
-        let mut tags = self.o.model.clone();
+        let (emblem, grad_phase) = if self.running {
+            let ms = self.started.elapsed().as_millis();
+            let g = ORBIT_EMBLEM[(ms / 160) as usize % ORBIT_EMBLEM.len()];
+            let col = fg_rgb(purple_spectrum((ms as f64) / 1800.0));
+            (format!("{col}{g}{RST}"), (ms as f64) / 2600.0)
+        } else if self.items.is_empty() {
+            let t = self.boot_at.elapsed().as_secs_f64();
+            let g = ORBIT_EMBLEM[((t * 3.0) as usize) % ORBIT_EMBLEM.len()];
+            let col = fg_rgb(purple_spectrum(t * 0.22));
+            (format!("{col}{g}{RST}"), t * 0.18)
+        } else {
+            (format!("{ACCENT}✦{RST}"), 0.08)
+        };
+        let atom_word = format!("{BOLD}{}", gradient_text("atom", grad_phase, 0.36));
+        let brand = format!(" {emblem} {atom_word}");
+        let brand_w = vis(&brand);
+
+        // Right-side telemetry segments (prioritized: verified, active LSP, ctx gauge, cache, cost).
+        let mut right_parts: Vec<String> = Vec::new();
+        match self.verified {
+            Some(true) => right_parts.push(format!("{GREEN}✓ verified{RST}")),
+            Some(false) => right_parts.push(format!("{YELLOW}● unverified{RST}")),
+            None => {}
+        }
+        if let Some(badge) = lsp_badge(&crate::lsp::active_servers(), w) {
+            right_parts.push(badge);
+        }
+        if self.o.slim {
+            right_parts.push(format!("{ORCHID}slim{RST}"));
+        }
+        if s.limit > 0 {
+            let pct = (s.ctx as f64 / s.limit as f64).clamp(0.0, 1.0);
+            let filled = ((pct * 5.0).round() as usize).min(5);
+            let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(5 - filled));
+            let gcol = if pct >= 0.80 {
+                RED
+            } else if pct >= 0.60 {
+                YELLOW
+            } else {
+                VIOLET
+            };
+            right_parts.push(format!("{gcol}{bar}{RST} {PLUM_MUTED}{}/{}{RST}", k(s.ctx), k(s.limit)));
+        }
+        if s.hit > 0 || s.cached > 0 {
+            let ccol = if s.hit >= 70 { GREEN } else { PLUM_MUTED };
+            right_parts.push(format!("{ccol}cache {}%{RST}", s.hit));
+        }
+        if s.cost > 0.0001 {
+            let c = if s.cost < 0.01 { format!("${:.3}", s.cost) } else { format!("${:.2}", s.cost) };
+            right_parts.push(format!("{LAVENDER}{c}{RST}"));
+        }
+
+        // Protect minimum left space for brand + model name.
+        let min_left = (brand_w + 2 + vis(&self.o.model).min(18)).min(w);
+        let right_budget = w.saturating_sub(min_left + 2);
+        let mut right = String::new();
+        for part in &right_parts {
+            let sep = if right.is_empty() { "" } else { " · " };
+            let candidate_w = vis(&right) + vis(sep) + vis(part) + 1;
+            if candidate_w <= right_budget {
+                if !sep.is_empty() {
+                    right.push_str(&format!("{PLUM_FAINT}{sep}{RST}"));
+                }
+                right.push_str(part);
+            }
+        }
+        if !right.is_empty() {
+            right.push(' ');
+        }
+        let right_w = vis(&right);
+
+        // Left middle: model + effort/fast + cwd + git branch.
+        let mid_budget = w.saturating_sub(brand_w + right_w + 1);
+        let mut mid = String::new();
+        let mut used = 0usize;
+        let model_clean = sanitize_raw(&self.o.model);
+        let model_disp = trunc(&model_clean, mid_budget.saturating_sub(2));
+        if !model_disp.is_empty() {
+            used += 2 + vis(&model_disp);
+            mid.push_str(&format!("  {BOLD}{LAVENDER}{model_disp}{RST}"));
+        }
         if let Some(e) = &self.o.effort {
-            tags += &format!(" · {e}");
+            let tag = format!(" · {e}");
+            if used + vis(&tag) <= mid_budget {
+                used += vis(&tag);
+                mid.push_str(&format!("{VIOLET}{tag}{RST}"));
+            }
         }
-        if self.o.fast {
-            tags += " · fast";
+        if self.o.fast && used + 3 <= mid_budget {
+            used += 3;
+            mid.push_str(&format!(" {YELLOW}⚡{RST}"));
         }
-        let right = format!(
-            "ctx {}/{} · cache {}% · in {} cached {} out {} ",
-            k(s.ctx),
-            k(s.limit),
-            s.hit,
-            k(s.fresh),
-            k(s.cached),
-            k(s.out)
-        );
-        let right = trunc(&right, w.saturating_sub(10));
-        let rest = trunc(&format!("  {tags}  {}", self.cwd), w.saturating_sub(vis(&right) + 8));
-        let pad = w.saturating_sub(7 + vis(&rest) + vis(&right));
-        format!("{ACCENT} ◆{RST}{BOLD} atom{RST}{DIM}{rest}{}{right}{RST}", " ".repeat(pad))
+        let branch_str = self
+            .git_branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| format!(" ({})", sanitize_raw(b)));
+        let branch_w = branch_str.as_ref().map_or(0, |b| vis(b));
+        let rem_for_cwd = mid_budget.saturating_sub(used + 2 + branch_w);
+        if rem_for_cwd >= 4 {
+            let cwd_disp = trunc(&self.cwd, rem_for_cwd);
+            used += 2 + vis(&cwd_disp);
+            mid.push_str(&format!("  {PLUM_MUTED}{cwd_disp}{RST}"));
+            if let Some(b) = &branch_str {
+                if used + vis(b) <= mid_budget {
+                    used += vis(b);
+                    mid.push_str(&format!("{CYAN}{b}{RST}"));
+                }
+            }
+        } else if let Some(b) = &branch_str {
+            let avail = mid_budget.saturating_sub(used);
+            if avail >= 5 {
+                let b_disp = trunc(b, avail);
+                used += vis(&b_disp);
+                mid.push_str(&format!("{CYAN}{b_disp}{RST}"));
+            }
+        }
+
+        let pad = w.saturating_sub(brand_w + used + right_w);
+        let out = format!("{brand}{mid}{}{right}", " ".repeat(pad));
+        if vis(&out) > w { trunc_styled(&out, w) } else { out }
+    }
+
+    fn todo_bar(&self, w: usize) -> Option<String> {
+        let unfinished = self.todos.iter().any(|(_, st)| st != "done");
+        if !unfinished {
+            return None;
+        }
+        let total = self.todos.len().max(1);
+        let done = self.todos.iter().filter(|(_, st)| st == "done").count();
+        let current = self
+            .todos
+            .iter()
+            .find(|(_, st)| st == "doing" || st == "in_progress")
+            .or_else(|| self.todos.iter().find(|(_, st)| st != "done"))
+            .map(|(t, _)| sanitize_raw(t))
+            .unwrap_or_default();
+
+        // Sleek violet-to-mint progress bar `━━━╸──`
+        let bar_w = 6usize;
+        let pct = (done as f64 / total as f64).clamp(0.0, 1.0);
+        let filled = ((pct * bar_w as f64).floor() as usize).min(bar_w);
+        let mut bar = String::new();
+        for i in 0..bar_w {
+            if i < filled {
+                let rgb = lerp_rgb((156, 98, 255), (110, 231, 183), i as f64 / (bar_w.saturating_sub(1).max(1) as f64));
+                bar.push_str(&format!("{}━", fg_rgb(rgb)));
+            } else if i == filled && done < total {
+                bar.push_str(&format!("{ORCHID}╸"));
+            } else {
+                bar.push_str(&format!("{PLUM_FAINT}─"));
+            }
+        }
+        bar.push_str(RST);
+
+        let pulse_col = if self.running {
+            fg_rgb(purple_spectrum(self.started.elapsed().as_secs_f64() * 0.5))
+        } else {
+            ACCENT.to_string()
+        };
+        let prefix = format!(" {bar} {PLUM_MUTED}{done}/{total}{RST}  {pulse_col}▸{RST} ");
+        if vis(&prefix) >= w {
+            return Some(trunc(&format!(" {done}/{total} ▸ {current}"), w));
+        }
+        let task = trunc(&current, w.saturating_sub(vis(&prefix) + 1));
+        Some(format!("{prefix}{LAVENDER}{task}{RST}"))
+    }
+
+    fn bg_badge(&self) -> String {
+        let mut parts = Vec::new();
+        let agents = crate::team::running();
+        if agents > 0 {
+            parts.push(format!("{agents} agent{}", if agents == 1 { "" } else { "s" }));
+        }
+        let jobs = tools::jobs_running_count();
+        if jobs > 0 {
+            parts.push(format!("{jobs} job{}", if jobs == 1 { "" } else { "s" }));
+        }
+        let bg_tasks = crate::agent::bg_subagents_count();
+        if bg_tasks > 0 {
+            parts.push(format!("{bg_tasks} bg task{}", if bg_tasks == 1 { "" } else { "s" }));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", parts.join(" · "))
+        }
     }
 
     fn status_row(&self, w: usize) -> String {
+        // 1. Double-Ctrl+C quit warning takes highest priority.
+        if self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_WINDOW) {
+            let bg_count = crate::team::running() + crate::agent::bg_subagents_count() + tools::jobs_running_count();
+            let msg = if bg_count > 0 {
+                format!("press Ctrl+C again to exit ({bg_count} background task{} running)", if bg_count == 1 { "" } else { "s" })
+            } else {
+                "press Ctrl+C again to exit".into()
+            };
+            let lead = format!(" {YELLOW}⚠{RST} ");
+            let body = trunc(&msg, w.saturating_sub(vis(&lead) + 1));
+            return format!("{lead}{YELLOW}{body}{RST}");
+        }
+
+        let bg = self.bg_badge();
         if !self.running {
+            // 2. Auto-dismissing micro-toast confirmation.
+            if let Some((msg, at, warn)) = &self.toast {
+                if at.elapsed() < TOAST_DURATION {
+                    let (icon, col) = if *warn { ("◆", YELLOW) } else { ("✦", GREEN) };
+                    let text_col = if *warn { YELLOW } else { LAVENDER };
+                    let body = trunc(msg, w.saturating_sub(4));
+                    return format!(" {col}{icon}{RST} {text_col}{body}{RST}");
+                }
+            }
+            if let Some(ts) = &self.transient_status {
+                let ms = self.started.elapsed().as_millis();
+                let f = SPIN[(ms / 80) as usize % SPIN.len()];
+                let scol = fg_rgb(purple_spectrum((ms as f64) / 2000.0));
+                let line = trunc(&format!("{ts}{bg}"), w.saturating_sub(4));
+                let shim = shimmer_text(&line, ms, (164, 130, 230), (248, 236, 255));
+                return format!(" {scol}{f}{RST} {shim}");
+            }
             let mut parts = vec![];
             if !self.queue.is_empty() {
                 parts.push(format!("{} queued", self.queue.len()));
             }
-            if let n @ 1.. = crate::team::running() {
-                parts.push(format!("{n} agent{} working", if n == 1 { "" } else { "s" }));
+            if !bg.is_empty() {
+                parts.push(bg.trim_start_matches(" · ").to_string());
             }
-            return if parts.is_empty() { String::new() } else { format!(" {DIM}{}{RST}", parts.join(" · ")) };
+            return if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" {PLUM_MUTED}{}{RST}", trunc(&parts.join(" · "), w.saturating_sub(2)))
+            };
         }
+
+        // 3. Running: animated purple-spectrum orbital spinner + Claude Code-style sweeping shimmer!
         let el = self.started.elapsed();
-        let f = SPIN[(el.as_millis() / 80) as usize % SPIN.len()];
-        let live = self.items.iter().rev().take(50).filter(|i| i.live()).count();
-        let team = match crate::team::running() {
-            0 => String::new(),
-            n => format!(" · {n} agent{} running", if n == 1 { "" } else { "s" }),
+        let ms = el.as_millis();
+        let f = SPIN[(ms / 80) as usize % SPIN.len()];
+        let scol = fg_rgb(purple_spectrum((ms as f64) / 1800.0));
+        let live = self.items.iter().filter(|i| i.live()).count();
+        let mut st = if let Some(ts) = &self.transient_status {
+            ts.clone()
+        } else if live > 1 {
+            format!("{live} tools running")
+        } else {
+            self.status.clone()
         };
-        let mut st = if live > 1 { format!("{live} tools running") } else { self.status.clone() };
-        // A silent model (no reasoning stream) still looks alive.
-        const VERBS: [&str; 6] = ["thinking", "reading the context", "working it out", "weighing options", "drafting", "still thinking"];
-        if matches!(st.as_str(), "waiting for model" | "thinking") && el.as_millis() > 1500 {
-            st = VERBS[((el.as_millis() - 1500) / 2500) as usize % VERBS.len()].into();
+        // A silent model (no reasoning stream) still feels gracefully alive.
+        const VERBS: [&str; 6] = ["Thinking", "Orbiting context", "Analyzing", "Synthesizing", "Drafting", "Verifying"];
+        if self.transient_status.is_none() && matches!(st.as_str(), "waiting for model" | "thinking") && ms > 1500 {
+            st = VERBS[((ms - 1500) / 2400) as usize % VERBS.len()].into();
+        } else if st == "thinking" {
+            st = "Thinking".into();
         }
-        let bash = self.items.iter().rev().take(50).any(|i| matches!(&i.kind, Kind::Tool { name, done: None, .. } if name == "bash"));
+        let bash = self.items.iter().any(|i| matches!(&i.kind, Kind::Tool { name, done: None, .. } if name == "bash"));
         let keys = match (self.steer.lock().map_or(0, |s| s.len()), bash) {
-            (0, true) => "ctrl+b background · esc interrupt",
-            (0, false) => "esc to interrupt",
-            _ => "sending your message at the next step · esc interrupt",
+            (0, true) => "ctrl+b bg · esc stop",
+            (0, false) => "esc interrupt",
+            _ => "steering next step · esc stop",
         };
         let toks = match self.turn_chars / 4 {
             0 => String::new(),
-            n => format!(" · ↓ {} tokens", k(n as u64)),
+            n => format!(" · ~{} tok", k(n as u64)),
         };
-        let st = trunc(&st, w.saturating_sub(11 + keys.len() + toks.len()));
-        format!(" {ACCENT}{f}{RST} {st}… {DIM}{}s{toks}{team} · {keys}{RST}", el.as_secs())
+        let suffix_full = format!("{}s{toks}{bg} · {keys}", el.as_secs());
+        let suffix = trunc(&suffix_full, w.saturating_sub(14));
+        let st_budget = w.saturating_sub(6 + vis(&suffix));
+        let st_disp = format!("{}…", trunc(&sanitize_raw(&st), st_budget));
+        let shim = shimmer_text(&st_disp, ms, (168, 126, 242), (252, 242, 255));
+        let out = format!(" {scol}{f}{RST} {shim} {PLUM_MUTED}{suffix}{RST}");
+        if vis(&out) > w { trunc_styled(&out, w) } else { out }
     }
 
     fn footer(&self, w: usize) -> String {
-        let (auto, astyle) = if self.auto.load(Relaxed) { ("⏵⏵ auto-accept on", ACCENT) } else { ("shift+tab: auto-accept", DIM) };
-        let extra = if self.scroll > 0 { " · scrolled up · esc/end to follow".to_string() } else { " · / commands · pgup scroll".into() };
-        let extra = trunc(&extra, w.saturating_sub(vis(auto) + 3));
-        format!("  {astyle}{auto}{RST}{DIM}{extra}{RST}")
+        let (auto_raw, astyle) = if self.auto.load(Relaxed) {
+            ("⏵⏵ auto-accept", format!("{ORCHID}{BOLD}"))
+        } else {
+            ("shift+tab: auto-accept", PLUM_MUTED.into())
+        };
+        let auto = trunc(auto_raw, w.saturating_sub(2));
+        let lead_w = 2 + vis(&auto);
+        let rem = w.saturating_sub(lead_w + 1);
+        if rem < 4 {
+            return format!("  {astyle}{auto}{RST}");
+        }
+        if self.scroll > 0 {
+            let sc = format!("↑ {} line{}", self.scroll, if self.scroll == 1 { "" } else { "s" });
+            let hint = " · PgDn/End";
+            let sc_disp = trunc(&sc, rem.saturating_sub(3));
+            let hint_disp = trunc(hint, rem.saturating_sub(3 + vis(&sc_disp)));
+            return format!("  {astyle}{auto}{RST}{PLUM_FAINT} · {RST}{ORCHID}{sc_disp}{RST}{PLUM_FAINT}{hint_disp}{RST}");
+        }
+        let expand_lbl = if self.expand_tools { "ctrl+e collapse" } else { "ctrl+e expand" };
+        let think_lbl = if self.expand { "ctrl+o hide think" } else { "ctrl+o think" };
+        let extra = format!(" · {expand_lbl} · {think_lbl} · /undo · @file");
+        let extra = trunc(&extra, rem);
+        format!("  {astyle}{auto}{RST}{PLUM_FAINT}{extra}{RST}")
     }
 
-    fn menu_rows(&self, w: usize) -> Vec<String> {
+    fn menu_rows(&mut self, w: usize, max_h: usize) -> Vec<String> {
+        self.sync_menu_anim();
         let m = self.menu();
-        let sel = self.sel.min(m.len().saturating_sub(1));
-        // Show at most 10 entries, scrolled to keep the selection visible.
-        let first = sel.saturating_sub(9);
-        let lw = m.iter().map(|e| e.label.chars().count()).max().unwrap_or(0).min(40);
-        m.iter()
-            .enumerate()
-            .skip(first)
-            .take(10)
-            .map(|(i, e)| {
-                let t = trunc(&format!("  {:<lw$}  {}", e.label.trim_end(), e.desc), w.saturating_sub(1));
-                let pad = " ".repeat(w.saturating_sub(1 + vis(&t)));
-                if i == sel { format!("{REV}{t}{pad}{RST}") } else { format!("{DIM}{t}{RST}") }
-            })
-            .collect()
+        if m.is_empty() || max_h == 0 {
+            self.menu_scroll = 0;
+            self.menu_open_at = None;
+            return vec![];
+        }
+        let sel = self.sel.min(m.len() - 1);
+        let has_top_budget = max_h >= 4;
+        let show_hdr = has_top_budget && w >= 18;
+        let chrome = usize::from(show_hdr) + usize::from(has_top_budget);
+        let max_vis = 10usize.min(max_h.saturating_sub(chrome).max(1));
+
+        // Smooth 110ms ease-out slide-open transition when popup first opens.
+        let target_vis = max_vis.min(m.len());
+        let slide_vis = if target_vis > 1 {
+            if let Some(t) = self.menu_open_at {
+                let p = (t.elapsed().as_secs_f64() / MENU_SLIDE_DURATION.as_secs_f64()).clamp(0.0, 1.0);
+                if p < 1.0 {
+                    ((ease_out_cubic(p) * target_vis as f64).ceil() as usize).clamp(1, target_vis)
+                } else {
+                    self.menu_open_at = None;
+                    target_vis
+                }
+            } else {
+                target_vis
+            }
+        } else {
+            self.menu_open_at = None;
+            target_vis
+        };
+
+        // Sticky scroll window (no jitter on every Up/Down press).
+        if m.len() <= slide_vis {
+            self.menu_scroll = 0;
+        } else {
+            if sel < self.menu_scroll {
+                self.menu_scroll = sel;
+            } else if sel >= self.menu_scroll + slide_vis {
+                self.menu_scroll = sel + 1 - slide_vis;
+            }
+            self.menu_scroll = self.menu_scroll.min(m.len() - slide_vis);
+        }
+
+        let first = self.menu_scroll;
+        let end = (first + slide_vis).min(m.len());
+        let lw = m[first..end]
+            .iter()
+            .map(|e| vis(e.label.trim_end()))
+            .max()
+            .unwrap_or(0)
+            .min(38);
+
+        let mut rows = Vec::new();
+        if show_hdr {
+            let title = match self.menu_kind {
+                2 => "models",
+                3 => "sessions",
+                4 => "checkpoints",
+                5 => "effort",
+                6 => "copy",
+                7 => "@files",
+                8 => "context mode",
+                _ => "commands",
+            };
+            let count_tag = if m.len() > 1 && !m[0].placeholder {
+                format!(" {} ", m.len())
+            } else {
+                String::new()
+            };
+            let pill = format!("{BG_CARD_HDR}{ORCHID} {title} {RST}");
+            let pill_w = title.len() + 2;
+            let right_w = count_tag.len();
+            let left_rule = "───";
+            let rem = w.saturating_sub(1 + vis(left_rule) + 1 + pill_w + 1 + right_w + 1);
+            let hdr = format!(
+                " {PLUM_FAINT}{left_rule} {RST}{pill}{PLUM_FAINT} {}{PLUM_MUTED}{count_tag}{RST}",
+                "─".repeat(rem)
+            );
+            rows.push(if vis(&hdr) > w { trunc_styled(&hdr, w) } else { hdr });
+        }
+        if first > 0 && has_top_budget && rows.len() + slide_vis < max_h {
+            rows.push(format!(" {PLUM_MUTED}  ↑ {first} more{RST}"));
+        }
+        for (i, e) in m.iter().enumerate().skip(first).take(slide_vis) {
+            if e.placeholder {
+                let msg = trunc(&e.label, w.saturating_sub(4));
+                rows.push(format!(" {PLUM_MUTED}  {msg}{RST}"));
+                continue;
+            }
+            let lbl = trunc(e.label.trim_end(), lw);
+            let lbl_pad = " ".repeat(lw.saturating_sub(vis(&lbl)));
+            let desc_budget = w.saturating_sub(6 + lw);
+            let desc = trunc(&sanitize_raw(&e.desc), desc_budget);
+            let row_w = w.saturating_sub(1);
+            if i == sel {
+                let body = if desc.is_empty() {
+                    format!("{BG_SELECT}{ORCHID}{BOLD} ❯ {RST}{BG_SELECT}{LAVENDER}{BOLD}{lbl}{RST}{BG_SELECT}")
+                } else {
+                    format!(
+                        "{BG_SELECT}{ORCHID}{BOLD} ❯ {RST}{BG_SELECT}{LAVENDER}{BOLD}{lbl}{lbl_pad}  {RST}{BG_SELECT}{PLUM_MUTED}{desc}{RST}{BG_SELECT}"
+                    )
+                };
+                let used = 3 + vis(&lbl) + if desc.is_empty() { 0 } else { lbl_pad.len() + 2 + vis(&desc) };
+                let pad = " ".repeat(row_w.saturating_sub(used));
+                let full = format!("{body}{pad}{RST}");
+                rows.push(if vis(&full) > w { trunc_styled(&full, w) } else { full });
+            } else {
+                let full = if desc.is_empty() {
+                    format!("   {LAVENDER}{lbl}{RST}")
+                } else {
+                    format!("   {LAVENDER}{lbl}{lbl_pad}  {PLUM_MUTED}{desc}{RST}")
+                };
+                rows.push(if vis(&full) > w { trunc_styled(&full, w) } else { full });
+            }
+        }
+        let below = m.len().saturating_sub(end);
+        if below > 0 && has_top_budget && rows.len() < max_h {
+            rows.push(format!(" {PLUM_MUTED}  ↓ {below} more{RST}"));
+        }
+        rows
     }
 
-    /// The bordered input box (or permission prompt) plus the caret's (row, col).
-    fn input_box(&self, w: usize) -> (Vec<String>, usize, usize) {
+    /// The bordered input box (or permission/reply modal) plus the caret's (row, col).
+    fn input_box(&mut self, w: usize, max_h: usize) -> (Vec<String>, usize, usize) {
         let inner = w.saturating_sub(4).max(4);
-        let border = if self.ask.is_some() || self.reply.is_some() { YELLOW } else { DIM };
+        let is_normal = self.ask.is_none() && self.reply.is_none();
+        let border = if let Some(ask) = &self.ask {
+            if ask.req.danger.is_some() {
+                // Subtle pulsing rose-red border on dangerous approval prompts.
+                let pulse = (ask.shown_at.elapsed().as_millis() / 450) % 2 == 0;
+                if pulse { RED } else { PINK_GLOW }
+            } else {
+                YELLOW
+            }
+        } else if self.reply.is_some() {
+            YELLOW
+        } else if self.running || !self.input.is_empty() {
+            VIOLET
+        } else {
+            PLUM_MUTED
+        };
         let rule = "─".repeat(w.saturating_sub(2));
         let row = |styled: String, width: usize| {
+            let (styled, width) = if width > inner {
+                let s = trunc_styled(&styled, inner);
+                let vw = vis(&s);
+                (s, vw)
+            } else {
+                (styled, width)
+            };
             format!("{border}│{RST} {styled}{} {border}│{RST}", " ".repeat(inner.saturating_sub(width)))
         };
-        let mut rows = vec![format!("{border}╭{rule}╮{RST}")];
+        let top_border = if is_normal && self.running {
+            pulse_border_top(w, self.started.elapsed().as_secs_f64() * 0.48)
+        } else {
+            format!("{border}╭{rule}╮{RST}")
+        };
+        let mut rows = vec![top_border];
         let caret;
-        if let Some((q, _)) = &self.ask {
-            let q = trunc(q, inner.saturating_sub(8));
-            rows.push(row(format!("{BOLD}allow{RST} {q}?"), 7 + vis(&q)));
-            let keys = trunc("(y)es · (n)o · (a)lways for this session", inner);
-            rows.push(row(format!("{DIM}{keys}{RST}"), vis(&keys)));
+
+        if let Some(ask) = &mut self.ask {
+            let dangerous = ask.req.danger.is_some();
+            if let Some(reason) = &ask.req.danger {
+                let clean = sanitize_raw(reason);
+                let pfx = "⚠ DANGER: ";
+                let pfx_w = vis(pfx);
+                let msg = trunc(&clean, inner.saturating_sub(pfx_w));
+                rows.push(row(format!("{RED}{BOLD}⚠ DANGER:{RST} {RED}{msg}{RST}"), pfx_w + vis(&msg)));
+            }
+            let summary = sanitize_raw(&ask.req.summary);
+            let q = trunc(&summary, inner.saturating_sub(8));
+            rows.push(row(format!("{BOLD}{LAVENDER}allow{RST} {q}?"), 7 + vis(&q)));
+
+            let choice_count = if dangerous { 2 } else { 3 };
+            let use_selector = max_h >= rows.len() + choice_count + 1;
+
+            if let Some(prev) = &ask.req.preview {
+                let clean_prev = sanitize_raw(prev);
+                let prev_owned: Vec<String> = clean_prev.lines().map(str::to_string).collect();
+                if !prev_owned.is_empty() {
+                    let tail_rows = if use_selector { choice_count + 1 } else { 2 };
+                    let chrome_used = rows.len() + 1 + tail_rows; // + divider + choices/keys + bottom border
+                    let max_vis = 14usize.min(max_h.saturating_sub(chrome_used));
+                    if max_vis > 0 {
+                        let is_diff = prev_owned
+                            .iter()
+                            .any(|l| l.starts_with("@@ ") || l.starts_with('+') || l.starts_with('-'));
+                        let rendered_prev: Vec<String> = if is_diff {
+                            render_diff_card_lines(&prev_owned, inner, prev_owned.len()).0
+                        } else {
+                            prev_owned
+                                .iter()
+                                .map(|l| format!("{PLUM_MUTED}{}{RST}", trunc(l, inner)))
+                                .collect()
+                        };
+                        let max_scroll = rendered_prev.len().saturating_sub(max_vis);
+                        ask.scroll = ask.scroll.min(max_scroll);
+                        let end = (ask.scroll + max_vis).min(rendered_prev.len());
+                        let div_txt = if rendered_prev.len() > max_vis {
+                            format!(
+                                "── preview ({}-{}/{} · PgUp/PgDn scroll) ──",
+                                ask.scroll + 1,
+                                end,
+                                rendered_prev.len()
+                            )
+                        } else {
+                            "── preview ──".into()
+                        };
+                        let div_txt = trunc(&div_txt, inner);
+                        rows.push(row(format!("{PLUM_FAINT}{div_txt}{RST}"), vis(&div_txt)));
+                        for styled in &rendered_prev[ask.scroll..end] {
+                            let sw = vis(styled);
+                            rows.push(row(format!("{styled}{RST}"), sw));
+                        }
+                    }
+                }
+            }
+
+            if use_selector {
+                let choices: Vec<(usize, &str, bool)> = if dangerous {
+                    vec![
+                        (0, "· Yes, approve dangerous  (press y — 1/Enter disabled)", true),
+                        (2, "3. No  (n / esc / Enter)", false),
+                    ]
+                } else {
+                    vec![
+                        (0, "1. Yes  (y)", false),
+                        (1, "2. Yes, allow all for this session  (a)", false),
+                        (2, "3. No  (n / esc)", false),
+                    ]
+                };
+                for (idx, label, is_danger_yes) in choices {
+                    let disp = trunc(label, inner.saturating_sub(2));
+                    let dw = vis(&disp);
+                    if ask.sel == idx {
+                        let pad = " ".repeat(inner.saturating_sub(2 + dw));
+                        let tcol = if is_danger_yes { RED } else { LAVENDER };
+                        let line = format!("{BG_SELECT}{ORCHID}{BOLD}❯ {RST}{BG_SELECT}{tcol}{BOLD}{disp}{pad}{RST}");
+                        rows.push(row(line, 2 + dw + pad.len()));
+                    } else {
+                        let tcol = if is_danger_yes { RED } else { PLUM_MUTED };
+                        rows.push(row(format!("  {tcol}{disp}{RST}"), 2 + dw));
+                    }
+                }
+            } else {
+                let keys_str = if dangerous {
+                    "(y)es approve dangerous · (n)o/esc deny · (always disabled)"
+                } else {
+                    "(y)es · (n)o/esc · (a)lways for this session"
+                };
+                let keys = trunc(keys_str, inner);
+                let kcol = if dangerous { RED } else { PLUM_MUTED };
+                rows.push(row(format!("{kcol}{keys}{RST}"), vis(&keys)));
+            }
             caret = (1, 2);
-        } else if let Some((p, _)) = &self.reply {
-            let p = trunc(p, inner);
-            rows.push(row(format!("{BOLD}{p}{RST}"), vis(&p)));
-            // Passwords show as dots; replies never reach the model or the transcript.
-            let low = p.to_lowercase();
-            let secret = ["password", "passphrase", "passwort", "pin:", "token:", "secret:"].iter().any(|w| low.contains(w));
+        } else if let Some(rp) = &self.reply {
+            let p_clean = sanitize_raw(&rp.prompt);
+            let p = trunc(&p_clean, inner);
+            rows.push(row(format!("{BOLD}{LAVENDER}{p}{RST}"), vis(&p)));
+
+            // Optional interactive choice list when `options` is non-empty.
+            if !rp.options.is_empty() {
+                let max_opts = 6usize.min(max_h.saturating_sub(5));
+                if max_opts > 0 {
+                    let sel = rp.sel.min(rp.options.len() - 1);
+                    let first = sel.saturating_sub(max_opts - 1);
+                    for (i, opt) in rp.options.iter().enumerate().skip(first).take(max_opts) {
+                        let clean_opt = sanitize_raw(opt);
+                        let disp = trunc(&clean_opt, inner.saturating_sub(2));
+                        if i == sel && self.input.is_empty() {
+                            let pad = " ".repeat(inner.saturating_sub(2 + vis(&disp)));
+                            rows.push(row(
+                                format!("{BG_SELECT}{ORCHID}{BOLD}▸ {LAVENDER}{disp}{pad}{RST}"),
+                                2 + vis(&disp) + pad.len(),
+                            ));
+                        } else if i == sel {
+                            rows.push(row(format!("{PLUM_MUTED}▸ {disp}{RST}"), 2 + vis(&disp)));
+                        } else {
+                            rows.push(row(format!("  {PLUM_MUTED}{disp}{RST}"), 2 + vis(&disp)));
+                        }
+                    }
+                }
+            }
+
+            let input_row_idx = rows.len();
+            // Passwords show as dots; replies never reach history or the model.
+            let low = p_clean.to_lowercase();
+            let secret = ["password", "passphrase", "passwort", "pin:", "token:", "secret:"]
+                .iter()
+                .any(|w| low.contains(w));
             let chars: Vec<char> = if secret { vec!['•'; self.input.len()] } else { self.input.clone() };
-            let from = self.cur.saturating_sub(inner.saturating_sub(3));
-            let shown: String = chars[from..].iter().take(inner - 2).collect();
-            rows.push(row(format!("{ACCENT}>{RST} {shown}"), 2 + vis(&shown)));
-            let keys = trunc("enter answers · esc declines", inner);
-            rows.push(row(format!("{DIM}{keys}{RST}"), vis(&keys)));
-            caret = (2, 4 + self.cur - from);
+            let avail = inner.saturating_sub(2).max(1);
+            if chars.is_empty() && !rp.options.is_empty() {
+                let ph = trunc("or type a custom answer…", avail);
+                rows.push(row(format!("{ACCENT}>{RST} {PLUM_MUTED}{ph}{RST}"), 2 + vis(&ph)));
+                caret = (input_row_idx, 4);
+            } else {
+                let (shown, caret_col) = slice_viewport_width(&chars, self.cur, avail);
+                rows.push(row(format!("{ACCENT}>{RST} {shown}"), 2 + vis(&shown)));
+                caret = (input_row_idx, 4 + caret_col);
+            }
+            let hint_str = if rp.options.is_empty() {
+                "enter answers · esc declines"
+            } else {
+                "↑/↓ select · enter submits · or type custom · esc declines"
+            };
+            let keys = trunc(hint_str, inner);
+            rows.push(row(format!("{PLUM_MUTED}{keys}{RST}"), vis(&keys)));
         } else if self.input.is_empty() {
-            let hint = trunc(if self.running { "type ahead; enter queues, ctrl+enter sends now" } else { "ask anything · / for commands" }, inner - 2);
-            rows.push(row(format!("{ACCENT}>{RST} {DIM}{hint}{RST}"), 2 + vis(&hint)));
+            let hint = trunc(
+                if self.running {
+                    "type ahead; enter queues, ctrl+enter or alt+s sends now"
+                } else {
+                    "ask anything · @file to reference · / for commands"
+                },
+                inner.saturating_sub(2),
+            );
+            rows.push(row(format!("{ACCENT}{BOLD}❯{RST} {PLUM_MUTED}{hint}{RST}"), 2 + vis(&hint)));
             caret = (1, 4);
         } else {
-            let (lines, cr, cc) = wrap_input(&self.input, self.cur, inner - 2);
-            let first = cr.saturating_sub(MAX_INPUT_ROWS - 1).min(lines.len().saturating_sub(MAX_INPUT_ROWS));
-            for (i, l) in lines.iter().enumerate().skip(first).take(MAX_INPUT_ROWS) {
-                let lead = if i == 0 { format!("{ACCENT}>{RST} ") } else { "  ".into() };
+            let max_in = MAX_INPUT_ROWS.min(max_h.saturating_sub(2).max(1));
+            let (lines, cr, cc) = wrap_input(&self.input, self.cur, inner.saturating_sub(2).max(1));
+            let first = cr.saturating_sub(max_in - 1).min(lines.len().saturating_sub(max_in));
+            for (i, l) in lines.iter().enumerate().skip(first).take(max_in) {
+                let lead = if i == 0 { format!("{ACCENT}{BOLD}❯{RST} ") } else { "  ".into() };
                 rows.push(row(lead + l, 2 + vis(l)));
             }
             caret = (1 + cr - first, 4 + cc);
@@ -1366,28 +3425,292 @@ impl Ui {
         (rows, caret.0, caret.1)
     }
 
+    fn welcome_rows(&self, w: usize, rows: usize) -> Vec<String> {
+        let t_secs = self.boot_at.elapsed().as_secs_f64();
+        let boot_p = (t_secs / 0.85).clamp(0.0, 1.0);
+        self.welcome_rows_at(w, rows, t_secs, boot_p)
+    }
+
+    fn welcome_rows_at(&self, w: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<String> {
+        let mut out = vec![String::new(); rows];
+        if rows == 0 || w == 0 {
+            return out;
+        }
+        let ver = env!("CARGO_PKG_VERSION");
+        let model_clean = sanitize_raw(&self.o.model);
+        let mut model_full = model_clean.to_string();
+        if let Some(e) = &self.o.effort {
+            model_full += &format!(" · {e}");
+        }
+        if self.o.fast {
+            model_full += " · fast";
+        }
+        let branch_str = self
+            .git_branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| format!(" ({})", sanitize_raw(b)));
+
+        let center = |s: String, display_w: usize| -> String {
+            let pad = w.saturating_sub(display_w) / 2;
+            let full = format!("{}{s}", " ".repeat(pad));
+            if vis(&full) > w { trunc_styled(&full, w) } else { full }
+        };
+
+        // Ultra-compact fallback when vertical space is very tight.
+        if rows < 6 || w < 20 {
+            let f = SPIN[((t_secs * 12.0) as usize) % SPIN.len()];
+            let scol = fg_rgb(purple_spectrum(t_secs * 0.3));
+            let brand = format!("{BOLD}{}", gradient_text("atom", t_secs * 0.25, 0.35));
+            let l1 = format!("{scol}{f}{RST} {brand} {PLUM_MUTED}v{ver}{RST}");
+            let mut block = vec![center(l1.clone(), vis(&l1))];
+            if rows >= 2 {
+                let m = trunc(&model_full, w.saturating_sub(2));
+                let l2 = format!("{PLUM_MUTED}{m}{RST}");
+                block.push(center(l2.clone(), vis(&l2)));
+            }
+            let top = rows.saturating_sub(block.len()) / 2;
+            for (i, l) in block.into_iter().enumerate() {
+                if top + i < rows {
+                    out[top + i] = l;
+                }
+            }
+            return out;
+        }
+
+        // Responsive 3D ASCII/Braille Atom dimensions.
+        let (atom_cols, atom_rows) = if w >= 54 && rows >= 22 {
+            (44usize, 13usize)
+        } else if w >= 36 && rows >= 16 {
+            (30usize, 10usize)
+        } else if w >= 24 && rows >= 11 {
+            (22usize, 7usize)
+        } else {
+            (14usize.min(w), 4usize)
+        };
+
+        let mut block: Vec<String> = Vec::new();
+        let atom_pad = " ".repeat(w.saturating_sub(atom_cols) / 2);
+        for line in render_ascii_atom(atom_cols, atom_rows, t_secs, boot_p) {
+            let row = format!("{atom_pad}{line}");
+            block.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
+        }
+
+        // Stylized animated gradient `A T O M` wordmark when vertical room permits.
+        let card_rows_est = 5usize;
+        if w >= 22 && rows >= atom_rows + 2 + card_rows_est {
+            const WORDMARK: [&str; 2] = [
+                "▄▀█ ▀█▀ █▀█ █▀▄▀█",
+                "█▀█  █  █▄█ █ ▀ █",
+            ];
+            for (ri, wm) in WORDMARK.iter().enumerate() {
+                let styled = format!("{BOLD}{}", gradient_text(wm, t_secs * 0.22 + (ri as f64) * 0.08, 0.42));
+                block.push(center(styled, 17));
+            }
+            if rows >= atom_rows + 3 + card_rows_est {
+                block.push(String::new());
+            }
+        }
+
+        // Claude Code-style purple-bordered welcome card (or compact 2-line footer when rows < atom_rows + 4).
+        let rem_rows = rows.saturating_sub(block.len());
+        let card_w = w.saturating_sub(4).min(78);
+        if rem_rows >= 4 && card_w >= 24 {
+            let inner = card_w - 4;
+            let card_pad = " ".repeat(w.saturating_sub(card_w) / 2);
+
+            // Top rounded border with subtle title pill `✦ atom vX.Y.Z`.
+            let title_plain = format!(" ✦ atom v{ver} ");
+            let pill_w = vis(&title_plain);
+            let title_pill = format!("{BG_CARD_HDR}{ORCHID} ✦ {BOLD}{LAVENDER}atom {PLUM_MUTED}v{ver} {RST}");
+            let top_line = if pill_w + 4 <= card_w {
+                let right_dashes = card_w.saturating_sub(2 + pill_w + 1);
+                format!(
+                    "{card_pad}{VIOLET}╭─{RST}{title_pill}{PLUM_MUTED}{}{VIOLET}╮{RST}",
+                    "─".repeat(right_dashes)
+                )
+            } else {
+                format!("{card_pad}{VIOLET}╭{}╮{RST}", "─".repeat(card_w - 2))
+            };
+            block.push(if vis(&top_line) > w { trunc_styled(&top_line, w) } else { top_line });
+
+            // Staggered boot cascade glow for card lines.
+            let row_tint = |idx: usize| -> &'static str {
+                let threshold = 0.25 + (idx as f64) * 0.16;
+                if boot_p >= threshold { LAVENDER } else { PLUM_MUTED }
+            };
+
+            let card_row = |content: String| -> String {
+                let vw = vis(&content);
+                let (c, vw) = if vw > inner {
+                    let t = trunc_styled(&content, inner);
+                    let w2 = vis(&t);
+                    (t, w2)
+                } else {
+                    (content, vw)
+                };
+                let full = format!(
+                    "{card_pad}{PLUM_MUTED}│{RST} {c}{} {PLUM_MUTED}│{RST}",
+                    " ".repeat(inner.saturating_sub(vw))
+                );
+                if vis(&full) > w { trunc_styled(&full, w) } else { full }
+            };
+
+            let lsp_servers = crate::lsp::active_servers();
+            let lsp_note = if lsp_servers.is_empty() {
+                String::new()
+            } else {
+                format!(" · {CYAN}⌘ {}{RST}", trunc(&lsp_servers[0], 14))
+            };
+            let sess_styled = if self.models_loading {
+                let sp = SPIN[((t_secs * 12.0) as usize) % SPIN.len()];
+                format!("{ORCHID}{sp}{RST} {PLUM_MUTED}discovering models…{RST}")
+            } else if self.stats.limit > 0 {
+                format!("{GREEN}●{RST} {PLUM_MUTED}{} ctx · cache ready{RST}{lsp_note}", k(self.stats.limit))
+            } else {
+                format!("{GREEN}●{RST} {PLUM_MUTED}context · cache ready{RST}{lsp_note}")
+            };
+
+            let body_slots = rem_rows.saturating_sub(2).min(3);
+            if card_w >= 64 && body_slots >= 3 {
+                // 2-column Claude Code layout!
+                let left_w = inner / 2 - 1;
+                let right_w = inner.saturating_sub(left_w + 3);
+                let pad_col = |s: String, col_w: usize| -> String {
+                    let vw = vis(&s);
+                    if vw > col_w {
+                        trunc_styled(&s, col_w)
+                    } else {
+                        format!("{s}{}", " ".repeat(col_w - vw))
+                    }
+                };
+
+                // Row 0: Model | /, @file, !cmd
+                let m_disp = trunc(&model_full, left_w.saturating_sub(10));
+                let l0 = format!("{PLUM_MUTED}Model     {RST}{BOLD}{}{m_disp}{RST}", row_tint(0));
+                let r0 = format!(
+                    "{ORCHID}/{RST} {PLUM_MUTED}cmds{RST}  {ORCHID}@file{RST} {PLUM_MUTED}paths{RST}  {ORCHID}!cmd{RST} {PLUM_MUTED}shell{RST}"
+                );
+                block.push(card_row(format!(
+                    "{} {PLUM_FAINT}│{RST} {}",
+                    pad_col(l0, left_w),
+                    pad_col(r0, right_w)
+                )));
+
+                // Row 1: Workspace | /review, /map
+                let bw = branch_str.as_ref().map_or(0, |b| vis(b));
+                let cwd_avail = left_w.saturating_sub(10 + bw).max(4);
+                let cwd_disp = trunc(&self.cwd, cwd_avail);
+                let l1 = if let Some(b) = &branch_str {
+                    let b_disp = trunc(b, left_w.saturating_sub(10 + vis(&cwd_disp)));
+                    format!("{PLUM_MUTED}Workspace {RST}{}{cwd_disp}{RST}{CYAN}{b_disp}{RST}", row_tint(1))
+                } else {
+                    format!("{PLUM_MUTED}Workspace {RST}{}{cwd_disp}{RST}", row_tint(1))
+                };
+                let r1 = format!("{ORCHID}/review{RST} {PLUM_MUTED}diff{RST}  {ORCHID}/map{RST} {PLUM_MUTED}symbols{RST}");
+                block.push(card_row(format!(
+                    "{} {PLUM_FAINT}│{RST} {}",
+                    pad_col(l1, left_w),
+                    pad_col(r1, right_w)
+                )));
+
+                // Row 2: Session | shift+tab, /undo
+                let l2 = format!("{PLUM_MUTED}Session   {RST}{sess_styled}");
+                let r2 = format!("{ORCHID}shift+tab{RST} {PLUM_MUTED}auto{RST}  {ORCHID}/undo{RST} {PLUM_MUTED}rewind{RST}");
+                block.push(card_row(format!(
+                    "{} {PLUM_FAINT}│{RST} {}",
+                    pad_col(l2, left_w),
+                    pad_col(r2, right_w)
+                )));
+            } else {
+                // Stacked 1-column layout.
+                let m_disp = trunc(&model_full, inner.saturating_sub(6));
+                block.push(card_row(format!("{PLUM_MUTED}Model {RST}{BOLD}{}{m_disp}{RST}", row_tint(0))));
+                if body_slots >= 2 {
+                    let loc = match &branch_str {
+                        Some(b) => format!("{}{b}", self.cwd),
+                        None => self.cwd.clone(),
+                    };
+                    let loc_disp = trunc(&loc, inner.saturating_sub(6));
+                    block.push(card_row(format!("{PLUM_MUTED}Dir   {RST}{}{loc_disp}{RST}", row_tint(1))));
+                }
+                if body_slots >= 3 {
+                    let tips = trunc("/review · /map · @file · /undo", inner);
+                    block.push(card_row(format!("{PLUM_MUTED}{tips}{RST}")));
+                }
+            }
+
+            // Bottom rounded purple-gradient border.
+            let bot = format!(
+                "{card_pad}{VIOLET}╰{RST}{}{VIOLET}╯{RST}",
+                gradient_rule(card_w - 2, t_secs * 0.14, false)
+            );
+            block.push(if vis(&bot) > w { trunc_styled(&bot, w) } else { bot });
+        } else {
+            // Compact footer beneath mini/compact atom when height is tight.
+            if rem_rows >= 2 {
+                let brand = format!("{BOLD}{}", gradient_text("atom", t_secs * 0.25, 0.35));
+                let m = trunc(&model_full, w.saturating_sub(14 + ver.len()));
+                let l1 = format!("{ORCHID}✦{RST} {brand} {PLUM_MUTED}v{ver} · {m}{RST}");
+                block.push(center(l1.clone(), vis(&l1)));
+            }
+            if rem_rows >= 3 {
+                let tips = trunc("/review · /map · @file · /undo", w.saturating_sub(2));
+                let l2 = format!("{PLUM_MUTED}{tips}{RST}");
+                block.push(center(l2.clone(), vis(&l2)));
+            }
+        }
+
+        let top = rows.saturating_sub(block.len()) / 2;
+        for (i, l) in block.into_iter().enumerate() {
+            if top + i < rows {
+                out[top + i] = l;
+            }
+        }
+        out
+    }
+
     /// The visible transcript rows, re-rendering only items that changed.
     fn viewport(&mut self, w: usize, rows: usize) -> Vec<String> {
-        // Reveal streamed text at an even pace: at least ~1500 B/s, and fast
-        // enough to catch up with any backlog within ~200 ms.
+        if self.items.is_empty() {
+            self.last_total = 0;
+            self.scroll = 0;
+            return self.welcome_rows(w, rows);
+        }
+
+        // Reveal streamed text at an even pace on safe word/newline boundaries.
         let dt = self.last_reveal.elapsed().as_secs_f64().min(0.1);
         self.last_reveal = Instant::now();
         for it in &mut self.items {
             let len = it.text_len();
             if it.shown < len {
                 let step = (dt * 1500.0).max((len - it.shown) as f64 * dt / 0.2).ceil() as usize;
-                it.shown = (it.shown + step.max(1)).min(len);
+                let raw_target = (it.shown + step.max(1)).min(len);
+                let text = match &it.kind {
+                    Kind::Text(t) | Kind::Think { text: t, .. } => t.as_str(),
+                    _ => "",
+                };
+                it.shown = snap_reveal(text, raw_target);
                 it.w = 0;
             }
-            if it.w != w || it.live() {
-                it.lines = render(&it.kind, w, it.shown, self.expand);
+            // Expire brief 350ms tool-completion pulse cleanly with one final settled render.
+            if it.done_at.is_some_and(|t| t.elapsed() >= TOOL_FLASH_DURATION) {
+                it.done_at = None;
+                it.w = 0;
+            }
+            if it.w != w || it.live() || it.animating() {
+                render_item(it, w, self.expand, self.expand_tools);
                 it.w = w;
             }
         }
         let total: usize = self.items.iter().map(|i| i.lines.len()).sum();
-        // While scrolled up, keep the view still as output arrives.
-        if self.scroll > 0 && total > self.last_total {
-            self.scroll += total - self.last_total;
+        // Keep viewport anchored smoothly when content grows OR shrinks (collapse / resize wider).
+        if self.scroll > 0 {
+            if total > self.last_total {
+                self.scroll += total - self.last_total;
+            } else if total < self.last_total {
+                self.scroll = self.scroll.saturating_sub(self.last_total - total);
+            }
         }
         self.last_total = total;
         self.scroll = self.scroll.min(total.saturating_sub(rows));
@@ -1414,6 +3737,127 @@ impl Ui {
     }
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+trait NewsLike {
+    fn has_news(&self) -> bool;
+    fn news_detail(&self) -> Option<String>;
+}
+
+impl NewsLike for bool {
+    fn has_news(&self) -> bool {
+        *self
+    }
+
+    fn news_detail(&self) -> Option<String> {
+        None
+    }
+}
+
+impl NewsLike for Vec<String> {
+    fn has_news(&self) -> bool {
+        !self.is_empty()
+    }
+
+    fn news_detail(&self) -> Option<String> {
+        (!self.is_empty()).then(|| self.join(" · "))
+    }
+}
+
+/// Display-width-aware horizontal viewport slice for single-line reply input.
+fn slice_viewport_width(chars: &[char], cur: usize, avail: usize) -> (String, usize) {
+    let cur = cur.min(chars.len());
+    let avail = avail.max(1);
+    let max_before = avail.saturating_sub(1);
+    let mut from = cur;
+    let mut w_before = 0usize;
+    while from > 0 {
+        let ch_w = cw(chars[from - 1]);
+        if w_before + ch_w > max_before {
+            break;
+        }
+        from -= 1;
+        w_before += ch_w;
+    }
+    let mut shown = String::new();
+    let mut w_used = 0usize;
+    for &ch in &chars[from..] {
+        let ch_w = cw(ch);
+        if w_used + ch_w > avail {
+            break;
+        }
+        shown.push(ch);
+        w_used += ch_w;
+    }
+    (shown, w_before)
+}
+
+/// Copy text to clipboard via OSC 52 + best-effort native clipboard tool.
+fn copy_to_clipboard(text: &str) {
+    // 1. OSC 52 (works over SSH/tmux/modern terminals, capped at ~74KB encoded).
+    if std::env::var("TERM").ok().as_deref() != Some("dumb") && text.len() <= 55_000 {
+        let b64 = crate::media::base64(text.as_bytes());
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b]52;c;{b64}\x07");
+        let _ = out.flush();
+    }
+    // 2. Native clipboard command on a detached thread so UI never blocks.
+    let owned = text.to_string();
+    thread::spawn(move || {
+        let try_cmd = |cmd: &str, args: &[&str]| -> bool {
+            let Ok(mut child) = std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(owned.as_bytes());
+            }
+            child.wait().map(|s| s.success()).unwrap_or(false)
+        };
+        if cfg!(target_os = "macos") {
+            let _ = try_cmd("pbcopy", &[]);
+        } else if cfg!(windows) {
+            let _ = try_cmd("clip", &[]);
+        } else if !try_cmd("wl-copy", &[]) && !try_cmd("xclip", &["-selection", "clipboard"]) && !try_cmd("xsel", &["--clipboard", "--input"]) {
+            let _ = try_cmd("clip.exe", &[]);
+        }
+    });
+}
+
+/// Extract the last fenced code block body from a Markdown message.
+fn extract_last_code_block(md: &str) -> Option<String> {
+    let mut fence: Option<(char, usize)> = None;
+    let mut current: Vec<&str> = Vec::new();
+    let mut last: Option<String> = None;
+    for line in md.lines() {
+        let t = line.trim_start();
+        if let Some((fc, fl)) = fence {
+            let run = t.chars().take_while(|&c| c == fc).count();
+            if run >= fl && t[run * fc.len_utf8()..].trim().is_empty() {
+                last = Some(current.join("\n"));
+                current.clear();
+                fence = None;
+            } else {
+                current.push(line);
+            }
+        } else if let Some((fc, fl, _)) = parse_fence_open(t) {
+            fence = Some((fc, fl));
+            current.clear();
+        }
+    }
+    if fence.is_some() && !current.is_empty() {
+        last = Some(current.join("\n"));
+    }
+    last
+}
+
 fn upto(s: &str, n: usize) -> &str {
     let mut n = n.min(s.len());
     while !s.is_char_boundary(n) {
@@ -1422,125 +3866,2285 @@ fn upto(s: &str, n: usize) -> &str {
     &s[..n]
 }
 
-fn render(k: &Kind, w: usize, shown: usize, expand: bool) -> Vec<String> {
+/// Advance reveal byte index to a safe word/newline boundary so streaming never flashes raw partial markdown tokens.
+fn snap_reveal(s: &str, target: usize) -> usize {
+    if target >= s.len() {
+        return s.len();
+    }
+    let mut pos = target;
+    while pos < s.len() && !s.is_char_boundary(pos) {
+        pos += 1;
+    }
+    if pos >= s.len() {
+        return s.len();
+    }
+    // Look ahead slightly for whitespace/newline to complete the current word or delimiter.
+    let mut scan = pos;
+    let limit = (pos + 28).min(s.len());
+    while scan < limit {
+        let ch = s[scan..].chars().next().unwrap();
+        let next = scan + ch.len_utf8();
+        if ch == '\n' {
+            return scan;
+        }
+        if ch == ' ' || ch == '\t' {
+            return next;
+        }
+        scan = next;
+    }
+    pos
+}
+
+/// Find the last `\n\n` block boundary in `tail` where no fenced code block is open
+/// and non-newline content follows (so trailing blank lines stay aligned with one-shot rendering).
+fn find_finalize_cut(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    let mut fence: Option<(char, usize)> = None;
+    let mut pos = 0usize;
+    let mut prev_blank = false;
+    let mut last_safe: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let nl = bytes[pos..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| pos + i);
+        let line = &tail[pos..nl];
+        let trimmed = line.trim_start();
+        let has_nl = nl < bytes.len();
+        let next_pos = if has_nl { nl + 1 } else { nl };
+
+        if let Some((fc, fl)) = fence {
+            let run = trimmed.chars().take_while(|&c| c == fc).count();
+            if run >= fl && trimmed[run * fc.len_utf8()..].trim().is_empty() {
+                fence = None;
+            }
+            prev_blank = false;
+        } else if let Some((fc, fl, _)) = parse_fence_open(trimmed) {
+            fence = Some((fc, fl));
+            prev_blank = false;
+        } else if line.is_empty() {
+            if prev_blank {
+                // Consecutive blank lines extend the paragraph break.
+                if next_pos < bytes.len() && !bytes[next_pos..].iter().all(|&b| b == b'\n') {
+                    last_safe = Some(next_pos);
+                }
+            } else if pos > 0 && has_nl {
+                // First blank line after content -> safe cut right after this newline if content follows.
+                if next_pos < bytes.len() && !bytes[next_pos..].iter().all(|&b| b == b'\n') {
+                    last_safe = Some(next_pos);
+                }
+                prev_blank = true;
+            }
+        } else {
+            prev_blank = false;
+        }
+        pos = next_pos;
+    }
+    last_safe
+}
+
+fn render_item(it: &mut Item, w: usize, expand: bool, expand_tools: bool) {
+    let tw = w.saturating_sub(2).max(1);
+    match &it.kind {
+        Kind::Text(t) => {
+            let visible = upto(t, it.shown);
+            // Incremental paragraph caching for O(1) streaming renders.
+            let cache_ok = it
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.w == w && c.expand == expand && c.prefix_bytes <= visible.len());
+            if !cache_ok {
+                it.cache = Some(StreamCache {
+                    prefix_lines: Vec::new(),
+                    prefix_bytes: 0,
+                    w,
+                    expand,
+                });
+            }
+            let cache = it.cache.as_mut().unwrap();
+            let tail = &visible[cache.prefix_bytes..];
+            if let Some(cut) = find_finalize_cut(tail) {
+                let chunk = &tail[..cut];
+                // `chunk` always ends with '\n'; split without losing the trailing blank separator row(s).
+                let clean = sanitize_raw(&chunk[..chunk.len() - 1]);
+                let lines: Vec<&str> = clean.split('\n').collect();
+                let rendered = render_md_lines(&lines, tw);
+                if cache.prefix_lines.is_empty() {
+                    cache.prefix_lines.push(String::new());
+                }
+                for r in rendered {
+                    let lead = if cache.prefix_lines.len() == 1 {
+                        format!("{ACCENT}{BOLD}●{RST} ")
+                    } else {
+                        "  ".into()
+                    };
+                    cache.prefix_lines.push(lead + &r);
+                }
+                cache.prefix_bytes += cut;
+            }
+            let active_raw = &visible[cache.prefix_bytes..];
+            let active_clean = sanitize_raw(active_raw.trim_end_matches('\n'));
+            let active_lines: Vec<&str> = active_clean.split('\n').collect();
+            let active_rendered = render_md_lines(&active_lines, tw);
+
+            let mut v = if cache.prefix_lines.is_empty() {
+                let mut v = Vec::with_capacity(active_rendered.len() + 1);
+                v.push(String::new());
+                v
+            } else {
+                let mut v = Vec::with_capacity(cache.prefix_lines.len() + active_rendered.len());
+                v.extend(cache.prefix_lines.iter().cloned());
+                v
+            };
+            for r in active_rendered {
+                let lead = if v.len() == 1 {
+                    format!("{ACCENT}{BOLD}●{RST} ")
+                } else {
+                    "  ".into()
+                };
+                v.push(lead + &r);
+            }
+            // Glowing orchid typing cursor strictly while text is still streaming/revealing.
+            if it.shown < t.len() && v.len() > 1 {
+                if let Some(last) = v.last_mut() {
+                    if vis(last) < w {
+                        last.push_str(&format!("{ORCHID}{BOLD}▍{RST}"));
+                    }
+                }
+            }
+            it.lines = v;
+        }
+        _ => {
+            it.lines = render(&it.kind, w, it.shown, it.done_at, expand, expand_tools);
+        }
+    }
+}
+
+fn render(
+    k: &Kind,
+    w: usize,
+    shown: usize,
+    done_at: Option<Instant>,
+    expand: bool,
+    expand_tools: bool,
+) -> Vec<String> {
     let tw = w.saturating_sub(2).max(1);
     let mut v = vec![];
     match k {
         Kind::Think { text, start, end } => {
             let secs = end.unwrap_or_else(Instant::now).duration_since(*start).as_secs_f32();
-            let body = upto(text, shown).trim();
-            let rows: Vec<String> = body.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| wrap(l, tw.saturating_sub(2))).collect();
+            let raw_body = upto(text, shown).trim();
+            let body = sanitize_raw(raw_body);
             match end {
                 // Short silent thinking isn't worth a line.
                 Some(_) if body.is_empty() && secs < 1.5 => return v,
                 None => {
-                    let f = SPIN[(start.elapsed().as_millis() / 80) as usize % SPIN.len()];
+                    let rows: Vec<String> = body
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .flat_map(|l| wrap(l, tw.saturating_sub(2)))
+                        .collect();
+                    let ms = start.elapsed().as_millis();
+                    let f = SPIN[(ms / 80) as usize % SPIN.len()];
+                    let scol = fg_rgb(purple_spectrum((ms as f64) / 2200.0));
                     v.push(String::new());
-                    v.push(format!("{ACCENT}✻{RST} {DIM}Thinking… {secs:.0}s {f}{RST}"));
+                    let label = trunc(&format!("Thinking… {secs:.0}s"), w.saturating_sub(5));
+                    let shim = shimmer_text(&label, ms, (164, 128, 224), (248, 236, 255));
+                    let hdr = format!("{ORCHID}✻{RST} {shim} {scol}{f}{RST}");
+                    v.push(if vis(&hdr) > w { trunc_styled(&hdr, w) } else { hdr });
                     for r in &rows[rows.len().saturating_sub(4)..] {
-                        v.push(format!("  {DIM}\x1b[3m{r}"));
+                        let line = format!("  {PLUM_FAINT}│{RST} {PLUM_MUTED}{ITALIC}{r}");
+                        v.push(if vis(&line) > w { trunc_styled(&line, w) } else { line });
                     }
                 }
                 Some(_) => {
                     let hint = if body.is_empty() || expand { "" } else { " · ctrl+o to expand" };
                     v.push(String::new());
-                    v.push(format!("{DIM}✻ Thought for {secs:.0}s{hint}{RST}"));
-                    if expand {
-                        for r in &rows {
-                            v.push(format!("  {DIM}\x1b[3m{r}"));
+                    let title = format!("✻ Thought for {secs:.0}s");
+                    let hdr = if hint.is_empty() {
+                        format!("{PLUM_MUTED}{}{RST}", trunc(&title, w))
+                    } else {
+                        let t_disp = trunc(&title, w);
+                        let h_disp = trunc(hint, w.saturating_sub(vis(&t_disp)));
+                        format!("{PLUM_MUTED}{t_disp}{RST}{PLUM_FAINT}{h_disp}{RST}")
+                    };
+                    v.push(hdr);
+                    if expand && !body.is_empty() {
+                        // Preserve paragraph blank lines and render Markdown inside expanded thinking!
+                        for r in render_md(&body, tw.saturating_sub(2)) {
+                            if vis(&r) == 0 {
+                                v.push(format!("  {PLUM_FAINT}│{RST}"));
+                            } else {
+                                let line = format!("  {PLUM_FAINT}│{RST} {DIM}{r}");
+                                v.push(if vis(&line) > w { trunc_styled(&line, w) } else { line });
+                            }
                         }
                     }
                 }
             }
         }
         Kind::User(t) => {
+            let clean = sanitize_raw(t);
+            let card_w = w.saturating_sub(1).max(4).min(w);
+            let inner_w = card_w.saturating_sub(5).max(1);
             v.push(String::new());
-            for (i, r) in t.lines().flat_map(|l| wrap(l, tw)).enumerate() {
-                v.push(format!("{}{r}", if i == 0 { format!("{ACCENT}❯{RST} ") } else { "  ".into() }));
+            let mut first = true;
+            for l in clean.lines() {
+                for r in wrap(l, inner_w) {
+                    let plain_line = strip_ansi(&r);
+                    let lw_line = vis(&plain_line);
+                    let pad = " ".repeat(card_w.saturating_sub(4 + lw_line));
+                    let row = if first {
+                        first = false;
+                        format!(
+                            "{VIOLET}{BOLD}┃{RST}{BG_VELVET} {ORCHID}{BOLD}❯{RST}{BG_VELVET} {LAVENDER}{BOLD}{plain_line}{pad}{RST}"
+                        )
+                    } else {
+                        format!("{VIOLET_DEEP}┃{RST}{BG_VELVET}   {LAVENDER}{BOLD}{plain_line}{pad}{RST}")
+                    };
+                    v.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
+                }
+            }
+            if first {
+                let pad = " ".repeat(card_w.saturating_sub(4));
+                v.push(format!(
+                    "{VIOLET}{BOLD}┃{RST}{BG_VELVET} {ORCHID}{BOLD}❯{RST}{BG_VELVET} {pad}{RST}"
+                ));
             }
         }
         Kind::Text(t) => {
             v.push(String::new());
-            let mut code = false;
-            for l in upto(t, shown).trim_end_matches('\n').split('\n') {
-                for r in wrap(&md(l, &mut code), tw) {
-                    let lead = if v.len() == 1 { format!("{BOLD}●{RST} ") } else { "  ".into() };
-                    v.push(lead + &r);
+            let clean = sanitize_raw(upto(t, shown).trim_end_matches('\n'));
+            for r in render_md(&clean, tw) {
+                let lead = if v.len() == 1 {
+                    format!("{ACCENT}{BOLD}●{RST} ")
+                } else {
+                    "  ".into()
+                };
+                v.push(lead + &r);
+            }
+            if shown < t.len() && v.len() > 1 {
+                if let Some(last) = v.last_mut() {
+                    if vis(last) < w {
+                        last.push_str(&format!("{ORCHID}{BOLD}▍{RST}"));
+                    }
                 }
             }
         }
-        Kind::Tool { name, input, start, tail, done, .. } => {
+        Kind::Tool { name, input, start, dur, tail, done, .. } => {
             v.push(String::new());
-            v.extend(tool_lines(name, input, *start, tail, done.as_ref(), w));
+            v.extend(tool_lines_ex(
+                name,
+                input,
+                *start,
+                *dur,
+                done_at,
+                tail,
+                done.as_ref(),
+                w,
+                expand_tools,
+            ));
         }
         Kind::Note(s) => {
-            for r in s.lines().flat_map(|l| wrap(l, tw)) {
-                v.push(format!("  {DIM}{r}"));
+            let clean = sanitize_raw(s);
+            for r in clean.lines().flat_map(|l| wrap(l, tw)) {
+                v.push(format!("  {PLUM_MUTED}{r}"));
             }
         }
         Kind::Error(s) => {
-            for r in s.lines().take(20).flat_map(|l| wrap(l, tw.saturating_sub(2))) {
-                v.push(format!("  {RED}✗ {r}"));
+            let clean = sanitize_raw(s);
+            for r in clean.lines().take(20).flat_map(|l| wrap(l, tw.saturating_sub(2))) {
+                v.push(format!("  {RED}{BOLD}✗{RST} {RED}{r}"));
             }
         }
     }
     v
 }
 
-fn tool_lines(name: &str, input: &Value, start: Instant, tail: &str, done: Option<&(bool, String)>, w: usize) -> Vec<String> {
-    let mut title: Vec<char> = name.chars().collect();
-    if let Some(c) = title.first_mut() {
-        *c = c.to_ascii_uppercase();
+fn fmt_dur(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1000 {
+        format!("{}ms", ms.max(1))
+    } else if ms < 60_000 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else {
+        let s = d.as_secs();
+        format!("{}m{:02}s", s / 60, s % 60)
     }
-    let title: String = title.into_iter().collect();
-    let arg = trunc(&tools::summary(name, input), w.saturating_sub(title.len() + 12));
-    let head = match done {
-        None => {
-            let el = start.elapsed();
-            let f = SPIN[(el.as_millis() / 80) as usize % SPIN.len()];
-            format!("{ACCENT}{f}{RST} {BOLD}{title}{RST}({arg}) {DIM}{}s{RST}", el.as_secs())
-        }
-        Some((ok, _)) => format!("{}●{RST} {BOLD}{title}{RST}({arg})", if *ok { GREEN } else { RED }),
+}
+
+fn lsp_badge(servers: &[String], w: usize) -> Option<String> {
+    if servers.is_empty() {
+        return None;
+    }
+    let label = if w >= 110 && servers.len() == 1 {
+        let short = match servers[0].as_str() {
+            "typescript-language-server" => "ts-lsp",
+            "basedpyright-langserver" => "basedpyright",
+            "pyright-langserver" => "pyright",
+            other => other,
+        };
+        format!("⌘ {}", trunc(short, 16))
+    } else if servers.len() > 1 && w >= 100 {
+        format!("⌘ {} lsp", servers.len())
+    } else {
+        "⌘ lsp".to_string()
     };
-    let lw = w.saturating_sub(8);
-    let mut body = vec![];
+    Some(format!("{CYAN}{label}{RST}"))
+}
+
+fn tool_badge(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "read" => ("◈", CYAN),
+        "edit" => ("✎", ORCHID),
+        "write" => ("✚", GREEN),
+        "patch" => ("⇄", ORCHID),
+        "bash" => ("❯", VIOLET),
+        "elevate" => ("⇧", YELLOW),
+        "python" => ("λ", YELLOW),
+        "grep" | "glob" => ("⌕", CYAN),
+        "symbol" => ("⌘", CYAN),
+        "memory" => ("✦", ORCHID),
+        "fetch" | "search" => ("◎", LAVENDER),
+        "files" => ("⊞", ORCHID),
+        "todo" => ("☑", GREEN),
+        "task" | "agent" => ("⚛", PINK_GLOW),
+        "peer" => ("⇄", CYAN),
+        n if n.starts_with("mcp__") => ("❖", ORCHID),
+        _ => ("◆", ACCENT),
+    }
+}
+
+/// Parse starting `(old_line, new_line)` numbers from a unified diff hunk header `@@ -a[,b] +c[,d] @@`.
+fn parse_hunk_starts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let mut parts = rest.split_whitespace();
+    let old_tok = parts.next()?.strip_prefix('-')?;
+    let new_tok = parts.next()?.strip_prefix('+')?;
+    let old_s = old_tok.split(',').next()?.parse::<usize>().ok()?;
+    let new_s = new_tok.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_s, new_s))
+}
+
+/// Render unified diff lines into sleek line-numbered, subtly background-tinted rows within `lw` columns.
+/// Returns `(rendered_rows, total_added, total_removed, total_lines)`.
+fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<String>, usize, usize, usize) {
+    let lw = lw.max(1);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for raw in diff_lines {
+        if raw.starts_with('+') && !raw.starts_with("+++ ") {
+            added += 1;
+        } else if raw.starts_with('-') && !raw.starts_with("--- ") {
+            removed += 1;
+        }
+    }
+
+    let show_gutter = lw >= 20;
+    let code_w = if show_gutter { lw - 7 } else { lw };
+    let mut old_ln: Option<usize> = None;
+    let mut new_ln: Option<usize> = None;
+    let mut out = Vec::with_capacity(diff_lines.len().min(cap));
+
+    for raw in diff_lines.iter().take(cap) {
+        let clean = sanitize_raw(raw);
+        let l = clean.as_ref();
+        if l.starts_with("+++ ") || l.starts_with("--- ") {
+            let t = trunc(l, lw);
+            out.push(format!("{BOLD}{LAVENDER}{t}{RST}"));
+        } else if l.starts_with("@@ ") {
+            if let Some((os, ns)) = parse_hunk_starts(l) {
+                old_ln = Some(os);
+                new_ln = Some(ns);
+            } else {
+                old_ln = None;
+                new_ln = None;
+            }
+            let t = trunc(l, lw.saturating_sub(2).max(1));
+            let used = 1 + vis(&t);
+            let pad = " ".repeat(lw.saturating_sub(used));
+            let row = format!("{BG_DIFF_HUNK}{CYAN}{BOLD} {t}{pad}{RST}");
+            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+        } else if l.starts_with('-') {
+            let gutter = if show_gutter {
+                let n = old_ln.map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
+                format!("{RED}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}")
+            } else {
+                String::new()
+            };
+            if let Some(v) = &mut old_ln {
+                *v += 1;
+            }
+            let t = trunc(l, code_w);
+            let pad = " ".repeat(code_w.saturating_sub(vis(&t)));
+            let row = format!("{gutter}{BG_DIFF_DEL}{RED}{t}{pad}{RST}");
+            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+        } else if l.starts_with('+') {
+            let gutter = if show_gutter {
+                let n = new_ln.map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
+                format!("{GREEN}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}")
+            } else {
+                String::new()
+            };
+            if let Some(v) = &mut new_ln {
+                *v += 1;
+            }
+            let t = trunc(l, code_w);
+            let pad = " ".repeat(code_w.saturating_sub(vis(&t)));
+            let row = format!("{gutter}{BG_DIFF_ADD}{GREEN}{t}{pad}{RST}");
+            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+        } else {
+            let gutter = if show_gutter {
+                let n = new_ln.or(old_ln).map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
+                format!("{PLUM_FAINT}{n} │ {RST}")
+            } else {
+                String::new()
+            };
+            if let Some(v) = &mut old_ln {
+                *v += 1;
+            }
+            if let Some(v) = &mut new_ln {
+                *v += 1;
+            }
+            let t = trunc(l, code_w);
+            let row = format!("{gutter}{DIM}{t}{RST}");
+            out.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+        }
+    }
+
+    (out, added, removed, diff_lines.len())
+}
+
+fn highlight_grep_line(raw: &str, lw: usize) -> String {
+    let bytes = raw.as_bytes();
+    // Skip Windows drive letter prefix like `C:\...` when scanning for `path:line:`.
+    let start_scan = if bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        2
+    } else {
+        0
+    };
+    if let Some(rel1) = raw[start_scan..].find(':') {
+        let c1 = start_scan + rel1;
+        if let Some(rel2) = raw[c1 + 1..].find(':') {
+            let c2 = c1 + 1 + rel2;
+            let ln = &raw[c1 + 1..c2];
+            if !ln.is_empty() && ln.bytes().all(|b| b.is_ascii_digit()) {
+                let path = &raw[..c1];
+                let rest = &raw[c2 + 1..];
+                let pfx = format!("{path}:{ln}:");
+                if vis(&pfx) + 2 < lw {
+                    let r_disp = trunc(rest, lw.saturating_sub(vis(&pfx)));
+                    return format!("{CYAN}{path}{RST}{PLUM_FAINT}:{ln}:{RST}{r_disp}");
+                }
+            }
+        }
+    }
+    format!("{PLUM_MUTED}{}{RST}", trunc(raw, lw))
+}
+
+fn colorize_diff_line(raw_line: &str, max_w: usize) -> String {
+    let clean = sanitize_raw(raw_line);
+    let t = trunc(&clean, max_w);
+    if t.starts_with("+++ ") || t.starts_with("--- ") {
+        format!("{BOLD}{LAVENDER}{t}{RST}")
+    } else if t.starts_with("@@ ") {
+        format!("{BG_DIFF_HUNK}{CYAN}{BOLD}{t}{RST}")
+    } else if t.starts_with('+') {
+        format!("{BG_DIFF_ADD}{GREEN}{t}{RST}")
+    } else if t.starts_with('-') {
+        format!("{BG_DIFF_DEL}{RED}{t}{RST}")
+    } else {
+        format!("{DIM}{t}{RST}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    LspHeader,
+    LspError,
+    LspWarn,
+    LspMore,
+    CallerHeader,
+    CallerRef,
+}
+
+fn is_post_edit_notice_start(raw: &str) -> bool {
+    raw.starts_with("[lsp diagnostics")
+        || raw.starts_with("[caller impact:")
+        || raw.starts_with("[atom: signature of")
+}
+
+fn classify_lsp_diag_line(trimmed: &str) -> NoticeKind {
+    if trimmed.starts_with('…') || trimmed.starts_with("...") {
+        return NoticeKind::LspMore;
+    }
+    let Some((loc, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return NoticeKind::LspMore;
+    };
+    let Some((ln, col)) = loc.split_once(':') else {
+        return NoticeKind::LspMore;
+    };
+    if ln.is_empty()
+        || col.is_empty()
+        || !ln.bytes().all(|b| b.is_ascii_digit())
+        || !col.bytes().all(|b| b.is_ascii_digit())
+    {
+        return NoticeKind::LspMore;
+    }
+    let sev = rest.trim_start().to_ascii_lowercase();
+    if sev.starts_with("error:") || sev.starts_with("error[") {
+        NoticeKind::LspError
+    } else if sev.starts_with("warning:")
+        || sev.starts_with("warning[")
+        || sev.starts_with("warn:")
+        || sev.starts_with("warn[")
+    {
+        NoticeKind::LspWarn
+    } else {
+        NoticeKind::LspMore
+    }
+}
+
+/// Extract post-edit `[lsp diagnostics ...]`, `[caller impact: ...]`, and `[atom: signature of ...]`
+/// blocks starting strictly at column 0 from tool output. Returns `(notice_lines, error_count)`.
+fn extract_post_edit_notices(clean_out: &str) -> (Vec<(NoticeKind, String)>, usize) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Block {
+        None,
+        Lsp,
+        Caller,
+    }
+    let mut out = Vec::new();
+    let mut errs = 0usize;
+    let mut block = Block::None;
+
+    for raw in clean_out.lines() {
+        let trimmed = raw.trim();
+        if raw.starts_with("[lsp diagnostics") {
+            block = Block::Lsp;
+            out.push((NoticeKind::LspHeader, raw.trim_end().to_string()));
+            continue;
+        }
+        if raw.starts_with("[caller impact:") || raw.starts_with("[atom: signature of") {
+            block = Block::Caller;
+            out.push((NoticeKind::CallerHeader, raw.trim_end().to_string()));
+            continue;
+        }
+        match block {
+            Block::None => {}
+            Block::Lsp => {
+                if trimmed.is_empty()
+                    || raw.starts_with("@@ ")
+                    || raw.starts_with("--- ")
+                    || raw.starts_with("+++ ")
+                {
+                    block = Block::None;
+                } else {
+                    let kind = classify_lsp_diag_line(trimmed);
+                    if kind == NoticeKind::LspError {
+                        errs += 1;
+                    }
+                    out.push((kind, trimmed.to_string()));
+                }
+            }
+            Block::Caller => {
+                if trimmed.is_empty()
+                    || raw.starts_with("@@ ")
+                    || raw.starts_with("--- ")
+                    || raw.starts_with("+++ ")
+                {
+                    block = Block::None;
+                } else {
+                    out.push((NoticeKind::CallerRef, trimmed.to_string()));
+                }
+            }
+        }
+    }
+    (out, errs)
+}
+
+fn style_lsp_diag_line(trimmed: &str, lw: usize, is_warn: bool) -> String {
+    let col = if is_warn { YELLOW } else { RED };
+    let avail = lw.saturating_sub(2);
+    if avail == 0 {
+        return format!("{col}{}{RST}", trunc(trimmed, lw));
+    }
+    if let Some((loc, rest)) = trimmed.split_once(char::is_whitespace) {
+        let rest_t = rest.trim_start();
+        if let Some((tag, msg)) = rest_t.split_once(": ") {
+            let pfx = format!("{loc} {tag}: ");
+            if vis(&pfx) + 2 < avail {
+                let msg_cut = trunc(msg, avail.saturating_sub(vis(&pfx)));
+                let row = format!("  {PLUM_MUTED}{loc}{RST} {col}{BOLD}{tag}:{RST} {col}{msg_cut}{RST}");
+                return if vis(&row) > lw { trunc_styled(&row, lw) } else { row };
+            }
+        }
+    }
+    format!("  {col}{}{RST}", trunc(trimmed, avail))
+}
+
+fn style_caller_ref_line(trimmed: &str, lw: usize) -> String {
+    let avail = lw.saturating_sub(2);
+    if avail == 0 {
+        return format!("{CYAN}{}{RST}", trunc(trimmed, lw));
+    }
+    let bytes = trimmed.as_bytes();
+    let start_scan = if bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' { 2 } else { 0 };
+    if let Some(rel1) = trimmed[start_scan..].find(':') {
+        let c1 = start_scan + rel1;
+        if let Some(rel2) = trimmed[c1 + 1..].find(':') {
+            let c2 = c1 + 1 + rel2;
+            let ln = &trimmed[c1 + 1..c2];
+            if !ln.is_empty() && ln.bytes().all(|b| b.is_ascii_digit()) {
+                let pfx = format!("{}:{ln}:", &trimmed[..c1]);
+                let rest = &trimmed[c2 + 1..];
+                if vis(&pfx) + 2 < avail {
+                    let r_disp = trunc(rest, avail.saturating_sub(vis(&pfx)));
+                    let row = format!("  {CYAN}{pfx}{RST}{r_disp}");
+                    return if vis(&row) > lw { trunc_styled(&row, lw) } else { row };
+                }
+            }
+        }
+    }
+    let row = format!("  {CYAN}{}{RST}", trunc(trimmed, avail));
+    if vis(&row) > lw { trunc_styled(&row, lw) } else { row }
+}
+
+fn render_post_edit_notices(notices: &[(NoticeKind, String)], lw: usize, expand_tools: bool) -> Vec<String> {
+    let cap = if expand_tools { 40 } else { 8 };
+    let mut rows = Vec::with_capacity(notices.len().min(cap) + 1);
+    for (kind, text) in notices.iter().take(cap) {
+        let row = match kind {
+            NoticeKind::LspHeader => format!("{RED}{BOLD}{}{RST}", trunc(text, lw)),
+            NoticeKind::LspError => style_lsp_diag_line(text, lw, false),
+            NoticeKind::LspWarn => style_lsp_diag_line(text, lw, true),
+            NoticeKind::LspMore => format!("  {PLUM_MUTED}{}{RST}", trunc(text, lw.saturating_sub(2))),
+            NoticeKind::CallerHeader => format!("{ORCHID}{BOLD}{}{RST}", trunc(text, lw)),
+            NoticeKind::CallerRef => style_caller_ref_line(text, lw),
+        };
+        rows.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+    }
+    if notices.len() > cap {
+        let rem = notices.len() - cap;
+        let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+        rows.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more notice lines{hint})"), lw)));
+    }
+    rows
+}
+
+/// Extract unified diff lines for an `edit` tool call (both single-edit AND batch `edits: [...]`).
+fn edit_diff_lines(input: &Value, out: &str) -> Vec<String> {
+    let clean_out = sanitize_raw(out);
+    if clean_out.lines().any(|l| l.starts_with("@@ ")) {
+        let mut lines = Vec::new();
+        let mut in_notice = false;
+        for l in clean_out.lines() {
+            let trimmed = l.trim();
+            if is_post_edit_notice_start(l) {
+                in_notice = true;
+                continue;
+            }
+            if in_notice {
+                if trimmed.is_empty() {
+                    in_notice = false;
+                }
+                continue;
+            }
+            if l.starts_with("edited ") {
+                continue;
+            }
+            lines.push(l.to_string());
+        }
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+    // Compute unified diff directly from input (handles both single `old_string`/`new_string` AND batch `edits: [...]`).
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if let (Some(old), Some(new)) = (input["old_string"].as_str(), input["new_string"].as_str()) {
+        pairs.push((old, new));
+    }
+    if let Some(arr) = input["edits"].as_array() {
+        for e in arr {
+            if let (Some(old), Some(new)) = (e["old_string"].as_str(), e["new_string"].as_str()) {
+                pairs.push((old, new));
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    for (idx, (old, new)) in pairs.iter().enumerate() {
+        if pairs.len() > 1 && idx > 0 {
+            lines.push(format!("@@ edit {} @@", idx + 1));
+        }
+        let diff = tools::unified_diff(old, new, 2);
+        if !diff.is_empty() {
+            lines.extend(diff.lines().map(str::to_string));
+        } else if old != new {
+            for l in old.lines() {
+                lines.push(format!("-{l}"));
+            }
+            for l in new.lines() {
+                lines.push(format!("+{l}"));
+            }
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+fn tool_lines(
+    name: &str,
+    input: &Value,
+    start: Instant,
+    dur: Option<Duration>,
+    tail: &str,
+    done: Option<&(bool, String)>,
+    w: usize,
+    expand_tools: bool,
+) -> Vec<String> {
+    tool_lines_ex(name, input, start, dur, None, tail, done, w, expand_tools)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_lines_ex(
+    name: &str,
+    input: &Value,
+    start: Instant,
+    dur: Option<Duration>,
+    done_at: Option<Instant>,
+    tail: &str,
+    done: Option<&(bool, String)>,
+    w: usize,
+    expand_tools: bool,
+) -> Vec<String> {
+    let lw = w.saturating_sub(6).max(1);
+    let mut body: Vec<String> = Vec::new();
+    let mut pill: String = String::new();
+
     match done {
-        None => body.extend(tail.lines().map(|l| format!("{DIM}{}", trunc(l, lw)))),
-        Some((true, _)) if name == "edit" => {
-            for (sign, col, key) in [("-", RED, "old_string"), ("+", GREEN, "new_string")] {
-                let lines: Vec<&str> = input[key].as_str().unwrap_or("").lines().collect();
-                for l in lines.iter().take(6) {
-                    body.push(format!("{col}{sign} {}", trunc(l, lw)));
+        None => {
+            let clean_tail = sanitize_raw(tail);
+            let lines: Vec<&str> = clean_tail.lines().collect();
+            for l in lines.iter().skip(lines.len().saturating_sub(6)) {
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(l, lw)));
+            }
+            if !lines.is_empty() {
+                let pcol = fg_rgb(purple_spectrum(start.elapsed().as_secs_f64() * 0.6));
+                body.push(format!("{pcol}⋯{RST} {PLUM_FAINT}streaming output{RST}"));
+            }
+        }
+        Some((true, out)) if name == "edit" => {
+            let clean_out = sanitize_raw(out);
+            let diff_lines = edit_diff_lines(input, out);
+            let cap = if expand_tools { 80 } else { 14 };
+            let (rows, added, removed, total) = render_diff_card_lines(&diff_lines, lw, cap);
+            body.extend(rows);
+            if added > 0 || removed > 0 {
+                pill = format!("{GREEN}+{added}{RST} {RED}-{removed}{RST}");
+            }
+            if total > cap {
+                let rem = total - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more lines{hint})"), lw)));
+            }
+            let (notices, lsp_errs) = extract_post_edit_notices(&clean_out);
+            if !notices.is_empty() {
+                body.extend(render_post_edit_notices(&notices, lw, expand_tools));
+            }
+            if lsp_errs > 0 {
+                let err_pill = format!("{RED}{BOLD}{lsp_errs} err{RST}");
+                pill = if pill.is_empty() { err_pill } else { format!("{pill} {PLUM_FAINT}·{RST} {err_pill}") };
+            }
+        }
+        Some((true, out)) if name == "patch" => {
+            let clean_out = sanitize_raw(out);
+            if let Some(first) = clean_out
+                .lines()
+                .next()
+                .filter(|l| !l.trim().is_empty() && !is_post_edit_notice_start(l))
+            {
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(first, lw)));
+            }
+            let diff_raw = sanitize_raw(input["diff"].as_str().unwrap_or(""));
+            let diff_lines: Vec<String> = diff_raw.lines().map(str::to_string).collect();
+            let cap = if expand_tools { 80 } else { 14 };
+            let (rows, added, removed, total) = render_diff_card_lines(&diff_lines, lw, cap);
+            body.extend(rows);
+            if added > 0 || removed > 0 {
+                pill = format!("{GREEN}+{added}{RST} {RED}-{removed}{RST}");
+            }
+            if total > cap {
+                let rem = total - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more lines{hint})"), lw)));
+            }
+            let (notices, lsp_errs) = extract_post_edit_notices(&clean_out);
+            if !notices.is_empty() {
+                body.extend(render_post_edit_notices(&notices, lw, expand_tools));
+            }
+            if lsp_errs > 0 {
+                let err_pill = format!("{RED}{BOLD}{lsp_errs} err{RST}");
+                pill = if pill.is_empty() { err_pill } else { format!("{pill} {PLUM_FAINT}·{RST} {err_pill}") };
+            }
+        }
+        Some((true, out)) if name == "write" => {
+            let clean_out = sanitize_raw(out);
+            let content = sanitize_raw(input["content"].as_str().unwrap_or(""));
+            let path = input["path"].as_str().unwrap_or("");
+            let lang = lang_from_path(path);
+            let lines: Vec<&str> = content.lines().collect();
+            let n = lines.len();
+            pill = format!("{GREEN}+{n} line{}{RST}", if n == 1 { "" } else { "s" });
+            let cap = if expand_tools { 60 } else { 6 };
+            let show_gutter = lw >= 18;
+            let code_w = if show_gutter { lw - 7 } else { lw };
+            for (idx, l) in lines.iter().take(cap).enumerate() {
+                let cut = trunc(l, code_w);
+                let hl = highlight_code_line(&cut, lang);
+                if show_gutter {
+                    body.push(format!("{PLUM_FAINT}{:>4} │ {RST}{hl}", idx + 1));
+                } else {
+                    body.push(hl);
                 }
-                if lines.len() > 6 {
-                    body.push(format!("{DIM}  … +{} lines", lines.len() - 6));
-                }
+            }
+            if n > cap {
+                let rem = n - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more lines{hint})"), lw)));
+            }
+            let (notices, lsp_errs) = extract_post_edit_notices(&clean_out);
+            if !notices.is_empty() {
+                body.extend(render_post_edit_notices(&notices, lw, expand_tools));
+            }
+            if lsp_errs > 0 {
+                let err_pill = format!("{RED}{BOLD}{lsp_errs} err{RST}");
+                pill = format!("{pill} {PLUM_FAINT}·{RST} {err_pill}");
             }
         }
         Some((true, out)) if name == "read" => {
-            let n = out.lines().filter(|l| !l.starts_with("[lines ")).count();
-            body.push(format!("{DIM}{}", if out.starts_with('(') { trunc(out, lw) } else { format!("{n} lines") }));
+            let clean_out = sanitize_raw(out);
+            let n = clean_out.lines().filter(|l| !l.starts_with("[lines ")).count();
+            if !clean_out.starts_with('(') {
+                pill = format!("{PLUM_MUTED}{n} line{}{RST}", if n == 1 { "" } else { "s" });
+            }
+            if !expand_tools {
+                let msg = if clean_out.starts_with('(') {
+                    trunc(&clean_out, lw)
+                } else {
+                    trunc(&format!("{n} lines · ctrl+e to view"), lw)
+                };
+                body.push(format!("{PLUM_MUTED}{msg}{RST}"));
+            } else {
+                let lines: Vec<&str> = clean_out.lines().collect();
+                for l in lines.iter().take(80) {
+                    body.push(format!("{DIM}{}{RST}", trunc(l, lw)));
+                }
+                if lines.len() > 80 {
+                    body.push(format!(
+                        "{PLUM_MUTED}{}{RST}",
+                        trunc(&format!("(+{} more lines)", lines.len() - 80), lw)
+                    ));
+                }
+            }
+        }
+        Some((true, _)) if name == "todo" => {
+            if let Some(items) = input["items"].as_array() {
+                let total = items.len();
+                let done_n = items.iter().filter(|it| it["status"].as_str() == Some("done")).count();
+                let pcol = if total > 0 && done_n == total { GREEN } else { PLUM_MUTED };
+                pill = format!("{pcol}{done_n}/{total} done{RST}");
+                let cap = if expand_tools { 50 } else { 10 };
+                for it in items.iter().take(cap) {
+                    let txt = sanitize_raw(it["text"].as_str().unwrap_or(""));
+                    let st = it["status"].as_str().unwrap_or("pending");
+                    let cut = trunc(&txt, lw.saturating_sub(2));
+                    let row = match st {
+                        "done" => format!("{GREEN}✓{RST} {PLUM_MUTED}{cut}{RST}"),
+                        "doing" | "in_progress" => format!("{VIOLET}{BOLD}▸{RST} {LAVENDER}{BOLD}{cut}{RST}"),
+                        _ => format!("{PLUM_FAINT}○{RST} {DIM}{cut}{RST}"),
+                    };
+                    body.push(row);
+                }
+                if total > cap {
+                    body.push(format!("{PLUM_MUTED}(+{} more items){RST}", total - cap));
+                }
+            }
+        }
+        Some((true, out)) if name == "grep" => {
+            let clean_out = sanitize_raw(out);
+            let lines: Vec<&str> = clean_out.lines().filter(|l| !l.is_empty()).collect();
+            let is_empty = lines.is_empty() || clean_out.starts_with('(');
+            if !is_empty {
+                let n = lines.len();
+                pill = format!("{PLUM_MUTED}{n} match{}{RST}", if n == 1 { "" } else { "es" });
+            }
+            let cap = if expand_tools { 80 } else { 6 };
+            for l in lines.iter().take(cap) {
+                body.push(highlight_grep_line(l, lw));
+            }
+            if lines.len() > cap {
+                let rem = lines.len() - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more matches{hint})"), lw)));
+            }
+        }
+        Some((true, out)) if name == "glob" => {
+            let clean_out = sanitize_raw(out);
+            let lines: Vec<&str> = clean_out.lines().filter(|l| !l.is_empty()).collect();
+            if !lines.is_empty() && !clean_out.starts_with('(') {
+                let n = lines.len();
+                pill = format!("{PLUM_MUTED}{n} file{}{RST}", if n == 1 { "" } else { "s" });
+            }
+            let cap = if expand_tools { 80 } else { 6 };
+            for l in lines.iter().take(cap) {
+                body.push(format!("{LAVENDER}{}{RST}", trunc(l, lw)));
+            }
+            if lines.len() > cap {
+                let rem = lines.len() - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more files{hint})"), lw)));
+            }
+        }
+        Some((true, out)) if name == "symbol" => {
+            let clean_out = sanitize_raw(out);
+            let lines: Vec<&str> = clean_out.lines().filter(|l| !l.trim().is_empty()).collect();
+            let is_diag = input["action"].as_str() == Some("diagnostics")
+                || clean_out.trim_start().starts_with("[lsp diagnostics");
+            let mut diag_errs = 0usize;
+            if is_diag {
+                for l in &lines {
+                    if classify_lsp_diag_line(l.trim()) == NoticeKind::LspError {
+                        diag_errs += 1;
+                    }
+                }
+            }
+            if diag_errs > 0 {
+                pill = format!("{RED}{BOLD}{diag_errs} err{RST}");
+            } else if !lines.is_empty() && !clean_out.starts_with('(') {
+                let n = lines.len();
+                pill = format!("{CYAN}{n} line{}{RST}", if n == 1 { "" } else { "s" });
+            }
+            let cap = if expand_tools { 80 } else { 8 };
+            for l in lines.iter().take(cap) {
+                let trimmed = l.trim();
+                let row = if is_diag && l.starts_with("[lsp diagnostics") {
+                    format!("{RED}{BOLD}{}{RST}", trunc(trimmed, lw))
+                } else if l.starts_with("[caller impact:") || l.starts_with("[atom: signature of") {
+                    format!("{ORCHID}{BOLD}{}{RST}", trunc(trimmed, lw))
+                } else if is_diag {
+                    match classify_lsp_diag_line(trimmed) {
+                        NoticeKind::LspError => style_lsp_diag_line(trimmed, lw, false),
+                        NoticeKind::LspWarn => style_lsp_diag_line(trimmed, lw, true),
+                        _ => {
+                            let hl = highlight_grep_line(l, lw);
+                            if hl.contains(CYAN) {
+                                hl
+                            } else if trimmed.starts_with('(') {
+                                format!("{PLUM_MUTED}{}{RST}", trunc(l, lw))
+                            } else {
+                                format!("{LAVENDER}{}{RST}", trunc(l, lw))
+                            }
+                        }
+                    }
+                } else {
+                    let hl = highlight_grep_line(l, lw);
+                    if hl.contains(CYAN) {
+                        hl
+                    } else if trimmed.starts_with('(') {
+                        format!("{PLUM_MUTED}{}{RST}", trunc(l, lw))
+                    } else {
+                        format!("{LAVENDER}{}{RST}", trunc(l, lw))
+                    }
+                };
+                body.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+            }
+            if lines.len() > cap {
+                let rem = lines.len() - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more lines{hint})"), lw)));
+            }
+        }
+        Some((true, out)) if name == "memory" => {
+            let clean_out = sanitize_raw(out);
+            let lines: Vec<&str> = clean_out.lines().filter(|l| !l.trim().is_empty()).collect();
+            let note_count = lines
+                .iter()
+                .filter(|l| {
+                    let t = l.trim();
+                    t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• ")
+                })
+                .count();
+            if note_count > 0 {
+                pill = format!("{ORCHID}{note_count} note{}{RST}", if note_count == 1 { "" } else { "s" });
+            }
+            let cap = if expand_tools { 60 } else { 6 };
+            for l in lines.iter().take(cap) {
+                let trimmed = l.trim();
+                let row = if let Some(rest) = trimmed
+                    .strip_prefix("- ")
+                    .or_else(|| trimmed.strip_prefix("* "))
+                    .or_else(|| trimmed.strip_prefix("• "))
+                {
+                    format!("{ORCHID}✦{RST} {LAVENDER}{}{RST}", trunc(rest, lw.saturating_sub(2)))
+                } else if trimmed.starts_with('(') {
+                    format!("{PLUM_MUTED}{}{RST}", trunc(trimmed, lw))
+                } else {
+                    format!("{LAVENDER}{}{RST}", trunc(trimmed, lw))
+                };
+                body.push(if vis(&row) > lw { trunc_styled(&row, lw) } else { row });
+            }
+            if lines.len() > cap {
+                let rem = lines.len() - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more notes{hint})"), lw)));
+            }
         }
         Some((ok, out)) => {
-            let col = if *ok { DIM } else { RED };
-            let lines: Vec<&str> = out.lines().collect();
-            for l in lines.iter().take(4) {
-                body.push(format!("{col}{}", trunc(l, lw)));
+            if !*ok {
+                pill = format!("{RED}✗ error{RST}");
             }
-            if lines.len() > 4 {
-                body.push(format!("{DIM}… +{} lines", lines.len() - 4));
+            let clean_out = sanitize_raw(out);
+            let col = if *ok { DIM } else { RED };
+            let lines: Vec<&str> = clean_out.lines().collect();
+            let cap = if expand_tools { 80 } else if *ok { 5 } else { 10 };
+            for l in lines.iter().take(cap) {
+                body.push(format!("{col}{}{RST}", trunc(l, lw)));
+            }
+            if lines.len() > cap {
+                let rem = lines.len() - cap;
+                let hint = if expand_tools { "" } else { " · ctrl+e to expand" };
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(&format!("(+{rem} more lines{hint})"), lw)));
             }
         }
     }
-    let mut v = vec![head];
+
+    // Build header with semantic icon, shimmering title while running, 350ms completion glow, inline pill & duration.
+    let (icon, icon_col) = tool_badge(name);
+    let flash = done_at.is_some_and(|t| t.elapsed() < TOOL_FLASH_DURATION);
+    let mut title_chars: Vec<char> = name.chars().collect();
+    if let Some(c) = title_chars.first_mut() {
+        *c = c.to_ascii_uppercase();
+    }
+    let title_full: String = title_chars.into_iter().collect();
+    let title = trunc(&title_full, w.saturating_sub(12).max(4));
+
+    let dur_str = match done {
+        None => format!("{}s", start.elapsed().as_secs()),
+        Some(_) => dur.map(fmt_dur).unwrap_or_default(),
+    };
+    let meta = match (pill.is_empty(), dur_str.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("  {pill}"),
+        (true, false) => format!("  {PLUM_FAINT}{dur_str}{RST}"),
+        (false, false) => format!("  {pill} {PLUM_FAINT}· {dur_str}{RST}"),
+    };
+    let meta_w = vis(&meta);
+    let icon_w = vis(icon);
+    let prefix_w = 2 + icon_w + 1 + vis(&title) + 2; // "<st> <icon> <title>()"
+    let sum = {
+        let s = tools::summary(name, input);
+        if !s.is_empty() {
+            s
+        } else if name == "symbol" {
+            let act = input["action"].as_str().unwrap_or("");
+            let target = input["query"]
+                .as_str()
+                .or_else(|| input["symbol"].as_str())
+                .or_else(|| input["path"].as_str())
+                .unwrap_or("");
+            format!("{act} {target}").trim().to_string()
+        } else if name == "memory" {
+            let act = input["action"].as_str().unwrap_or("");
+            let target = input["key"]
+                .as_str()
+                .or_else(|| input["topic"].as_str())
+                .or_else(|| input["note"].as_str())
+                .or_else(|| input["content"].as_str())
+                .unwrap_or("");
+            format!("{act} {target}").trim().to_string()
+        } else {
+            s
+        }
+    };
+    let arg_raw = sanitize_raw(&sum);
+    let arg_budget = w.saturating_sub(prefix_w + meta_w);
+    let arg = trunc(&arg_raw, arg_budget);
+
+    let head = match done {
+        None => {
+            let ms = start.elapsed().as_millis();
+            let f = SPIN[(ms / 80) as usize % SPIN.len()];
+            let scol = fg_rgb(purple_spectrum((ms as f64) / 2000.0));
+            let shim_title = shimmer_text(&title, ms, (196, 152, 255), (252, 240, 255));
+            format!("{scol}{f}{RST} {icon_col}{icon}{RST} {BOLD}{shim_title}{PLUM_MUTED}({arg}){RST}{meta}")
+        }
+        Some((ok, _)) => {
+            let (st_glyph, st_col) = if *ok {
+                if flash { ("✓", LAVENDER) } else { ("✓", GREEN) }
+            } else {
+                ("✗", RED)
+            };
+            let badge_col = if flash { LAVENDER } else { icon_col };
+            let title_col = if flash { ORCHID } else { LAVENDER };
+            format!(
+                "{st_col}{BOLD}{st_glyph}{RST} {badge_col}{icon}{RST} {BOLD}{title_col}{title}{RST}{PLUM_MUTED}({arg}){RST}{meta}"
+            )
+        }
+    };
+    let head = if vis(&head) > w { trunc_styled(&head, w) } else { head };
+
+    let mut v = Vec::with_capacity(body.len() + 1);
+    v.push(head);
+    let last_idx = body.len().saturating_sub(1);
     for (i, b) in body.into_iter().enumerate() {
-        v.push(format!("{DIM}{}{RST}{b}{RST}", if i == 0 { "  ⎿  " } else { "     " }));
+        let conn = if i == last_idx { "  ╰─ " } else { "  │  " };
+        let row = format!("{PLUM_FAINT}{conn}{RST}{b}{RST}");
+        v.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
     }
     v
 }
 
-fn width() -> usize {
-    terminal::size().map_or(80, |(w, _)| w as usize).max(20)
+// ---- Rich Markdown & Lightweight Built-In Syntax Highlighting ----
+
+fn parse_fence_open(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = trimmed[count * first.len_utf8()..].trim();
+    // CommonMark: backtick info strings cannot contain backticks.
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, count, rest))
+}
+
+fn is_hr(trimmed: &str) -> bool {
+    let mut ch: Option<char> = None;
+    let mut count = 0usize;
+    for c in trimmed.chars() {
+        if c == ' ' || c == '\t' {
+            continue;
+        }
+        if matches!(c, '-' | '*' | '_') {
+            if let Some(prev) = ch {
+                if prev != c {
+                    return false;
+                }
+            } else {
+                ch = Some(c);
+            }
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+fn split_table_cells(line: &str) -> Vec<&str> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    t.split('|').map(str::trim).collect()
+}
+
+fn parse_table_sep(line: &str) -> Option<Vec<Align>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_table_cells(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for c in cells {
+        if c.is_empty() {
+            return None;
+        }
+        let left = c.starts_with(':');
+        let right = c.ends_with(':');
+        let mid = c.trim_start_matches(':').trim_end_matches(':');
+        if mid.is_empty() || !mid.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => Align::Center,
+            (false, true) => Align::Right,
+            _ => Align::Left,
+        });
+    }
+    Some(aligns)
+}
+
+fn align_cell(styled: &str, col_w: usize, align: Align) -> String {
+    let vw = vis(styled);
+    if vw >= col_w {
+        return trunc_styled(styled, col_w);
+    }
+    let pad = col_w - vw;
+    match align {
+        Align::Left => format!("{styled}{}", " ".repeat(pad)),
+        Align::Right => format!("{}{styled}", " ".repeat(pad)),
+        Align::Center => {
+            let l = pad / 2;
+            let r = pad - l;
+            format!("{}{styled}{}", " ".repeat(l), " ".repeat(r))
+        }
+    }
+}
+
+/// Truncate an already-ANSI-styled string cleanly to `max_w` display columns, closing with `RST`.
+fn trunc_styled(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    if vis(s) <= max_w {
+        return s.to_string();
+    }
+    if max_w == 1 {
+        return format!("…{RST}");
+    }
+    let mut out = String::new();
+    let mut n = 0usize;
+    let mut in_osc8 = false;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            let end = ansi_seq_len(bytes, i);
+            let seq = &s[i..i + end];
+            if seq.starts_with("\x1b]8;") {
+                let inner = seq
+                    .strip_prefix("\x1b]8;")
+                    .unwrap_or("")
+                    .trim_end_matches('\x07')
+                    .trim_end_matches("\x1b\\");
+                let url = inner.split_once(';').map_or("", |(_, u)| u);
+                in_osc8 = !url.is_empty();
+            }
+            out.push_str(seq);
+            i += end;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        let w = cw(ch);
+        if n + w + 1 > max_w {
+            break;
+        }
+        out.push(ch);
+        n += w;
+        i += ch.len_utf8();
+    }
+    out.push('…');
+    if in_osc8 {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
+    out.push_str(RST);
+    out
+}
+
+fn render_table(rows: &[Vec<&str>], aligns: &[Align], tw: usize) -> Vec<String> {
+    let ncols = aligns.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if ncols == 0 {
+        return vec![];
+    }
+    let styled_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            (0..ncols)
+                .map(|c| md_inline(r.get(c).copied().unwrap_or("")))
+                .collect()
+        })
+        .collect();
+    let mut widths: Vec<usize> = vec![3; ncols];
+    for r in &styled_rows {
+        for (c, cell) in r.iter().enumerate() {
+            widths[c] = widths[c].max(vis(cell));
+        }
+    }
+    // Fit table cleanly within `tw`: `│ ` + cells + ` │ ` separators + ` │` = 3*ncols + 1 overhead.
+    let overhead = 3 * ncols + 1;
+    let avail = tw.saturating_sub(overhead);
+    if avail >= ncols {
+        while widths.iter().sum::<usize>() > avail {
+            if let Some((idx, _)) = widths.iter().enumerate().max_by_key(|&(_, &w)| w) {
+                if widths[idx] <= 3 {
+                    break;
+                }
+                widths[idx] -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let hbar = |l: char, m: char, r: char| -> String {
+        let segs: Vec<String> = widths.iter().map(|&w| "─".repeat(w + 2)).collect();
+        let s = format!("{PLUM_MUTED}{l}{}{r}{RST}", segs.join(&m.to_string()));
+        if vis(&s) > tw { trunc_styled(&s, tw) } else { s }
+    };
+    let mut out = Vec::with_capacity(styled_rows.len() + 3);
+    out.push(hbar('┌', '┬', '┐'));
+    for (ri, r) in styled_rows.iter().enumerate() {
+        let mut line = format!("{PLUM_MUTED}│{RST}");
+        for (ci, cell) in r.iter().enumerate() {
+            let al = aligns.get(ci).copied().unwrap_or(Align::Left);
+            let aligned = align_cell(cell, widths[ci], al);
+            if ri == 0 {
+                line.push_str(&format!(" {BOLD}{LAVENDER}{aligned}{RST} {PLUM_MUTED}│{RST}"));
+            } else {
+                line.push_str(&format!(" {aligned}{RST} {PLUM_MUTED}│{RST}"));
+            }
+        }
+        out.push(if vis(&line) > tw { trunc_styled(&line, tw) } else { line });
+        if ri == 0 {
+            out.push(hbar('├', '┼', '┤'));
+        }
+    }
+    out.push(hbar('└', '┴', '┘'));
+    out
+}
+
+/// Block-level rich Markdown renderer: tables, syntax-highlighted fenced code blocks,
+/// heading hierarchy, blockquotes, horizontal rules, task lists, ordered/unordered lists, and inline styles.
+fn render_md(text: &str, tw: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    render_md_lines(&lines, tw)
+}
+
+fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
+    let tw = tw.max(1);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut fence: Option<(char, usize, String)> = None;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+
+        // Inside fenced code block.
+        if let Some((fc, fl, ref lang)) = fence {
+            let run = trimmed.chars().take_while(|&c| c == fc).count();
+            if run >= fl && trimmed[run * fc.len_utf8()..].trim().is_empty() {
+                out.push(format!("{PLUM_MUTED}╰───{RST}"));
+                fence = None;
+            } else {
+                let code_w = tw.saturating_sub(2).max(1);
+                let hl = highlight_code_line(line, lang);
+                for r in wrap(&hl, code_w) {
+                    out.push(format!("{PLUM_FAINT}│{RST} {r}"));
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Opening code fence (```, ````, ~~~).
+        if let Some((fc, fl, info)) = parse_fence_open(trimmed) {
+            let lang = info.split_whitespace().next().unwrap_or("").to_string();
+            if lang.is_empty() {
+                out.push(format!("{PLUM_MUTED}╭───{RST}"));
+            } else {
+                let lbl = trunc(&lang, tw.saturating_sub(4));
+                let rem = tw.saturating_sub(4 + vis(&lbl)).min(16);
+                let tail_rule = if rem >= 2 {
+                    format!(" {PLUM_FAINT}{}{RST}", "─".repeat(rem - 1))
+                } else {
+                    String::new()
+                };
+                out.push(format!("{PLUM_MUTED}╭─{RST} {CYAN}{BOLD}{lbl}{RST}{tail_rule}"));
+            }
+            fence = Some((fc, fl, lang));
+            i += 1;
+            continue;
+        }
+
+        // Markdown table (header + separator row + body rows).
+        if line.contains('|') && i + 1 < lines.len() {
+            if let Some(aligns) = parse_table_sep(lines[i + 1]) {
+                let mut trows: Vec<Vec<&str>> = vec![split_table_cells(line)];
+                i += 2;
+                while i < lines.len() {
+                    let rl = lines[i];
+                    if rl.trim().is_empty() || !rl.contains('|') || parse_fence_open(rl.trim_start()).is_some() {
+                        break;
+                    }
+                    trows.push(split_table_cells(rl));
+                    i += 1;
+                }
+                out.extend(render_table(&trows, &aligns, tw));
+                continue;
+            }
+        }
+
+        // Horizontal rule.
+        if is_hr(trimmed) {
+            let w_hr = tw.min(48).max(4);
+            out.push(gradient_rule(w_hr, 0.0, false));
+            i += 1;
+            continue;
+        }
+
+        // Heading hierarchy with inline markdown support.
+        if let Some((level, rest)) = parse_heading(trimmed) {
+            let styled = match level {
+                1 => format!("{BOLD}{UNDER}{ACCENT}{}{RST}", md_inline_with_base(rest, &format!("{BOLD}{UNDER}{ACCENT}"))),
+                2 => format!("{BOLD}{CYAN}{}{RST}", md_inline_with_base(rest, &format!("{BOLD}{CYAN}"))),
+                _ => format!("{BOLD}{ORCHID}{}{RST}", md_inline_with_base(rest, &format!("{BOLD}{ORCHID}"))),
+            };
+            out.extend(wrap(&styled, tw));
+            i += 1;
+            continue;
+        }
+
+        // Blockquotes.
+        if let Some(q) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
+            let styled = format!("{PLUM_MUTED}{}{RST}", md_inline_with_base(q, PLUM_MUTED));
+            for r in wrap(&styled, tw.saturating_sub(2).max(1)) {
+                out.push(format!("{ACCENT}│{RST} {r}"));
+            }
+            i += 1;
+            continue;
+        }
+
+        // Normal paragraph / list line.
+        let rendered = md_list_or_para(line);
+        out.extend(wrap(&rendered, tw));
+        i += 1;
+    }
+
+    out
+}
+
+fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.starts_with(' ') {
+            return Some((hashes, rest.trim_start()));
+        }
+    }
+    None
+}
+
+fn parse_ordered_list(trimmed: &str) -> Option<(&str, &str)> {
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 4 {
+        return None;
+    }
+    let after = &trimmed[digits..];
+    let rest = after.strip_prefix(". ")?;
+    Some((&trimmed[..digits], rest))
+}
+
+fn md_list_or_para(line: &str) -> String {
+    let t = line.trim_start();
+    let indent = &line[..line.len() - t.len()];
+    if let Some(rest) = t.strip_prefix("- [x] ").or_else(|| t.strip_prefix("- [X] ")).or_else(|| t.strip_prefix("* [x] ")).or_else(|| t.strip_prefix("* [X] ")) {
+        return format!("{indent}{GREEN}✓{RST} {}", md_inline(rest));
+    }
+    if let Some(rest) = t.strip_prefix("- [ ] ").or_else(|| t.strip_prefix("* [ ] ")) {
+        return format!("{indent}{PLUM_MUTED}○{RST} {}", md_inline(rest));
+    }
+    if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+        return format!("{indent}• {}", md_inline(rest));
+    }
+    if let Some((num, rest)) = parse_ordered_list(t) {
+        return format!("{indent}{ACCENT}{num}.{RST} {}", md_inline(rest));
+    }
+    format!("{indent}{}", md_inline(t))
+}
+
+/// Line-based markdown helper (preserved for direct line rendering and unit tests).
+#[allow(dead_code)]
+fn md(line: &str, code: &mut bool) -> String {
+    let t = line.trim_start();
+    if parse_fence_open(t).is_some() {
+        *code = !*code;
+        return format!("{DIM}{line}{RST}");
+    }
+    if *code {
+        return line.to_string();
+    }
+    if is_hr(t) {
+        return format!("{DIM}────────────{RST}");
+    }
+    if let Some((level, rest)) = parse_heading(t) {
+        return match level {
+            1 => format!("{BOLD}{UNDER}{ACCENT}{}{RST}", md_inline_with_base(rest, &format!("{BOLD}{UNDER}{ACCENT}"))),
+            _ => format!("{BOLD}{}{RST}", md_inline_with_base(rest, BOLD)),
+        };
+    }
+    if let Some(q) = t.strip_prefix("> ").or_else(|| (t == ">").then_some("")) {
+        return format!("{ACCENT}│{RST} {DIM}{}{RST}", md_inline_with_base(q, DIM));
+    }
+    md_list_or_para(line)
+}
+
+fn md_inline(s: &str) -> String {
+    md_inline_with_base(s, "")
+}
+
+/// Parse inline markdown: `` `code` ``, `[label](url)` (OSC 8), `***bold italic***`,
+/// `**bold**`, `*italic*`, and `~~strikethrough~~`.
+fn md_inline_with_base(s: &str, base: &str) -> String {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut o = String::with_capacity(n + 16);
+    let mut i = 0usize;
+
+    while i < n {
+        // Inline code `...`
+        if bytes[i] == b'`' {
+            if let Some(rel) = s[i + 1..].find('`') {
+                let code_txt = &s[i + 1..i + 1 + rel];
+                o.push_str("\x1b[36m");
+                o.push_str(code_txt);
+                o.push_str("\x1b[39m");
+                if !base.is_empty() {
+                    o.push_str(base);
+                }
+                i += rel + 2;
+                continue;
+            }
+        }
+
+        // Markdown link [label](url)
+        if bytes[i] == b'[' {
+            if let Some((label, url, total_len)) = parse_md_link(&s[i..]) {
+                o.push_str(&format!("\x1b]8;;{url}\x1b\\{UNDER}{CYAN}{label}\x1b[24m\x1b[39m\x1b]8;;\x1b\\"));
+                if !base.is_empty() {
+                    o.push_str(base);
+                }
+                i += total_len;
+                continue;
+            }
+        }
+
+        // Bold + Italic ***...***
+        if s[i..].starts_with("***") {
+            if let Some(rel) = s[i + 3..].find("***").filter(|&r| r > 0) {
+                let inner = &s[i + 3..i + 3 + rel];
+                o.push_str("\x1b[1m\x1b[3m");
+                o.push_str(&md_inline_with_base(inner, "\x1b[1m\x1b[3m"));
+                o.push_str("\x1b[23m\x1b[22m");
+                if !base.is_empty() {
+                    o.push_str(base);
+                }
+                i += rel + 6;
+                continue;
+            }
+        }
+
+        // Bold **...**
+        if s[i..].starts_with("**") {
+            if let Some(rel) = s[i + 2..].find("**").filter(|&r| r > 0) {
+                let inner = &s[i + 2..i + 2 + rel];
+                o.push_str("\x1b[1m");
+                o.push_str(&md_inline_with_base(inner, "\x1b[1m"));
+                o.push_str("\x1b[22m");
+                if !base.is_empty() {
+                    o.push_str(base);
+                }
+                i += rel + 4;
+                continue;
+            }
+        }
+
+        // Strikethrough ~~...~~
+        if s[i..].starts_with("~~") {
+            if let Some(rel) = s[i + 2..].find("~~").filter(|&r| r > 0) {
+                let inner = &s[i + 2..i + 2 + rel];
+                o.push_str(STRIKE);
+                o.push_str(&md_inline_with_base(inner, STRIKE));
+                o.push_str("\x1b[29m");
+                if !base.is_empty() {
+                    o.push_str(base);
+                }
+                i += rel + 4;
+                continue;
+            }
+        }
+
+        // Italic *...* (must not immediately follow/precede whitespace, and not start of **).
+        if bytes[i] == b'*' && !s[i..].starts_with("**") {
+            if let Some(next_ch) = s[i + 1..].chars().next().filter(|c| !c.is_whitespace()) {
+                let _ = next_ch;
+                if let Some(rel) = find_closing_single_star(&s[i + 1..]) {
+                    let inner = &s[i + 1..i + 1 + rel];
+                    o.push_str(ITALIC);
+                    o.push_str(&md_inline_with_base(inner, ITALIC));
+                    o.push_str("\x1b[23m");
+                    if !base.is_empty() {
+                        o.push_str(base);
+                    }
+                    i += rel + 2;
+                    continue;
+                }
+            }
+        }
+
+        let ch = s[i..].chars().next().unwrap();
+        o.push(ch);
+        i += ch.len_utf8();
+    }
+    o
+}
+
+fn find_closing_single_star(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'`' {
+            if let Some(rel) = s[i + 1..].find('`') {
+                i += rel + 2;
+                continue;
+            }
+        }
+        if b[i] == b'*' {
+            if i + 1 < b.len() && b[i + 1] == b'*' {
+                i += 2;
+                continue;
+            }
+            if i > 0 && !b[i - 1].is_ascii_whitespace() {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_md_link(s: &str) -> Option<(&str, &str, usize)> {
+    let rest = s.strip_prefix('[')?;
+    let close_b = rest.find(']')?;
+    let label = &rest[..close_b];
+    if label.is_empty() || label.contains('[') || label.contains('\n') {
+        return None;
+    }
+    let after_b = rest.get(close_b + 1..)?;
+    let url_rest = after_b.strip_prefix('(')?;
+    let close_p = url_rest.find(')')?;
+    let url = &url_rest[..close_p];
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some((label, url, 1 + close_b + 1 + 1 + close_p + 1))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Rust,
+    Python,
+    JsTs,
+    Go,
+    Cpp,
+    Shell,
+    Json,
+    TomlYaml,
+    Sql,
+    Diff,
+    Plain,
+}
+
+fn normalize_lang(tag: &str) -> Lang {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Lang::Rust,
+        "python" | "py" => Lang::Python,
+        "js" | "javascript" | "ts" | "typescript" | "tsx" | "jsx" | "mjs" | "cjs" => Lang::JsTs,
+        "go" | "golang" => Lang::Go,
+        "c" | "cpp" | "c++" | "cc" | "cxx" | "h" | "hpp" | "hh" => Lang::Cpp,
+        "sh" | "bash" | "zsh" | "shell" | "fish" => Lang::Shell,
+        "json" | "jsonc" => Lang::Json,
+        "toml" | "yaml" | "yml" => Lang::TomlYaml,
+        "sql" => Lang::Sql,
+        "diff" | "patch" => Lang::Diff,
+        _ => Lang::Plain,
+    }
+}
+
+fn lang_from_path(path: &str) -> &str {
+    path.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+fn is_keyword(lang: Lang, word: &str) -> bool {
+    match lang {
+        Lang::Rust => matches!(
+            word,
+            "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "for" | "in" | "while" | "loop"
+                | "if" | "else" | "match" | "return" | "use" | "mod" | "crate" | "where" | "async" | "await" | "move"
+                | "ref" | "type" | "const" | "static" | "unsafe" | "extern" | "as" | "break" | "continue" | "dyn"
+        ),
+        Lang::Python => matches!(
+            word,
+            "def" | "class" | "import" | "from" | "as" | "if" | "elif" | "else" | "for" | "in" | "while" | "return"
+                | "yield" | "with" | "try" | "except" | "finally" | "raise" | "pass" | "break" | "continue" | "and"
+                | "or" | "not" | "is" | "lambda" | "async" | "await" | "global" | "nonlocal" | "assert" | "del" | "match" | "case"
+        ),
+        Lang::JsTs => matches!(
+            word,
+            "function" | "const" | "let" | "var" | "return" | "if" | "else" | "for" | "of" | "in" | "while" | "do"
+                | "switch" | "case" | "default" | "break" | "continue" | "class" | "extends" | "implements" | "interface"
+                | "type" | "enum" | "import" | "export" | "from" | "as" | "new" | "async" | "await" | "try" | "catch"
+                | "finally" | "throw" | "typeof" | "instanceof" | "readonly" | "public" | "private" | "protected"
+        ),
+        Lang::Go => matches!(
+            word,
+            "func" | "package" | "import" | "var" | "const" | "type" | "struct" | "interface" | "map" | "chan"
+                | "if" | "else" | "for" | "range" | "switch" | "case" | "default" | "select" | "return" | "go"
+                | "defer" | "break" | "continue" | "fallthrough" | "goto"
+        ),
+        Lang::Cpp => matches!(
+            word,
+            "int" | "long" | "short" | "unsigned" | "signed" | "char" | "float" | "double" | "void" | "bool"
+                | "auto" | "const" | "static" | "extern" | "struct" | "class" | "enum" | "union" | "typedef"
+                | "using" | "namespace" | "template" | "typename" | "virtual" | "override" | "final" | "public"
+                | "private" | "protected" | "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "default"
+                | "return" | "break" | "continue" | "new" | "delete" | "sizeof" | "nullptr" | "constexpr" | "inline"
+        ),
+        Lang::Shell => matches!(
+            word,
+            "if" | "then" | "else" | "elif" | "fi" | "for" | "in" | "do" | "done" | "while" | "until" | "case"
+                | "esac" | "function" | "return" | "exit" | "local" | "export" | "readonly" | "unset" | "set"
+                | "shift" | "echo" | "printf" | "cd" | "test"
+        ),
+        Lang::Sql => {
+            let up = word.to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "SELECT" | "FROM" | "WHERE" | "INSERT" | "INTO" | "VALUES" | "UPDATE" | "SET" | "DELETE" | "CREATE"
+                    | "TABLE" | "INDEX" | "DROP" | "ALTER" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "OUTER" | "ON"
+                    | "AS" | "AND" | "OR" | "NOT" | "IN" | "IS" | "GROUP" | "BY" | "ORDER" | "HAVING" | "LIMIT"
+                    | "OFFSET" | "DISTINCT" | "UNION" | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" | "PRIMARY" | "KEY"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_const_word(word: &str) -> bool {
+    matches!(
+        word,
+        "true" | "false" | "null" | "nil" | "None" | "True" | "False" | "Some" | "Ok" | "Err" | "Self" | "self"
+            | "this" | "super" | "NaN" | "Infinity" | "undefined" | "NULL" | "TRUE" | "FALSE"
+    )
+}
+
+fn is_type_word(lang: Lang, word: &str) -> bool {
+    if matches!(
+        word,
+        "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128"
+            | "f32" | "f64" | "bool" | "str" | "char" | "size_t" | "uint8_t" | "uint32_t" | "uint64_t"
+            | "int32_t" | "int64_t" | "string" | "number" | "boolean" | "any" | "unknown" | "never" | "error"
+    ) {
+        return true;
+    }
+    if matches!(lang, Lang::Rust | Lang::Python | Lang::JsTs | Lang::Go | Lang::Cpp) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            if first.is_ascii_uppercase() && chars.any(|c| c.is_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fast zero-dependency single-line syntax highlighter for fenced code blocks & file previews.
+fn highlight_code_line(line: &str, lang_tag: &str) -> String {
+    let lang = normalize_lang(lang_tag);
+    if lang == Lang::Plain {
+        return line.to_string();
+    }
+    if lang == Lang::Diff {
+        return colorize_diff_line(line, usize::MAX / 2);
+    }
+
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+
+    if lang == Lang::Json {
+        return highlight_json_line(line);
+    }
+    if lang == Lang::TomlYaml {
+        return highlight_toml_yaml_line(line);
+    }
+
+    // Rust attribute / C preprocessor / Python decorator full-line/leading token check.
+    let trimmed = line.trim_start();
+    let indent_len = n - trimmed.len();
+    if (lang == Lang::Rust && (trimmed.starts_with("#[") || trimmed.starts_with("#![")))
+        || (lang == Lang::Cpp && trimmed.starts_with('#'))
+        || (lang == Lang::Python && trimmed.starts_with('@'))
+    {
+        return format!("{}{CYAN}{trimmed}{RST}", &line[..indent_len]);
+    }
+
+    let mut out = String::with_capacity(n + 32);
+    let mut i = 0usize;
+    while i < n {
+        // Line comments.
+        let is_comment = match lang {
+            Lang::Rust | Lang::JsTs | Lang::Go | Lang::Cpp => line[i..].starts_with("//"),
+            Lang::Python | Lang::Shell => bytes[i] == b'#',
+            Lang::Sql => line[i..].starts_with("--"),
+            _ => false,
+        };
+        if is_comment {
+            out.push_str(PLUM_MUTED);
+            out.push_str(ITALIC);
+            out.push_str(&line[i..]);
+            out.push_str(RST);
+            break;
+        }
+        // Inline block comment /* ... */
+        if matches!(lang, Lang::Rust | Lang::JsTs | Lang::Go | Lang::Cpp | Lang::Sql) && line[i..].starts_with("/*") {
+            let end = line[i + 2..].find("*/").map_or(n, |r| i + 2 + r + 2);
+            out.push_str(PLUM_MUTED);
+            out.push_str(ITALIC);
+            out.push_str(&line[i..end]);
+            out.push_str(RST);
+            i = end;
+            continue;
+        }
+
+        // String literals.
+        let b = bytes[i];
+        if b == b'"' || (b == b'`' && matches!(lang, Lang::JsTs | Lang::Go | Lang::Shell)) {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(GREEN);
+            out.push_str(&line[start..i]);
+            out.push_str(RST);
+            continue;
+        }
+        if b == b'\'' {
+            // Rust lifetime `'a` / `'static` vs char/string literal.
+            if lang == Lang::Rust {
+                let mut j = i + 1;
+                while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > i + 1 && (j >= n || bytes[j] != b'\'') {
+                    out.push_str(CYAN);
+                    out.push_str(&line[i..j]);
+                    out.push_str(RST);
+                    i = j;
+                    continue;
+                }
+            }
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(GREEN);
+            out.push_str(&line[start..i]);
+            out.push_str(RST);
+            continue;
+        }
+
+        // Shell variable `$FOO` / `${FOO}`
+        if lang == Lang::Shell && b == b'$' {
+            let start = i;
+            i += 1;
+            if i < n && bytes[i] == b'{' {
+                while i < n && bytes[i] != b'}' {
+                    i += 1;
+                }
+                if i < n {
+                    i += 1;
+                }
+            } else {
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            out.push_str(CYAN);
+            out.push_str(&line[start..i]);
+            out.push_str(RST);
+            continue;
+        }
+
+        // Numbers.
+        if b.is_ascii_digit() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
+                i += 1;
+            }
+            out.push_str(YELLOW);
+            out.push_str(&line[start..i]);
+            out.push_str(RST);
+            continue;
+        }
+
+        // Identifiers / keywords / macros / types / constants.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if lang == Lang::Rust && i < n && bytes[i] == b'!' {
+                i += 1;
+                out.push_str(CYAN);
+                out.push_str(&line[start..i]);
+                out.push_str(RST);
+            } else if is_keyword(lang, word) {
+                out.push_str(MAGENTA);
+                out.push_str(word);
+                out.push_str(RST);
+            } else if is_const_word(word) {
+                out.push_str(YELLOW);
+                out.push_str(word);
+                out.push_str(RST);
+            } else if is_type_word(lang, word) {
+                out.push_str(CYAN);
+                out.push_str(word);
+                out.push_str(RST);
+            } else {
+                out.push_str(word);
+            }
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn highlight_json_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 24);
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let after = line[i..].trim_start();
+            let col = if after.starts_with(':') { CYAN } else { GREEN };
+            out.push_str(col);
+            out.push_str(&line[start..i]);
+            out.push_str(RST);
+        } else if bytes[i].is_ascii_digit() || (bytes[i] == b'-' && i + 1 < n && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'+' | b'-')) {
+                i += 1;
+            }
+            out.push_str(YELLOW);
+            out.push_str(&line[start..i]);
+            out.push_str(RST);
+        } else if line[i..].starts_with("true") || line[i..].starts_with("null") {
+            out.push_str(MAGENTA);
+            out.push_str(&line[i..i + 4]);
+            out.push_str(RST);
+            i += 4;
+        } else if line[i..].starts_with("false") {
+            out.push_str(MAGENTA);
+            out.push_str("false");
+            out.push_str(RST);
+            i += 5;
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn highlight_toml_yaml_line(line: &str) -> String {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    if trimmed.starts_with('#') {
+        return format!("{indent}{PLUM_MUTED}{ITALIC}{trimmed}{RST}");
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return format!("{indent}{BOLD}{CYAN}{trimmed}{RST}");
+    }
+    // Split key before `=` or `:` (when not inside quotes).
+    let sep = trimmed.find('=').or_else(|| {
+        trimmed.find(':').filter(|&p| trimmed[p + 1..].is_empty() || trimmed[p + 1..].starts_with(' '))
+    });
+    if let Some(p) = sep {
+        let key = &trimmed[..p];
+        let sep_ch = &trimmed[p..p + 1];
+        let val = &trimmed[p + 1..];
+        let hl_val = highlight_toml_val(val);
+        return format!("{indent}{CYAN}{key}{RST}{sep_ch}{hl_val}");
+    }
+    line.to_string()
+}
+
+fn highlight_toml_val(val: &str) -> String {
+    let bytes = val.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 16);
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == b'#' {
+            out.push_str(PLUM_MUTED);
+            out.push_str(ITALIC);
+            out.push_str(&val[i..]);
+            out.push_str(RST);
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && q == b'"' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(GREEN);
+            out.push_str(&val[start..i]);
+            out.push_str(RST);
+            continue;
+        }
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_')) {
+                i += 1;
+            }
+            out.push_str(YELLOW);
+            out.push_str(&val[start..i]);
+            out.push_str(RST);
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let w = &val[start..i];
+            if matches!(w, "true" | "false" | "null" | "yes" | "no") {
+                out.push_str(YELLOW);
+                out.push_str(w);
+                out.push_str(RST);
+            } else {
+                out.push_str(w);
+            }
+            continue;
+        }
+        let ch = val[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+// ---- Sanitization, ANSI Parsing, Width, Wrapping & Fuzzy Matching ----
+
+/// Length in bytes of an ANSI escape sequence starting at `bytes[start] == 0x1b`.
+fn ansi_seq_len(bytes: &[u8], start: usize) -> usize {
+    let n = bytes.len();
+    if start + 1 >= n {
+        return 1;
+    }
+    match bytes[start + 1] {
+        // CSI: ESC [ params intermediates final(0x40..=0x7e)
+        b'[' => {
+            let mut i = start + 2;
+            while i < n {
+                let b = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+            }
+            i - start
+        }
+        // OSC / DCS / APC / PM / SOS: terminated by BEL (0x07) or ST (ESC \)
+        b']' | b'P' | b'_' | b'^' | b'X' => {
+            let mut i = start + 2;
+            while i < n {
+                if bytes[i] == 0x07 {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == 0x1b && i + 1 < n && bytes[i + 1] == b'\\' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            i - start
+        }
+        // Charset designation: ESC ( X
+        b'(' | b')' | b'*' | b'+' => {
+            if start + 2 < n && bytes[start + 2] < 0x80 {
+                3
+            } else {
+                2
+            }
+        }
+        // Single-char ESC sequence
+        b => {
+            if b < 0x80 {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Strip raw ANSI/OSC escape sequences and dangerous control chars (keeping `\n` and `\t`)
+/// from untrusted text BEFORE Markdown parsing or wrapping.
+fn sanitize_raw(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == 0x1b {
+            i += ansi_seq_len(bytes, i);
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        if ch == '\u{9b}' {
+            // 8-bit CSI
+            i += clen;
+            while i < n {
+                let b = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '\u{9d}' {
+            // 8-bit OSC
+            i += clen;
+            while i < n {
+                let c2 = s[i..].chars().next().unwrap();
+                i += c2.len_utf8();
+                if c2 == '\x07' || c2 == '\u{9c}' {
+                    break;
+                }
+                if c2 == '\x1b' && i < n && bytes[i] == b'\\' {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '\r' {
+            i += 1;
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+        i += clen;
+    }
+    Cow::Owned(out)
+}
+
+/// Sanitize pasted text for the multiline editor: normalize line endings, expand `\t` to 4 spaces, strip escapes.
+fn sanitize_paste(s: &str) -> String {
+    let norm = s.replace("\r\n", "\n").replace('\r', "\n");
+    let clean = sanitize_raw(&norm);
+    clean.replace('\t', "    ")
+}
+
+/// Sanitize pasted text for single-line `reply` mode: strip escapes, newlines, and control chars.
+fn sanitize_reply_paste(s: &str) -> String {
+    let clean = sanitize_raw(s);
+    clean
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' => None,
+            '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Strip all ANSI CSI and OSC sequences (used when `NO_COLOR` / `TERM=dumb`).
+fn strip_ansi(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if bytes[i] == 0x1b {
+            i += ansi_seq_len(bytes, i);
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn k(n: u64) -> String {
@@ -1555,30 +6159,41 @@ fn cw(c: char) -> usize {
     c.width().unwrap_or(0)
 }
 
-/// Display width, ignoring ANSI escape sequences.
+/// Display width, ignoring ANSI CSI and OSC escape sequences.
 fn vis(s: &str) -> usize {
-    let (mut n, mut esc) = (0, false);
-    for c in s.chars() {
-        if esc {
-            esc = !c.is_ascii_alphabetic();
-        } else if c == '\x1b' {
-            esc = true;
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut width = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == 0x1b {
+            i += ansi_seq_len(bytes, i);
         } else {
-            n += cw(c);
+            let ch = s[i..].chars().next().unwrap();
+            width += cw(ch);
+            i += ch.len_utf8();
         }
     }
-    n
+    width
 }
 
 /// First line of plain text cut to `w` columns, ending in "…" when shortened.
+/// Returns `""` when `w == 0`.
 fn trunc(s: &str, w: usize) -> String {
-    let s = s.replace('\t', "    ");
-    let s: String = s.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
-    if vis(&s) <= w {
-        return s;
+    if w == 0 {
+        return String::new();
+    }
+    let clean = sanitize_raw(s);
+    let expanded = clean.replace('\t', "    ");
+    let first: String = expanded.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+    if vis(&first) <= w {
+        return first;
+    }
+    if w == 1 {
+        return "…".into();
     }
     let (mut o, mut n) = (String::new(), 0);
-    for c in s.chars() {
+    for c in first.chars() {
         if n + cw(c) + 1 > w {
             break;
         }
@@ -1588,63 +6203,226 @@ fn trunc(s: &str, w: usize) -> String {
     o + "…"
 }
 
-/// Word-wrap a line that may contain ANSI styles; open styles carry over to
-/// the next row and every row ends with a reset.
+#[derive(Clone, Default)]
+struct SgrState {
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    reverse: bool,
+    strike: bool,
+    fg: Option<String>,
+    bg: Option<String>,
+    osc8: Option<String>,
+}
+
+impl SgrState {
+    fn reset_sgr(&mut self) {
+        self.bold = false;
+        self.dim = false;
+        self.italic = false;
+        self.underline = false;
+        self.reverse = false;
+        self.strike = false;
+        self.fg = None;
+        self.bg = None;
+    }
+
+    fn apply(&mut self, seq: &str) {
+        if seq.starts_with("\x1b]8;") {
+            // OSC 8 hyperlink open/close: `\x1b]8;;<url>\x1b\\` or `\x1b]8;;\x07`.
+            let inner = seq
+                .strip_prefix("\x1b]8;")
+                .unwrap_or("")
+                .trim_end_matches('\x07')
+                .trim_end_matches("\x1b\\");
+            let url = inner.split_once(';').map_or("", |(_, u)| u);
+            if url.is_empty() {
+                self.osc8 = None;
+            } else {
+                self.osc8 = Some(seq.to_string());
+            }
+            return;
+        }
+        let Some(body) = seq.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m')) else {
+            return;
+        };
+        if body.is_empty() {
+            self.reset_sgr();
+            return;
+        }
+        let codes: Vec<&str> = body.split(';').collect();
+        let mut i = 0;
+        while i < codes.len() {
+            match codes[i] {
+                "" | "0" => self.reset_sgr(),
+                "1" => self.bold = true,
+                "2" => self.dim = true,
+                "3" => self.italic = true,
+                "4" => self.underline = true,
+                "7" => self.reverse = true,
+                "9" => self.strike = true,
+                "22" => {
+                    self.bold = false;
+                    self.dim = false;
+                }
+                "23" => self.italic = false,
+                "24" => self.underline = false,
+                "27" => self.reverse = false,
+                "29" => self.strike = false,
+                "39" => self.fg = None,
+                "49" => self.bg = None,
+                "38" => {
+                    if i + 2 < codes.len() && codes[i + 1] == "5" {
+                        self.fg = Some(format!("38;5;{}", codes[i + 2]));
+                        i += 2;
+                    } else if i + 4 < codes.len() && codes[i + 1] == "2" {
+                        self.fg = Some(format!("38;2;{};{};{}", codes[i + 2], codes[i + 3], codes[i + 4]));
+                        i += 4;
+                    }
+                }
+                "48" => {
+                    if i + 2 < codes.len() && codes[i + 1] == "5" {
+                        self.bg = Some(format!("48;5;{}", codes[i + 2]));
+                        i += 2;
+                    } else if i + 4 < codes.len() && codes[i + 1] == "2" {
+                        self.bg = Some(format!("48;2;{};{};{}", codes[i + 2], codes[i + 3], codes[i + 4]));
+                        i += 4;
+                    }
+                }
+                c => {
+                    if let Ok(num) = c.parse::<u16>() {
+                        if (30..=37).contains(&num) || (90..=97).contains(&num) {
+                            self.fg = Some(c.to_string());
+                        } else if (40..=47).contains(&num) || (100..=107).contains(&num) {
+                            self.bg = Some(c.to_string());
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn emit(&self) -> String {
+        let mut out = String::new();
+        if self.bold {
+            out.push_str("\x1b[1m");
+        }
+        if self.dim {
+            out.push_str("\x1b[2m");
+        }
+        if self.italic {
+            out.push_str("\x1b[3m");
+        }
+        if self.underline {
+            out.push_str("\x1b[4m");
+        }
+        if self.reverse {
+            out.push_str("\x1b[7m");
+        }
+        if self.strike {
+            out.push_str("\x1b[9m");
+        }
+        if let Some(fg) = &self.fg {
+            out.push_str(&format!("\x1b[{fg}m"));
+        }
+        if let Some(bg) = &self.bg {
+            out.push_str(&format!("\x1b[{bg}m"));
+        }
+        if let Some(osc) = &self.osc8 {
+            out.push_str(osc);
+        }
+        out
+    }
+
+    fn close_row(&self, row: &mut String) {
+        if self.osc8.is_some() {
+            row.push_str("\x1b]8;;\x1b\\");
+        }
+        row.push_str(RST);
+    }
+}
+
+/// Word-wrap a line that may contain ANSI styles/OSC 8 hyperlinks; tracked SGR state carries over
+/// accurately across breaks, `\t` expands to 4 spaces, and wide chars never overflow `w`.
 fn wrap(s: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
     let mut rows = vec![];
-    let (mut cur, mut n, mut active) = (String::new(), 0, String::new());
-    let mut brk: Option<(usize, usize)> = None;
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            let mut seq = String::from(c);
-            for d in it.by_ref() {
-                seq.push(d);
-                if d.is_ascii_alphabetic() {
-                    break;
-                }
+    let mut cur = String::new();
+    let mut n = 0usize;
+    let mut sgr = SgrState::default();
+    let mut brk: Option<(usize, usize, SgrState)> = None;
+
+    let push_char = |c: char,
+                     rows: &mut Vec<String>,
+                     cur: &mut String,
+                     n: &mut usize,
+                     sgr: &SgrState,
+                     brk: &mut Option<(usize, usize, SgrState)>| {
+        let wch = cw(c);
+        if *n + wch > w && *n > 0 {
+            if let Some((b, bw, brk_sgr)) = brk.take() {
+                let rest = cur.split_off(b);
+                brk_sgr.close_row(cur);
+                rows.push(std::mem::take(cur));
+                *cur = format!("{}{rest}", brk_sgr.emit());
+                *n = n.saturating_sub(bw);
             }
-            if seq == RST { active.clear() } else { active.push_str(&seq) }
-            cur.push_str(&seq);
-            continue;
-        }
-        let c = if c == '\t' { ' ' } else { c };
-        if c.is_control() {
-            continue;
-        }
-        if n + cw(c) > w {
-            match brk.take() {
-                Some((b, bw)) => {
-                    let rest = cur.split_off(b);
-                    rows.push(format!("{cur}{RST}"));
-                    cur = format!("{active}{rest}");
-                    n -= bw;
-                }
-                None => {
-                    rows.push(format!("{cur}{RST}"));
-                    cur = active.clone();
-                    n = 0;
-                }
+            // If still overflowing (e.g. narrow `bw` + wide CJK char), hard-wrap cleanly.
+            if *n + wch > w && *n > 0 {
+                sgr.close_row(cur);
+                rows.push(std::mem::take(cur));
+                *cur = sgr.emit();
+                *n = 0;
+                *brk = None;
             }
         }
         cur.push(c);
-        n += cw(c);
+        *n += wch;
         if c == ' ' {
-            brk = Some((cur.len(), n));
+            *brk = Some((cur.len(), *n, sgr.clone()));
         }
+    };
+
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == 0x1b {
+            let slen = ansi_seq_len(bytes, i);
+            let seq = &s[i..i + slen];
+            sgr.apply(seq);
+            cur.push_str(seq);
+            i += slen;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '\t' {
+            for _ in 0..4 {
+                push_char(' ', &mut rows, &mut cur, &mut n, &sgr, &mut brk);
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        push_char(ch, &mut rows, &mut cur, &mut n, &sgr, &mut brk);
     }
-    rows.push(format!("{cur}{RST}"));
+    sgr.close_row(&mut cur);
+    rows.push(cur);
     rows
 }
 
 /// Input rows wrapped to `w` plus the caret's (row, column).
 fn wrap_input(input: &[char], cur: usize, w: usize) -> (Vec<String>, usize, usize) {
+    let w = w.max(1);
     let mut rows = vec![String::new()];
     let (mut col, mut caret) = (0, (0, 0));
     for (i, &ch) in input.iter().enumerate() {
         let wch = if ch == '\n' { 0 } else { cw(ch) };
-        if ch != '\n' && col + wch > w {
+        if ch != '\n' && col > 0 && col + wch > w {
             rows.push(String::new());
             col = 0;
         }
@@ -1669,51 +6447,116 @@ fn wrap_input(input: &[char], cur: usize, w: usize) -> (Vec<String>, usize, usiz
     (rows, caret.0, caret.1)
 }
 
-/// Minimal line-based markdown: headings, bullets, **bold**, `code`, fences.
-fn md(line: &str, code: &mut bool) -> String {
-    let t = line.trim_start();
-    if t.starts_with("```") {
-        *code = !*code;
-        return format!("{DIM}{line}{RST}");
+/// Detect an active `@<query>` token at cursor `cur`, returning `(token_start, token_end, query)`.
+fn at_token(input: &[char], cur: usize) -> Option<(usize, usize, String)> {
+    if cur == 0 || cur > input.len() {
+        return None;
     }
-    if *code {
-        return line.to_string();
+    let mut start = cur;
+    while start > 0 && !input[start - 1].is_whitespace() {
+        start -= 1;
     }
-    if let Some(h) = t.strip_prefix('#') {
-        let h = h.trim_start_matches('#');
-        if h.starts_with(' ') {
-            return format!("{BOLD}{}{RST}", h.trim_start());
+    if start >= input.len() || input[start] != '@' {
+        return None;
+    }
+    if start > 0 && !input[start - 1].is_whitespace() && !matches!(input[start - 1], '(' | '[' | ':' | ',') {
+        return None;
+    }
+    // Don't re-trigger on an already-quoted `@"..."` token.
+    if input.get(start + 1) == Some(&'"') {
+        return None;
+    }
+    let mut end = cur;
+    while end < input.len() && !input[end].is_whitespace() {
+        end += 1;
+    }
+    let query: String = input[start + 1..cur].iter().collect();
+    Some((start, end, query))
+}
+
+/// Fuzzy-score a workspace path against a query (subsequence + filename/prefix/boundary boost).
+fn fuzzy_score(path: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(-(path.len() as i32));
+    }
+    let p_low = path.to_lowercase();
+    let q_low = query.to_lowercase();
+    let p_chars: Vec<char> = p_low.chars().collect();
+    let q_chars: Vec<char> = q_low.chars().collect();
+
+    // Verify subsequence match while accumulating positional bonuses.
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut prev_match: Option<usize> = None;
+    for (pi, &pc) in p_chars.iter().enumerate() {
+        if qi < q_chars.len() && pc == q_chars[qi] {
+            if let Some(pm) = prev_match {
+                if pm + 1 == pi {
+                    score += 25;
+                }
+            }
+            if pi == 0 || matches!(p_chars[pi - 1], '/' | '\\' | '_' | '-' | '.') {
+                score += 30;
+            }
+            prev_match = Some(pi);
+            qi += 1;
         }
     }
-    let indent = &line[..line.len() - t.len()];
-    let (bullet, rest) = match t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-        Some(r) => ("• ", r),
-        None => ("", t),
-    };
-    let mut o = format!("{indent}{bullet}");
-    let (mut bold, mut tick) = (false, false);
-    let mut it = rest.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '`' {
-            tick = !tick;
-            o.push_str(if tick { "\x1b[36m" } else { "\x1b[39m" });
-        } else if !tick && c == '*' && it.peek() == Some(&'*') {
-            it.next();
-            bold = !bold;
-            o.push_str(if bold { "\x1b[1m" } else { "\x1b[22m" });
-        } else {
-            o.push(c);
-        }
+    if qi < q_chars.len() {
+        return None;
     }
-    if bold || tick {
-        o.push_str(RST);
+
+    let fname = p_low.rsplit(['/', '\\']).next().unwrap_or(&p_low);
+    if fname == q_low {
+        score += 1000;
+    } else if fname.starts_with(&q_low) {
+        score += 600;
+    } else if p_low.starts_with(&q_low) {
+        score += 500;
+    } else if fname.contains(&q_low) {
+        score += 350;
+    } else if p_low.contains(&q_low) {
+        score += 200;
     }
-    o
+    score -= (path.len() as i32).min(200);
+    Some(score)
+}
+
+fn fuzzy_rank_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
+    let mut scored: Vec<(i32, &String)> = files
+        .iter()
+        .filter_map(|p| fuzzy_score(p, query).map(|s| (s, p)))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored.into_iter().take(limit).map(|(_, p)| p.clone()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn test_ui() -> (Ui, mpsc::Receiver<Cmd>) {
+        let (ctx, crx) = mpsc::channel::<Cmd>();
+        let auto = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause_ack = Arc::new(AtomicBool::new(false));
+        let opts = Opts {
+            model: "test-model".into(),
+            effort: None,
+            fast: false,
+            keepalive_min: 0,
+            anthropic: true,
+            slim: false,
+        };
+        let ui = Ui::new(ctx, auto, cancel, paused, pause_ack, opts, Stats::default());
+        (ui, crx)
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
 
     #[test]
     fn markdown() {
@@ -1733,5 +6576,1190 @@ mod tests {
         assert_eq!(vis(&format!("{RED}日本{RST}")), 4);
         assert_eq!(trunc("hello world", 6), "hello…");
         assert_eq!(wrap_input(&"ab\ncd".chars().collect::<Vec<_>>(), 4, 10), (vec!["ab".into(), "cd".into()], 1, 1));
+    }
+
+    #[test]
+    fn sanitize_strips_ansi_and_osc() {
+        let evil = "hi \x1b[31mred\x1b[0m \x1b]52;c;ZXZpbA==\x07 \x1b]8;;https://bad\x1b\\link\x1b]8;;\x1b\\\r\nnext\tcol\x07";
+        assert_eq!(sanitize_raw(evil), "hi red  link\nnext\tcol");
+        // Fast path returns Borrowed without allocation.
+        assert!(matches!(sanitize_raw("plain text\nwith\ttabs"), Cow::Borrowed(_)));
+        // 8-bit CSI sequence stripped.
+        assert_eq!(sanitize_raw("a\u{9b}2Jb"), "ab");
+    }
+
+    #[test]
+    fn trunc_zero_and_wide_char_wrap() {
+        assert_eq!(trunc("hello", 0), "");
+        assert_eq!(trunc("日本語", 0), "");
+        assert_eq!(trunc("日本語", 1), "…");
+        assert_eq!(trunc("日本語", 3), "日…");
+
+        // Regression test: bw == 1 + cw == 2 must never overflow width w!
+        for w in [2, 3, 4, 5] {
+            for s in [" ab日", " a日本語", "x 日本語テスト", "\t日本"] {
+                let rows = wrap(s, w);
+                for r in &rows {
+                    assert!(vis(r) <= w, "row {:?} width {} exceeded {} for input {:?}", r, vis(r), w, s);
+                }
+            }
+        }
+
+        // SGR state snapshot at break point (does not leak post-break color before word).
+        let rows = wrap("hello \x1b[31mverylongword\x1b[0m", 8);
+        assert_eq!(rows.len(), 3);
+        assert!(!rows[0].contains("\x1b[31m"));
+        assert!(rows[1].starts_with("\x1b[31m"));
+        assert!(rows[2].starts_with("\x1b[31m"));
+    }
+
+    #[test]
+    fn rich_markdown_features() {
+        let doc = "\
+# Heading One `fn`
+## Heading **Two**
+### Heading Three
+
+> quoted *italic* and ~~struck~~ and ***both***
+
+---
+
+- [x] done task
+- [ ] open task
+1. ordered item
+
+| Name | Score |
+|:-----|------:|
+| Alice | 95 |
+| Bob | 100 |
+
+```rust
+// comment
+pub fn add(a: usize, b: usize) -> usize {
+    let msg = \"hi\";
+    println!(\"{msg}\");
+    a + b + 42
+}
+```
+
+See [atom](https://example.com) now.";
+
+        let rows = render_md(doc, 72);
+        let joined = rows.join("\n");
+        let plain = strip_ansi(&joined);
+
+        // Headings with inline code/bold.
+        assert!(joined.contains(UNDER) && joined.contains(ACCENT) && plain.contains("Heading One fn"));
+        assert!(joined.contains(CYAN) && plain.contains("Heading Two"));
+        assert!(plain.contains("Heading Three"));
+
+        // Blockquote, italic, strikethrough, bold+italic.
+        assert!(plain.contains("│ quoted italic and struck and both"));
+        assert!(joined.contains(ITALIC) && joined.contains(STRIKE));
+
+        // Horizontal rule.
+        assert!(plain.contains("────────"));
+
+        // Task list checkboxes & ordered list.
+        assert!(plain.contains("✓ done task"));
+        assert!(plain.contains("○ open task"));
+        assert!(plain.contains("1. ordered item"));
+
+        // Box-drawn aligned table.
+        assert!(plain.contains('┌') && plain.contains('┼') && plain.contains('└'));
+        assert!(plain.contains("Alice") && plain.contains("100"));
+
+        // Syntax-highlighted code block with top label and gutter.
+        assert!(plain.contains("╭─ rust"));
+        assert!(plain.contains("│ pub fn add"));
+        assert!(joined.contains(MAGENTA)); // keywords
+        assert!(joined.contains(GREEN)); // strings
+        assert!(joined.contains(YELLOW)); // numbers
+        assert!(joined.contains(CYAN)); // types & macros
+
+        // OSC 8 hyperlink with proper display width.
+        assert!(joined.contains("\x1b]8;;https://example.com\x1b\\"));
+        assert_eq!(vis("\x1b]8;;https://example.com\x1b\\atom\x1b]8;;\x1b\\"), 4);
+
+        // Tilde and 4-backtick fences + extract_last_code_block.
+        let fenced = "~~~python\ndef hi():\n    return 1\n~~~\n\n````md\n```rust\nfn x() {}\n```\n````";
+        let frows = render_md(fenced, 60);
+        let fplain = strip_ansi(&frows.join("\n"));
+        assert!(fplain.contains("╭─ python"));
+        assert!(fplain.contains("╭─ md"));
+        assert!(fplain.contains("│ ```rust"));
+        assert_eq!(extract_last_code_block(fenced).as_deref(), Some("```rust\nfn x() {}\n```"));
+    }
+
+    #[test]
+    fn incremental_stream_cache_matches_oneshot() {
+        let msg = "First paragraph with **bold**.\n\n```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```\n\nFinal paragraph here.";
+        let mut oneshot = Item::new(Kind::Text(msg.into()));
+        render_item(&mut oneshot, 60, false, false);
+
+        let mut streamed = Item::streaming(Kind::Text(String::new()));
+        for ch in msg.chars() {
+            if let Kind::Text(s) = &mut streamed.kind {
+                s.push(ch);
+            }
+            streamed.shown = streamed.text_len();
+            render_item(&mut streamed, 60, false, false);
+        }
+        assert_eq!(streamed.lines, oneshot.lines);
+    }
+
+    #[test]
+    fn batch_edit_diff_rendering() {
+        let input = json!({
+            "path": "src/demo.rs",
+            "edits": [
+                { "old_string": "let x = 1;\nlet y = 2;", "new_string": "let x = 10;\nlet y = 2;" },
+                { "old_string": "fn old() {}", "new_string": "fn new_fn() {}" }
+            ]
+        });
+        let lines = tool_lines(
+            "edit",
+            &input,
+            Instant::now(),
+            Some(Duration::from_millis(42)),
+            "",
+            Some(&(true, "edited src/demo.rs (2 edits, 2 replacements)".into())),
+            80,
+            false,
+        );
+        let joined = lines.join("\n");
+        let plain = strip_ansi(&joined);
+        assert!(plain.contains("42ms"), "expected completed tool duration in header: {plain}");
+        assert!(plain.contains("@@ "), "expected unified diff hunk header in batch edit: {plain}");
+        assert!(plain.contains("-let x = 1;"));
+        assert!(plain.contains("+let x = 10;"));
+        assert!(plain.contains("-fn old() {}"));
+        assert!(plain.contains("+fn new_fn() {}"));
+        assert!(joined.contains(RED) && joined.contains(GREEN) && joined.contains(CYAN));
+    }
+
+    #[test]
+    fn fuzzy_file_matcher_ranking() {
+        let files = vec![
+            "docs/tutorial/intro.md".into(),
+            "src/tui.rs".into(),
+            "src/tools.rs".into(),
+            "src/tests/unit_tui_extra.rs".into(),
+            "Cargo.toml".into(),
+        ];
+        let ranked = fuzzy_rank_files(&files, "tui", 10);
+        assert_eq!(ranked.first().map(String::as_str), Some("src/tui.rs"));
+        assert!(ranked.contains(&"src/tests/unit_tui_extra.rs".into()));
+        assert!(!ranked.contains(&"Cargo.toml".into()));
+
+        // Exact filename match beats longer prefix.
+        let ranked2 = fuzzy_rank_files(&files, "tui.rs", 10);
+        assert_eq!(ranked2.first().map(String::as_str), Some("src/tui.rs"));
+
+        // `@token` detection.
+        let chars: Vec<char> = "check @src/tui please".chars().collect();
+        assert_eq!(at_token(&chars, 14), Some((6, 14, "src/tui".into())));
+    }
+
+    #[test]
+    fn reply_mode_is_strictly_isolated() {
+        let (mut ui, crx) = test_ui();
+        ui.hist.push("previous command".into());
+        ui.hidx = ui.hist.len();
+        ui.set_input("draft prompt");
+        let hist_before = ui.hist.len();
+
+        let (tx, rx) = mpsc::channel();
+        ui.on_ev(Ev::Input { prompt: "Password:".into(), options: vec![], tx });
+
+        // Type a secret.
+        for c in "s3cr3t".chars() {
+            ui.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        // Up must NOT pull history when options is empty!
+        ui.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "s3cr3t");
+
+        // Ctrl+Enter must NOT call send_now() or leak secret to Cmd::Prompt / history!
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(crx.try_recv().is_err(), "Ctrl+Enter leaked command in reply mode!");
+        assert_eq!(ui.hist.len(), hist_before, "secret leaked to history!");
+        assert!(ui.reply.is_some());
+
+        // Ctrl+D must NOT quit in reply mode!
+        ui.input.clear();
+        ui.cur = 0;
+        ui.on_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!ui.quit, "Ctrl+D must not quit during reply mode!");
+
+        // Paste with newlines must be stripped to single line.
+        ui.handle(Msg::Term(Event::Paste("pass\r\nword\x1b[31m!".into())));
+        assert_eq!(ui.input.iter().collect::<String>(), "password!");
+
+        // Enter submits ONLY to the reply channel and restores draft.
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().ok(), Some(Some("password!".into())));
+        assert_eq!(ui.input.iter().collect::<String>(), "draft prompt");
+        assert_eq!(ui.hist.len(), hist_before);
+        assert!(ui.kill_buf.is_empty());
+    }
+
+    #[test]
+    fn reply_mode_options_picker_and_ask_danger_guard() {
+        let (mut ui, _crx) = test_ui();
+        let (tx, rx) = mpsc::channel();
+        ui.on_ev(Ev::Input {
+            prompt: "Choose strategy:".into(),
+            options: vec!["fast".into(), "thorough".into()],
+            tx,
+        });
+        ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().ok(), Some(Some("thorough".into())));
+
+        // Danger approval modal: Enter and 'a' must NOT approve!
+        let (atx, arx) = mpsc::channel();
+        ui.on_ev(Ev::Ask(
+            AskReq {
+                summary: "bash rm -rf /tmp/foo".into(),
+                preview: Some("rm -rf /tmp/foo".into()),
+                danger: Some("destructive recursive delete".into()),
+            },
+            atx,
+        ));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(arx.try_recv().is_err(), "danger prompt must ignore Enter and Always!");
+        assert!(!ui.auto.load(Relaxed));
+        ui.on_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(arx.try_recv().ok(), Some('y'));
+    }
+
+    #[test]
+    fn multiline_editor_and_double_ctrl_c() {
+        let (mut ui, _crx) = test_ui();
+        ui.hist.push("old prompt".into());
+        ui.hidx = ui.hist.len();
+        ui.set_input("line one\nline two");
+        // Cursor is on line 2 -> Up moves to line 1 (NOT history!).
+        ui.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "line one\nline two");
+        assert!(ui.on_first_line());
+        // Now on line 1 -> Up recalls history!
+        ui.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "old prompt");
+
+        // Double Ctrl+C guard on empty input.
+        ui.set_input("");
+        ui.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!ui.quit, "first Ctrl+C should warn, not quit");
+        assert!(ui.ctrl_c_at.is_some());
+        ui.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(ui.quit, "second Ctrl+C should quit");
+    }
+
+    #[test]
+    fn editor_word_motion_kill_ring_queue_and_fork_session() {
+        let (mut ui, crx) = test_ui();
+        ui.set_input("alpha beta gamma");
+        ui.on_key(key(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(ui.cur, 11); // before "gamma"
+        ui.on_key(key(KeyCode::Char('d'), KeyModifiers::ALT));
+        assert_eq!(ui.input.iter().collect::<String>(), "alpha beta ");
+        assert_eq!(ui.kill_buf, "gamma");
+        ui.on_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(ui.cur, 0);
+        ui.on_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_eq!(ui.input.iter().collect::<String>(), "gammaalpha beta ");
+
+        // Esc during running keeps queued messages intact; Ctrl+X pops them back.
+        ui.running = true;
+        ui.submit("queued follow-up".into());
+        assert_eq!(ui.queue.len(), 1);
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        ui.on_ev(Ev::Done);
+        assert_eq!(ui.queue.len(), 1, "Esc must not blindly fire queued messages on Done");
+        assert!(crx.try_recv().is_err());
+        ui.set_input("");
+        ui.on_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(ui.queue.is_empty());
+        assert_eq!(ui.input.iter().collect::<String>(), "queued follow-up");
+
+        // Forked session preserves live items; /resume does not wipe before Ev::Session arrives.
+        ui.items.push(Item::new(Kind::User("keep me".into())));
+        let count_before = ui.items.len();
+        ui.on_ev(Ev::Session { id: "fork-1".into(), history: vec![("user", "x".into())], forked: true });
+        assert_eq!(ui.session, "fork-1");
+        assert_eq!(ui.items.len(), count_before, "forked session must preserve live items");
+
+        ui.command("resume nonexistent");
+        assert_eq!(ui.items.len(), count_before, "/resume must not wipe items before Ev::Session");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::Resume(id)) if id == "nonexistent"));
+    }
+
+    #[test]
+    fn frame_width_invariants_and_cjk_reply_viewport() {
+        let (mut ui, _crx) = test_ui();
+        ui.git_branch = Some("feature/super-long-branch-name".into());
+        ui.stats = Stats {
+            ctx: 120_000,
+            limit: 200_000,
+            hit: 85,
+            fresh: 10_000,
+            cache_write: 5_000,
+            cached: 105_000,
+            out: 4_000,
+            reasoning: 1_500,
+            cost: 0.24,
+            saved_tokens: 0,
+        };
+        ui.todos = vec![("Finish Wave 2B".into(), "doing".into()), ("Ship release".into(), "pending".into())];
+        ui.running = true;
+        ui.transient_status = Some("rate limited, retrying in 3s".into());
+        ui.items.push(Item::new(Kind::User("Check everything".into())));
+        ui.items.push(Item::new(Kind::Tool {
+            id: "t1".into(),
+            name: "mcp__very_long_server_name__very_long_tool_name".into(),
+            input: json!({ "path": "src/tui.rs" }),
+            start: Instant::now(),
+            dur: Some(Duration::from_millis(125)),
+            tail: String::new(),
+            done: Some((true, "line1\nline2\nline3\nline4\nline5\nline6\nline7".into())),
+        }));
+
+        for (w, h) in [(20, 10), (40, 14), (80, 24)] {
+            let (rows, (cx, cy)) = ui.frame(w, h);
+            assert_eq!(rows.len(), h);
+            assert!((cx as usize) < w);
+            assert!((cy as usize) < h);
+            for (idx, r) in rows.iter().enumerate() {
+                assert!(vis(r) <= w, "w={w} h={h} row {idx} overflowed: vis={} > {w} ({:?})", vis(r), strip_ansi(r));
+            }
+        }
+
+        // CJK display-width viewport slicing for reply input.
+        let cjk: Vec<char> = "日本語テスト".chars().collect();
+        let (shown, col) = slice_viewport_width(&cjk, cjk.len(), 6);
+        assert!(vis(&shown) <= 6);
+        assert!(col < 6);
+        assert_eq!(shown, "スト");
+        assert_eq!(col, 4);
+    }
+
+    #[test]
+    fn ansi_seq_len_and_sanitize_never_split_utf8_chars() {
+        for s in ["\x1b日", "\x1b(日", "\x1b)語", "\x1b*漢", "\x1b+字", "a\x1b日b", "a\x1b(日b"] {
+            let esc = s.find('\x1b').unwrap();
+            let len = ansi_seq_len(s.as_bytes(), esc);
+            assert!(s.is_char_boundary(esc + len), "split UTF-8 char on {s:?}: len={len}");
+            let clean = sanitize_raw(s);
+            assert!(clean.contains('日') || clean.contains('語') || clean.contains('漢') || clean.contains('字'), "{s:?} -> {clean:?}");
+            let stripped = strip_ansi(s);
+            assert_eq!(stripped, clean);
+            let _ = vis(s);
+            let _ = wrap(s, 6);
+            let _ = trunc_styled(s, 4);
+        }
+        assert_eq!(ansi_seq_len("\x1b日".as_bytes(), 0), 1);
+        assert_eq!(ansi_seq_len("\x1b(日".as_bytes(), 0), 2);
+        assert_eq!(ansi_seq_len("\x1b(Bhi".as_bytes(), 0), 3);
+        assert_eq!(ansi_seq_len("\x1bMhi".as_bytes(), 0), 2);
+    }
+
+    #[test]
+    fn reply_queue_preserves_set_aside_and_short_terminal_modals() {
+        let (mut ui, _crx) = test_ui();
+        ui.set_input("my unsent draft");
+
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        ui.on_ev(Ev::Input { prompt: "First?".into(), options: vec![], tx: tx1 });
+        ui.on_ev(Ev::Input { prompt: "Second?".into(), options: vec!["A".into(), "B".into()], tx: tx2 });
+        assert_eq!(ui.reply.as_ref().unwrap().prompt, "First?");
+        assert_eq!(ui.reply_queue.len(), 1);
+        assert_eq!(ui.set_aside.0.iter().collect::<String>(), "my unsent draft");
+
+        // Answer first prompt -> second becomes active, draft stays preserved.
+        for c in "ans1".chars() {
+            ui.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx1.try_recv().ok(), Some(Some("ans1".into())));
+        assert_eq!(ui.reply.as_ref().unwrap().prompt, "Second?");
+        assert!(ui.input.is_empty());
+
+        // Short terminal (h=6) with ReplyPrompt options must NOT clip the input row!
+        let (rows, _) = ui.frame(60, 6);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("Second?"), "{plain}");
+        assert!(plain.contains("> or type a custom answer"), "short terminal clipped ReplyPrompt input: {plain}");
+
+        // Answer second prompt -> original draft restored!
+        ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx2.try_recv().ok(), Some(Some("B".into())));
+        assert!(ui.reply.is_none());
+        assert_eq!(ui.input.iter().collect::<String>(), "my unsent draft");
+
+        // Short terminal (h=6) with AskPrompt + preview must NOT clip the keys row!
+        let (atx, _arx) = mpsc::channel();
+        ui.on_ev(Ev::Ask(
+            AskReq {
+                summary: "edit src/main.rs".into(),
+                preview: Some("-old\n+new\n+more".into()),
+                danger: None,
+            },
+            atx,
+        ));
+        let (rows, _) = ui.frame(60, 6);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("(y)es"), "short terminal clipped AskPrompt keys: {plain}");
+    }
+
+    #[test]
+    fn clear_undo_session_notes_and_resume_picker_triggers() {
+        let (mut ui, crx) = test_ui();
+        ui.items.push(Item::new(Kind::User("hello".into())));
+        ui.command("clear");
+        // /clear does not prematurely wipe items before Ev::Session arrives.
+        assert_eq!(ui.items.len(), 1);
+        assert!(matches!(crx.try_recv(), Ok(Cmd::Clear)));
+
+        // Ev::Session followed by Ev::Info("undid ...") must NOT emit a spurious "resumed session" note.
+        ui.on_ev(Ev::Session { id: "s1".into(), history: vec![("user", "prev".into())], forked: false });
+        ui.on_ev(Ev::Info("undid checkpoint (turn 2) · restored 1 file(s): a.rs".into()));
+        let notes: Vec<&str> = ui
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                Kind::Note(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!notes.iter().any(|n| n.contains("resumed session")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("undid checkpoint")), "{notes:?}");
+
+        // Backspace/Delete/kill/paste invoke on_input_changed cleanly for /resume picker.
+        ui.sessions = vec![crate::agent::SessionInfo { id: "abc".into(), title: "demo".into(), age: "now".into() }];
+        ui.handle(Msg::Term(Event::Paste("/resume abc".into())));
+        assert_eq!(ui.menu().len(), 1);
+        ui.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "/resume ab");
+    }
+
+    #[test]
+    fn ascii_atom_animation_width_and_boot_progression() {
+        let is_atom_glyph = |c: char| ('\u{2800}'..='\u{28FF}').contains(&c) || matches!(c, '◉' | '●' | '◦' | '✦' | '◈' | '·');
+
+        // Verify render_ascii_atom across all responsive canvas sizes and boot progression phases.
+        for (cols, rows) in [(14, 4), (22, 7), (30, 10), (44, 13)] {
+            let mut glyph_counts = Vec::new();
+            for boot_p in [0.0, 0.4, 1.0] {
+                let art = render_ascii_atom(cols, rows, 1.75, boot_p);
+                assert_eq!(art.len(), rows);
+                let mut count = 0usize;
+                for r in &art {
+                    assert!(vis(r) <= cols, "atom {cols}x{rows} boot={boot_p} overflowed: vis={} > {cols}", vis(r));
+                    count += strip_ansi(r).chars().filter(|&c| is_atom_glyph(c)).count();
+                }
+                assert!(count > 0, "expected atom/braille glyphs at {cols}x{rows} boot={boot_p}");
+                glyph_counts.push(count);
+            }
+            assert!(
+                glyph_counts[2] > glyph_counts[0],
+                "orbital ignition should expand from boot=0.0 ({}) to boot=1.0 ({})",
+                glyph_counts[0],
+                glyph_counts[2]
+            );
+        }
+
+        // Verify welcome_rows_at and full frame across terminal dimensions & boot phases.
+        let (mut ui, _crx) = test_ui();
+        ui.git_branch = Some("main".into());
+        ui.stats.limit = 200_000;
+        for (w, h) in [(20usize, 8usize), (40, 14), (80, 28), (120, 40)] {
+            for boot_p in [0.0, 0.4, 1.0] {
+                let body = h.saturating_sub(if h >= 12 { 7 } else { 6 }).max(2);
+                let wrows = ui.welcome_rows_at(w, body, 1.25, boot_p);
+                assert_eq!(wrows.len(), body);
+                for (i, r) in wrows.iter().enumerate() {
+                    assert!(vis(r) <= w, "welcome {w}x{h} boot={boot_p} row {i} overflowed: {}", strip_ansi(r));
+                }
+                let plain = strip_ansi(&wrows.join("\n"));
+                assert!(plain.contains("atom"), "expected atom branding at {w}x{h} boot={boot_p}:\n{plain}");
+                assert!(
+                    plain.chars().any(is_atom_glyph),
+                    "expected atom/braille glyph at {w}x{h} boot={boot_p}:\n{plain}"
+                );
+            }
+            let (frows, (cx, cy)) = ui.frame(w, h);
+            assert_eq!(frows.len(), h);
+            assert!((cx as usize) < w && (cy as usize) < h);
+            for (i, r) in frows.iter().enumerate() {
+                assert!(vis(r) <= w, "welcome frame {w}x{h} row {i} overflowed: vis={} > {w}", vis(r));
+            }
+        }
+
+        // Welcome screen ticks at ~25fps; once an active convo item exists and settles, animation ticks stop!
+        // (Parallel tests in this binary may temporarily have a global background job polling at 500ms.)
+        assert_eq!(ui.wake(), Some(Duration::from_millis(40)));
+        ui.items.push(Item::new(Kind::User("hello".into())));
+        assert!(
+            ui.wake().is_none_or(|d| d >= Duration::from_millis(500)),
+            "idle active conversation should stop 25fps animation ticks, got {:?}",
+            ui.wake()
+        );
+    }
+
+    #[test]
+    fn purple_gradients_and_shimmer_preserve_plain_text() {
+        let sample = "Nebula Violet Shimmer ✦";
+        let g = gradient_text(sample, 0.15, 0.6);
+        assert_eq!(strip_ansi(&g), sample);
+        assert_eq!(vis(&g), vis(sample));
+        assert!(g.contains("\x1b[38;2;"), "gradient_text must emit truecolor RGB escapes");
+        assert!(g.ends_with(RST));
+
+        let s1 = shimmer_text(sample, 100, (168, 126, 242), (252, 242, 255));
+        let s2 = shimmer_text(sample, 900, (168, 126, 242), (252, 242, 255));
+        assert_eq!(strip_ansi(&s1), sample);
+        assert_eq!(vis(&s1), vis(sample));
+        assert!(s1.contains("\x1b[38;2;"));
+        assert_ne!(s1, s2, "shimmer highlight band must sweep over time");
+
+        for w in [1, 12, 48, 80] {
+            let r_calm = gradient_rule(w, 0.0, false);
+            let r_pulse = gradient_rule(w, 0.35, true);
+            assert_eq!(strip_ansi(&r_calm), "─".repeat(w));
+            assert_eq!(strip_ansi(&r_pulse), "─".repeat(w));
+            assert_eq!(vis(&r_calm), w);
+            assert_eq!(vis(&r_pulse), w);
+            assert!(r_calm.contains("\x1b[38;2;"));
+            if w >= 12 {
+                assert_ne!(r_calm, r_pulse, "pulsing gradient rule should brighten along wave");
+            }
+        }
+
+        // Easing & spectrum sanity checks.
+        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-9);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-9);
+        assert!(ease_out_cubic(0.5) > 0.5);
+        assert_eq!(lerp_rgb((10, 20, 30), (110, 120, 130), 0.5), (60, 70, 80));
+        let c0 = purple_spectrum(0.0);
+        let c1 = purple_spectrum(1.0);
+        assert_eq!(c0, c1, "purple_spectrum must wrap seamlessly");
+    }
+
+    #[test]
+    fn remade_tool_cards_edits_and_responses() {
+        // 1. Line-numbered tinted unified diff with +N -M header pill & tree connectors.
+        let edit_in = json!({
+            "path": "src/main.rs",
+            "old_string": "fn a() {\n    let old = 1;\n}\n",
+            "new_string": "fn a() {\n    let fresh = 2;\n    let extra = 3;\n}\n"
+        });
+        let elines = tool_lines(
+            "edit",
+            &edit_in,
+            Instant::now(),
+            Some(Duration::from_millis(18)),
+            "",
+            Some(&(true, "edited src/main.rs".into())),
+            80,
+            false,
+        );
+        let ejoined = elines.join("\n");
+        let eplain = strip_ansi(&ejoined);
+        assert!(eplain.contains("+2 -1"), "expected +2 -1 diff stat in edit header: {eplain}");
+        assert!(eplain.contains("18ms"));
+        assert!(eplain.contains("╰─ "), "expected structured tree terminator: {eplain}");
+        assert!(ejoined.contains(BG_DIFF_ADD) && ejoined.contains(BG_DIFF_DEL) && ejoined.contains(BG_DIFF_HUNK));
+        for r in &elines {
+            assert!(vis(r) <= 80, "edit card overflowed: {}", strip_ansi(r));
+        }
+
+        // 2. Visual todo checklist card.
+        let todo_in = json!({
+            "items": [
+                { "text": "Build Nebula palette", "status": "done" },
+                { "text": "Render 3D Braille atom", "status": "doing" },
+                { "text": "Run tests", "status": "pending" }
+            ]
+        });
+        let tlines = tool_lines("todo", &todo_in, Instant::now(), Some(Duration::from_millis(3)), "", Some(&(true, "ok".into())), 64, false);
+        let tplain = strip_ansi(&tlines.join("\n"));
+        assert!(tplain.contains("1/3 done"), "{tplain}");
+        assert!(tplain.contains("✓ Build Nebula palette"), "{tplain}");
+        assert!(tplain.contains("▸ Render 3D Braille atom"), "{tplain}");
+        assert!(tplain.contains("○ Run tests"), "{tplain}");
+        for r in &tlines {
+            assert!(vis(r) <= 64, "todo card overflowed: {}", strip_ansi(r));
+        }
+
+        // 3. Grep card with path:line: cyan highlighting and match count pill.
+        let grep_in = json!({ "pattern": "purple_spectrum", "path": "src" });
+        let glines = tool_lines(
+            "grep",
+            &grep_in,
+            Instant::now(),
+            Some(Duration::from_millis(9)),
+            "",
+            Some(&(true, "src/tui.rs:72:fn purple_spectrum(t: f64)\nsrc/tui.rs:115:let rgb = purple_spectrum(phase);".into())),
+            72,
+            false,
+        );
+        let gjoined = glines.join("\n");
+        let gplain = strip_ansi(&gjoined);
+        assert!(gplain.contains("2 matches"), "{gplain}");
+        assert!(gjoined.contains(CYAN), "expected CYAN path highlight in grep card");
+        for r in &glines {
+            assert!(vis(r) <= 72, "grep card overflowed: {}", strip_ansi(r));
+        }
+
+        // 4. Write card with line numbers & +N lines pill.
+        let write_in = json!({ "path": "demo.rs", "content": "pub fn hi() -> u32 {\n    42\n}\n" });
+        let wlines = tool_lines("write", &write_in, Instant::now(), Some(Duration::from_millis(5)), "", Some(&(true, "wrote demo.rs".into())), 64, false);
+        let wplain = strip_ansi(&wlines.join("\n"));
+        assert!(wplain.contains("+3 lines"), "{wplain}");
+        assert!(wplain.contains("1 │ pub fn hi()"), "{wplain}");
+        for r in &wlines {
+            assert!(vis(r) <= 64, "write card overflowed: {}", strip_ansi(r));
+        }
+
+        // 5. User prompt velvet card & Assistant streaming cursor `▍` ONLY while shown < len.
+        let user_rows = render(&Kind::User("Make atom glow in Nebula Violet".into()), 48, usize::MAX, None, false, false);
+        assert!(user_rows.iter().any(|r| r.contains(BG_VELVET) && strip_ansi(r).contains("❯ Make atom")));
+        for r in &user_rows {
+            assert!(vis(r) <= 48, "user card overflowed: {}", strip_ansi(r));
+        }
+
+        let mut resp = Item::streaming(Kind::Text("Streaming hello world".into()));
+        resp.shown = 9; // partial reveal
+        render_item(&mut resp, 50, false, false);
+        let partial_plain = strip_ansi(&resp.lines.join("\n"));
+        assert!(partial_plain.contains('▍'), "expected streaming cursor while shown < len: {partial_plain}");
+        for r in &resp.lines {
+            assert!(vis(r) <= 50, "streaming response overflowed: {}", strip_ansi(r));
+        }
+
+        resp.shown = resp.text_len(); // reveal complete
+        render_item(&mut resp, 50, false, false);
+        let full_plain = strip_ansi(&resp.lines.join("\n"));
+        assert!(!full_plain.contains('▍'), "streaming cursor must disappear when fully revealed: {full_plain}");
+    }
+
+    #[test]
+    fn claude_code_approval_navigation_and_double_esc_rewind() {
+        let (mut ui, _crx) = test_ui();
+
+        // 1. Non-danger AskPrompt: Enter guarded within 300ms, works after guard with ↑/↓ selection.
+        let (tx, rx) = mpsc::channel();
+        ui.on_ev(Ev::Ask(
+            AskReq {
+                summary: "edit src/tui.rs".into(),
+                preview: Some("@@ -1,1 +1,1 @@\n-old\n+new".into()),
+                danger: None,
+            },
+            tx,
+        ));
+        // Within 300ms type-ahead guard, Enter must be ignored.
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(rx.try_recv().is_err(), "Enter within ASK_ENTER_GUARD must be ignored");
+
+        // Render interactive selector & check width invariants at h=24.
+        let (rows, _) = ui.frame(72, 24);
+        let plain = strip_ansi(&rows.join("\n"));
+        assert!(plain.contains("1. Yes") && plain.contains("2. Yes, allow all") && plain.contains("3. No"), "{plain}");
+        for r in &rows {
+            assert!(vis(r) <= 72, "approval modal overflowed: {}", strip_ansi(r));
+        }
+
+        // After guard expires, Down -> sel=1 (Always) -> Enter approves with 'a' and toggles auto.
+        ui.ask.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
+        ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(ui.ask.as_ref().unwrap().sel, 1);
+        ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(ui.ask.as_ref().unwrap().sel, 2);
+        ui.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(ui.ask.as_ref().unwrap().sel, 1);
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().ok(), Some('a'));
+        assert!(ui.auto.load(Relaxed));
+
+        // 2. Direct numeric hotkeys 1/2/3 on non-danger AskPrompt.
+        ui.auto.store(false, Relaxed);
+        for (ch, expected) in [('1', 'y'), ('2', 'a'), ('3', 'n')] {
+            let (tx, rx) = mpsc::channel();
+            ui.on_ev(Ev::Ask(AskReq { summary: "write foo.rs".into(), preview: None, danger: None }, tx));
+            ui.on_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+            assert_eq!(rx.try_recv().ok(), Some(expected), "hotkey {ch} failed");
+        }
+
+        // 3. Danger prompt strictly blocks Enter (even after guard), 'a', and '2'!
+        ui.auto.store(false, Relaxed);
+        let (dtx, drx) = mpsc::channel();
+        ui.on_ev(Ev::Ask(
+            AskReq {
+                summary: "bash rm -rf /tmp/demo".into(),
+                preview: Some("rm -rf /tmp/demo".into()),
+                danger: Some("recursive delete".into()),
+            },
+            dtx,
+        ));
+        ui.ask.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert!(drx.try_recv().is_err(), "danger prompt must block Enter, 'a', and '2'");
+        assert!(!ui.auto.load(Relaxed));
+        ui.on_key(key(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(drx.try_recv().ok(), Some('n'));
+
+        // 4. Double-Esc quick rewind opens `/undo ` when idle with empty input and checkpoints.
+        ui.checkpoints = vec![CheckpointSummary {
+            id: 1,
+            label: "before refactor".into(),
+            msg_index: 2,
+            files: vec!["src/tui.rs".into()],
+            timestamp: 1_700_000_000,
+        }];
+        ui.set_input("");
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ui.esc_rewind_at.is_some());
+        assert!(ui.toast.is_some());
+        assert!(ui.input.is_empty());
+
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "/undo ");
+        assert!(ui.esc_rewind_at.is_none());
+        assert_eq!(ui.menu().len(), 1);
+    }
+
+    #[test]
+    fn tui_audit_regressions_alignment_osc8_wake_and_danger_deny() {
+        let (mut ui, _crx) = test_ui();
+
+        // 1. Welcome card top border aligns identically with body & bottom border (`╮` not 1 col short).
+        ui.boot_at = Instant::now() - Duration::from_secs(2);
+        let wrows = ui.welcome_rows(80, 30);
+        let card_lines: Vec<String> = wrows
+            .iter()
+            .map(|r| strip_ansi(r))
+            .filter(|p| {
+                let t = p.trim();
+                t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰')
+            })
+            .collect();
+        assert!(card_lines.len() >= 3, "expected welcome card lines: {card_lines:?}");
+        let top_w = vis(card_lines.first().unwrap().trim());
+        let bot_w = vis(card_lines.last().unwrap().trim());
+        assert_eq!(top_w, bot_w, "welcome card top/bottom borders misaligned: {card_lines:?}");
+
+        // 2. Popup header rule aligns cleanly to `w - 1` (no UTF-8 byte over-subtraction).
+        ui.set_input("/");
+        let mrows = ui.menu_rows(60, 14);
+        assert!(!mrows.is_empty());
+        assert_eq!(vis(&mrows[0]), 59, "popup header stopped short: {:?}", strip_ansi(&mrows[0]));
+
+        // 3. `wake()` never returns Duration::ZERO busy-spin while `running` exceeds PING_EVERY.
+        ui.set_input("");
+        let _ = ui.menu_rows(60, 14);
+        assert!(ui.menu_open_at.is_none());
+        ui.running = true;
+        ui.has_convo = true;
+        ui.o.keepalive_min = 20;
+        ui.last_cache = Instant::now() - Duration::from_secs(300);
+        ui.items.push(Item::new(Kind::User("work".into())));
+        let wk = ui.wake().unwrap();
+        assert!(wk >= Duration::from_millis(40), "wake() busy-spun while running: {wk:?}");
+
+        // 4. `trunc_styled` closes any open OSC 8 hyperlink before `RST`.
+        let link = "\x1b]8;;https://example.com\x1b\\very_long_hyperlink_label\x1b]8;;\x1b\\";
+        let cut = trunc_styled(link, 8);
+        assert!(cut.contains("\x1b]8;;\x1b\\"), "truncated OSC 8 hyperlink leaked: {cut:?}");
+        assert!(vis(&cut) <= 8);
+
+        // 5. Dangerous AskPrompt lets `↓` + `Enter` deny (`sel == 2`) while blocking `sel == 0`.
+        ui.running = false;
+        let (dtx, drx) = mpsc::channel();
+        ui.on_ev(Ev::Ask(
+            AskReq { summary: "rm -rf /tmp/x".into(), preview: None, danger: Some("destructive".into()) },
+            dtx,
+        ));
+        ui.ask.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
+        ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(ui.ask.as_ref().unwrap().sel, 2);
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(drx.try_recv().ok(), Some('n'));
+
+        // 6. Rewind hint toast clears immediately when non-Esc key cancels the double-Esc window.
+        ui.checkpoints = vec![CheckpointSummary {
+            id: 1,
+            label: "cp".into(),
+            msg_index: 0,
+            files: vec!["a.rs".into()],
+            timestamp: 1,
+        }];
+        ui.set_input("");
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ui.toast.is_some());
+        ui.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(ui.esc_rewind_at.is_none());
+        assert!(ui.toast.is_none(), "stale rewind toast lingered after typing");
+    }
+
+    #[test]
+    fn verified_badge_and_new_commands_wiring() {
+        let (mut ui, crx) = test_ui();
+        ui.stats = Stats {
+            ctx: 32_000,
+            limit: 200_000,
+            hit: 80,
+            fresh: 4_000,
+            cache_write: 2_000,
+            cached: 26_000,
+            out: 1_200,
+            reasoning: 0,
+            cost: 0.05,
+            saved_tokens: 0,
+        };
+
+        // 1. Live verified badge transitions (`Some(true)`, `Some(false)`, `None`, empty `Ev::Session`).
+        assert_eq!(ui.verified, None);
+        ui.on_ev(Ev::Verified(Some(true)));
+        assert_eq!(ui.verified, Some(true));
+        for w in [20, 40, 60, 80, 120] {
+            let hdr = ui.header(w);
+            assert!(vis(&hdr) <= w, "header(verified=true, w={w}) overflowed: {:?}", strip_ansi(&hdr));
+            if w >= 60 {
+                assert!(strip_ansi(&hdr).contains("✓ verified"), "expected verified badge at w={w}: {}", strip_ansi(&hdr));
+                assert!(hdr.contains(GREEN), "expected GREEN verified badge");
+            }
+        }
+
+        ui.on_ev(Ev::Verified(Some(false)));
+        assert_eq!(ui.verified, Some(false));
+        for w in [20, 40, 60, 80, 120] {
+            let hdr = ui.header(w);
+            assert!(vis(&hdr) <= w, "header(verified=false, w={w}) overflowed: {:?}", strip_ansi(&hdr));
+            if w >= 60 {
+                assert!(strip_ansi(&hdr).contains("● unverified"), "expected unverified badge at w={w}: {}", strip_ansi(&hdr));
+                assert!(hdr.contains(YELLOW), "expected YELLOW unverified badge");
+            }
+        }
+
+        // Empty Ev::Session resets verified badge back to None.
+        ui.on_ev(Ev::Session { id: "fresh".into(), history: vec![], forked: false });
+        assert_eq!(ui.verified, None);
+        assert!(!strip_ansi(&ui.header(100)).contains("verified"));
+
+        // Active LSP header badge formatting (narrow & wide).
+        assert_eq!(lsp_badge(&[], 120), None);
+        let narrow_lsp = lsp_badge(&["rust-analyzer".into()], 80).unwrap();
+        assert!(narrow_lsp.contains(CYAN) && strip_ansi(&narrow_lsp) == "⌘ lsp");
+        let wide_lsp = lsp_badge(&["rust-analyzer".into()], 120).unwrap();
+        assert!(wide_lsp.contains(CYAN) && strip_ansi(&wide_lsp) == "⌘ rust-analyzer");
+        let multi_lsp = lsp_badge(&["rust-analyzer".into(), "gopls".into()], 120).unwrap();
+        assert!(multi_lsp.contains(CYAN) && strip_ansi(&multi_lsp) == "⌘ 2 lsp");
+
+        // 2. Slash command dispatch: /map, /map <q>, /lsp, /memory, /review, /help.
+        ui.command("map");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::RepoMap(None))));
+        ui.command("map parser");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::RepoMap(Some(q))) if q == "parser"));
+        ui.command("lsp");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::LspStatus)));
+        ui.command("memory");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::Memory)));
+
+        ui.command("review");
+        assert!(ui.running, "/review must set running = true");
+        assert_eq!(ui.status, "reviewing diff");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::Review)));
+        ui.on_ev(Ev::Done);
+        assert!(!ui.running);
+
+        // /help lists all new commands; welcome card shows /review and /map with aligned borders.
+        ui.command("help");
+        let help_text: String = ui
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                Kind::Note(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for cmd in ["/review", "/map", "/lsp", "/memory"] {
+            assert!(help_text.contains(cmd), "/help missing {cmd}: {help_text}");
+        }
+
+        ui.boot_at = Instant::now() - Duration::from_secs(2);
+        let wrows = ui.welcome_rows(80, 30);
+        let wplain = strip_ansi(&wrows.join("\n"));
+        assert!(wplain.contains("/review") && wplain.contains("/map"), "welcome card missing /review or /map:\n{wplain}");
+        let card_lines: Vec<String> = wrows
+            .iter()
+            .map(|r| strip_ansi(r))
+            .filter(|p| {
+                let t = p.trim();
+                t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰')
+            })
+            .collect();
+        let top_w = vis(card_lines.first().unwrap().trim());
+        for cl in &card_lines {
+            assert_eq!(vis(cl.trim()), top_w, "welcome card border misaligned: {card_lines:?}");
+        }
+
+        // 3. `symbol` & `memory` Nebula Violet tool cards.
+        let sym_in = json!({ "action": "references", "query": "parse_header", "path": "src/parser.rs" });
+        let sym_out = "src/parser.rs:42:pub fn parse_header(s: &str)\nsrc/main.rs:88:let h = parse_header(buf);";
+        let slines = tool_lines("symbol", &sym_in, Instant::now(), Some(Duration::from_millis(12)), "", Some(&(true, sym_out.into())), 72, false);
+        let sjoined = slines.join("\n");
+        let splain = strip_ansi(&sjoined);
+        assert!(splain.contains("⌘") && splain.contains("Symbol"), "{splain}");
+        assert!(sjoined.contains(CYAN), "expected CYAN accent on symbol card");
+        for r in &slines {
+            assert!(vis(r) <= 72, "symbol card overflowed: {}", strip_ansi(r));
+        }
+
+        let mem_in = json!({ "action": "list" });
+        let mem_out = "- [build] run cargo test --release before shipping\n- [style] keep zero new dependencies";
+        let mlines = tool_lines("memory", &mem_in, Instant::now(), Some(Duration::from_millis(4)), "", Some(&(true, mem_out.into())), 72, false);
+        let mjoined = mlines.join("\n");
+        let mplain = strip_ansi(&mjoined);
+        assert!(mplain.contains("✦") && mplain.contains("Memory"), "{mplain}");
+        assert!(mjoined.contains(ORCHID), "expected ORCHID accent on memory card");
+        for r in &mlines {
+            assert!(vis(r) <= 72, "memory card overflowed: {}", strip_ansi(r));
+        }
+
+        // 4. Post-edit LSP diagnostic & cross-file caller impact highlighting on edit, write, and patch.
+        let post_edit_notes = "\
+[lsp diagnostics for src/parser.rs: 1 error, 1 warning]
+  42:15 error[E0308]: mismatched types: expected u32, found &str
+  50:3  warning[dead_code]: unused variable `tmp`
+
+[atom: signature of `parse_header` changed — callers in other files:]
+  src/main.rs:88: let h = parse_header(buf);";
+
+        let edit_in = json!({ "path": "src/parser.rs", "old_string": "fn parse_header() {}", "new_string": "fn parse_header(x: u32) {}" });
+        let write_in = json!({ "path": "src/parser.rs", "content": "pub fn parse_header(x: u32) {}\n" });
+        let patch_in = json!({ "diff": "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,1 +1,1 @@\n-fn parse_header() {}\n+fn parse_header(x: u32) {}\n" });
+
+        for (tool_name, input, out_prefix) in [
+            ("edit", &edit_in, "edited src/parser.rs"),
+            ("write", &write_in, "wrote src/parser.rs"),
+            ("patch", &patch_in, "patched 1 file"),
+        ] {
+            let full_out = format!("{out_prefix}\n\n{post_edit_notes}");
+            for w in [40usize, 80usize] {
+                let rows = tool_lines(tool_name, input, Instant::now(), Some(Duration::from_millis(15)), "", Some(&(true, full_out.clone())), w, false);
+                let joined = rows.join("\n");
+                let plain = strip_ansi(&joined);
+                assert!(plain.contains("[lsp diagnostics"), "{tool_name} w={w} missing LSP diagnostics header: {plain}");
+                assert!(plain.contains("error[E0308]") || w < 50, "{tool_name} w={w} missing error line: {plain}");
+                assert!(plain.contains("[atom: signature of"), "{tool_name} w={w} missing caller warning: {plain}");
+                assert!(joined.contains(RED) && joined.contains(BOLD), "{tool_name} w={w} missing RED/BOLD diagnostic highlight");
+                assert!(joined.contains(YELLOW), "{tool_name} w={w} missing YELLOW warning highlight");
+                assert!(joined.contains(ORCHID) && joined.contains(CYAN), "{tool_name} w={w} missing ORCHID/CYAN caller highlight");
+                for r in &rows {
+                    assert!(vis(r) <= w, "{tool_name} card w={w} overflowed: vis={} > {w} ({:?})", vis(r), strip_ansi(r));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tui_symbol_outline_diff_context_caller_impact_and_memory_count_regressions() {
+        // 1. `symbol(action: "outline")` containing `Error(String)` / `Warning(String)` must NOT style as RED error!
+        let outline_in = json!({ "action": "outline", "path": "src/types.rs" });
+        let outline_out = "enum MyErr\n  Error(String)\n  Warning(String)\nfn handle_error(e: Error)";
+        let orows = tool_lines("symbol", &outline_in, Instant::now(), Some(Duration::from_millis(5)), "", Some(&(true, outline_out.into())), 80, false);
+        let ojoined = orows.join("\n");
+        let ohdr = strip_ansi(&orows[0]);
+        assert!(!ojoined.contains(RED), "symbol outline must not highlight Error(String) in RED: {ojoined:?}");
+        assert!(!ohdr.contains("err"), "symbol outline header must not show an err pill: {ohdr}");
+        assert!(ohdr.contains("4 lines"), "expected 4 lines pill: {ohdr}");
+
+        // Positive diagnostics check: `symbol(action: "diagnostics")` DOES style RED/YELLOW and show `1 err`.
+        let diag_in = json!({ "action": "diagnostics", "path": "src/types.rs" });
+        let diag_out = "[lsp diagnostics for src/types.rs: 1 error, 1 warning]\n  42:15 error[E0308]: mismatched types\n  50:3  warning[dead_code]: unused";
+        let drows = tool_lines("symbol", &diag_in, Instant::now(), Some(Duration::from_millis(5)), "", Some(&(true, diag_out.into())), 80, false);
+        let djoined = drows.join("\n");
+        let dhdr = strip_ansi(&drows[0]);
+        assert!(dhdr.contains("1 err"), "expected 1 err pill on diagnostics card: {dhdr}");
+        assert!(djoined.contains(RED) && djoined.contains(YELLOW), "diagnostics card must highlight errors/warnings: {djoined:?}");
+
+        // And `classify_lsp_diag_line` requires `<digits>:<digits>` + `error:`/`error[`/`warn`/`warning:`.
+        assert_eq!(classify_lsp_diag_line("42:15 error[E0308]: bad type"), NoticeKind::LspError);
+        assert_eq!(classify_lsp_diag_line("42:15 error: missing semicolon"), NoticeKind::LspError);
+        assert_eq!(classify_lsp_diag_line("50:3  warning[dead_code]: unused"), NoticeKind::LspWarn);
+        assert_eq!(classify_lsp_diag_line("50:3  warn: deprecated"), NoticeKind::LspWarn);
+        assert_eq!(classify_lsp_diag_line("12:1 Error(String)"), NoticeKind::LspMore);
+        assert_eq!(classify_lsp_diag_line("enum Error { Bad }"), NoticeKind::LspMore);
+
+        // 2. Unified diff context lines containing `[lsp diagnostics` (with leading space) must NOT hijack notice parsing or truncate diff hunks!
+        let edit_in = json!({ "path": "src/tui.rs", "old_string": "let x = 1;", "new_string": "let x = 2;" });
+        let edit_out = "\
+edited src/tui.rs
+@@ -10,4 +10,4 @@
+ [lsp diagnostics header example in comment]
+-let x = 1;
++let x = 2;
+ [caller impact: example in comment]
+
+[caller impact: signature of `parse_header` changed — verify callers stay compatible]
+  src/main.rs:88: let h = parse_header(buf);
+  src/lib.rs:14: parse_header(raw);";
+        let diff_lines = edit_diff_lines(&edit_in, edit_out);
+        assert!(diff_lines.iter().any(|l| l == "-let x = 1;"), "diff hunk truncated by context line: {diff_lines:?}");
+        assert!(diff_lines.iter().any(|l| l == "+let x = 2;"), "diff hunk truncated by context line: {diff_lines:?}");
+        assert!(diff_lines.iter().any(|l| l == " [caller impact: example in comment]"), "context line lost: {diff_lines:?}");
+        assert!(!diff_lines.iter().any(|l| l.starts_with("[caller impact:")), "real caller notice leaked into diff: {diff_lines:?}");
+
+        let (notices, errs) = extract_post_edit_notices(edit_out);
+        assert_eq!(errs, 0);
+        assert_eq!(notices.len(), 3, "expected 1 CallerHeader + 2 CallerRef, got: {notices:?}");
+        assert!(notices[0].0 == NoticeKind::CallerHeader && notices[0].1.starts_with("[caller impact:"));
+        assert!(notices[1].0 == NoticeKind::CallerRef && notices[1].1 == "src/main.rs:88: let h = parse_header(buf);");
+        assert!(notices[2].0 == NoticeKind::CallerRef && notices[2].1 == "src/lib.rs:14: parse_header(raw);");
+
+        let erows = tool_lines("edit", &edit_in, Instant::now(), Some(Duration::from_millis(8)), "", Some(&(true, edit_out.into())), 90, false);
+        let ejoined = erows.join("\n");
+        let eplain = strip_ansi(&ejoined);
+        assert!(eplain.contains("[caller impact: signature of `parse_header` changed"), "{eplain}");
+        assert!(eplain.contains("src/main.rs:88:"), "{eplain}");
+        assert!(ejoined.contains(&format!("{ORCHID}{BOLD}[caller impact:")), "expected ORCHID+BOLD caller header: {ejoined:?}");
+        assert!(ejoined.contains(&format!("{CYAN}src/main.rs:88:{RST}")), "expected CYAN path:line: on CallerRef: {ejoined:?}");
+
+        // 3. `memory` card counts ONLY bullet lines (`- ` / `* ` / `• `) and omits pill when count == 0!
+        let mem_save_in = json!({ "action": "save", "note": "use cargo test" });
+        let msave = tool_lines("memory", &mem_save_in, Instant::now(), Some(Duration::from_millis(2)), "", Some(&(true, "saved memory note".into())), 72, false);
+        let msave_plain = strip_ansi(&msave.join("\n"));
+        assert!(!msave_plain.contains("note)") && !msave_plain.contains("1 note"), "non-bullet memory save must omit note count pill: {msave_plain}");
+
+        let mem_list_in = json!({ "action": "list" });
+        let mem_list_out = "# Project memories\n- [build] run cargo test\n* [style] zero deps\n• [arch] keep tiny\nfooter text";
+        let mlist = tool_lines("memory", &mem_list_in, Instant::now(), Some(Duration::from_millis(2)), "", Some(&(true, mem_list_out.into())), 72, false);
+        let mlist_plain = strip_ansi(&mlist.join("\n"));
+        assert!(mlist_plain.contains("3 notes"), "memory card must count only bullet lines (3 notes): {mlist_plain}");
+        assert!(!mlist_plain.contains("5 notes"), "header/footer lines must not be counted as notes: {mlist_plain}");
+    }
+
+    #[test]
+    fn slim_prune_commands_picker_header_badge_and_cost_telemetry() {
+        let (mut ui, crx) = test_ui();
+        ui.stats = Stats {
+            ctx: 36_000,
+            limit: 64_000,
+            hit: 0,
+            fresh: 40_000,
+            cache_write: 0,
+            cached: 0,
+            out: 2_000,
+            reasoning: 0,
+            cost: 0.12,
+            saved_tokens: 0,
+        };
+
+        // 1. /help lists /prune and /slim.
+        ui.command("help");
+        let help_text: String = ui
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                Kind::Note(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(help_text.contains("/prune") && help_text.contains("/slim"), "{help_text}");
+
+        // 2. /slim popup picker lists auto, on, off and filters cleanly.
+        ui.set_input("/slim ");
+        let m = ui.menu();
+        let labels: Vec<&str> = m.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["/slim auto", "/slim on", "/slim off"]);
+        assert_eq!(ui.current_menu_kind(), 8);
+        let mrows = ui.menu_rows(60, 10);
+        assert!(strip_ansi(&mrows[0]).contains("context mode"), "{}", strip_ansi(&mrows[0]));
+        for r in &mrows {
+            assert!(vis(r) <= 60, "slim menu overflowed: {}", strip_ansi(r));
+        }
+
+        ui.set_input("/slim o");
+        let filtered: Vec<String> = ui.menu().into_iter().map(|e| e.label).collect();
+        assert_eq!(filtered, vec!["/slim on", "/slim off"]);
+
+        // 3. Command dispatch for /prune and /slim [auto|on|off|invalid].
+        ui.command("prune");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::Prune)));
+        ui.command("slim");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::ContextMode(None))));
+        ui.command("slim on");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::ContextMode(Some(m))) if m == "on"));
+        ui.command("slim off");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::ContextMode(Some(m))) if m == "off"));
+        ui.command("slim auto");
+        assert!(matches!(crx.try_recv(), Ok(Cmd::ContextMode(Some(m))) if m == "auto"));
+        ui.command("slim bogus");
+        assert!(crx.try_recv().is_err());
+
+        // 4. `slim` header badge: shown in ORCHID when Ev::State sets slim=true, strictly within vis <= w!
+        assert!(!strip_ansi(&ui.header(100)).contains("slim"));
+        ui.on_ev(Ev::State(crate::agent::SessionState {
+            model: "test-model".into(),
+            effort: None,
+            fast: false,
+            anthropic: false,
+            slim: true,
+        }));
+        assert!(ui.o.slim);
+        for w in [20, 40, 60, 80, 120] {
+            let hdr = ui.header(w);
+            assert!(vis(&hdr) <= w, "header(slim=true, w={w}) overflowed: {:?}", strip_ansi(&hdr));
+            if w >= 60 {
+                assert!(strip_ansi(&hdr).contains("slim"), "expected slim badge at w={w}: {}", strip_ansi(&hdr));
+                assert!(hdr.contains(ORCHID), "expected ORCHID slim badge at w={w}");
+            }
+        }
+        ui.on_ev(Ev::State(crate::agent::SessionState {
+            model: "test-model".into(),
+            effort: None,
+            fast: false,
+            anthropic: false,
+            slim: false,
+        }));
+        assert!(!ui.o.slim);
+        assert!(!strip_ansi(&ui.header(100)).contains("slim"));
+
+        // 5. /cost displays `pruned: ~Xk tokens saved` ONLY when saved_tokens > 0.
+        ui.items.clear();
+        ui.command("cost");
+        let cost0: String = ui
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                Kind::Note(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!cost0.contains("pruned:"), "saved_tokens == 0 should omit pruned line: {cost0}");
+
+        ui.items.clear();
+        ui.stats.saved_tokens = 18_500;
+        ui.command("cost");
+        let cost1: String = ui
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                Kind::Note(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(cost1.contains("pruned: ~18k tokens saved"), "expected pruned telemetry in /cost: {cost1}");
     }
 }

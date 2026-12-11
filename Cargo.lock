@@ -7,6 +7,7 @@ name = "atom"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "ring",
  "serde_json",
  "unicode-width",
  "ureq",

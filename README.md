@@ -3,12 +3,12 @@
 A tiny, fast terminal coding agent. One 3.5 MB static binary, starts in about half a millisecond, and talks to any model: Claude, OpenAI-compatible APIs, or local servers.
 
 ```
-◆ atom  anthropic/claude-fable-5  ~/code/app          ctx 41k/256k · cache 96%
+✦ atom  anthropic/claude-fable-5  ~/code/app      ✓ verified · ⌘ lsp · ctx 41k/256k · cache 96%
 > fix the flaky parser test and run the suite
-● grep(fn parse_header src)
-● read(src/parser.rs)
-● edit(src/parser.rs)
-● bash(cargo test)
+✓ ⌘ Symbol(references parse_header)
+✓ ◈ Read(src/parser.rs)
+✓ ✎ Edit(src/parser.rs)  +2 -1 · 12ms
+✓ ❯ Bash(cargo test)
 Fixed: the header parser assumed a trailing newline (src/parser.rs:88). 214 tests pass.
 ```
 
@@ -26,8 +26,7 @@ Runs on Linux, macOS and Windows; CI builds and tests all three and keeps the bi
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | Commands run in | bash | bash | Git Bash if installed, else PowerShell |
-| `sudo` in commands | pkexec password window | macOS password dialog | – |
-| Spotting input prompts | exact (via `/proc`) | from the output | from the output |
+| `sudo` in commands | one pkexec prompt, then passwordless for the session | macOS password dialog | – |
 | Config | `~/.config/atom` | `~/.config/atom` | `%APPDATA%\atom` |
 | Claude Code login | `~/.claude` | Keychain | `~/.claude` |
 
@@ -36,43 +35,86 @@ Runs on Linux, macOS and Windows; CI builds and tests all three and keeps the bi
 `atom login` shows your current setup and lists what it finds on the machine. It checks the choice by listing its models, then makes it the default or adds it next to your current one, keeping the rest of your config. Choices:
 
 - **Claude Code login** (your subscription). Note that using it outside Claude Code may break Anthropic's terms.
+- **Google / Antigravity subscription** (Google sign-in). If the `agy` (Antigravity CLI) is already signed in, atom reuses that login instead of asking again — on Linux from the GNOME keyring, on macOS from the Keychain, or from `~/.gemini/oauth_creds.json` — and prints the account it found. Models are whatever the installed CLI reports (`agy models`); a configured model it no longer offers falls back to `gemini-4-neon-high` with a note.
 - **API keys** in the environment: Anthropic, OpenAI, OpenRouter, Groq, DeepSeek, Mistral, Gemini, xAI, Together, Fireworks, Cerebras, Moonshot, Z.ai, DashScope, NVIDIA, Hugging Face.
 - **Providers configured in OpenCode** and Codex's API key.
 - **Local servers**: Ollama, LM Studio, llama.cpp, vLLM.
 - **Any OpenAI-compatible endpoint** by URL.
 
-All providers' models are in one `/model` list: pick a name and atom switches to the provider that has it (`provider:model`, for example `ollama:qwen3:8b`, picks one explicitly). Context windows are discovered per model (local servers report what they actually loaded), and atom compacts at 80% of the window or 256k tokens, whichever is smaller.
+All providers' models are in one `/model` list: pick a name and atom switches to the provider that has it (`provider:model`, for example `ollama:qwen3:8b`, picks one explicitly). Context windows are discovered per model (providers' `/models`, local servers reporting what they actually loaded, and a built-in table), and a bigger reported window always wins over a smaller `context_window` in `config.json`. For OpenAI models, atom natively supports `/v1/responses` (`previous_response_id` continuation and `reasoning.encrypted_content` continuity across turns, with automatic fallback to `/chat/completions`; configurable via `--wire auto|responses|completions`).
 
 ## Using it
 
 | Key | |
 |---|---|
 | `enter` | send; while busy, queue (queued messages go together as one) |
-| `ctrl+enter` | send everything queued now: a running command moves to the background, a generating model is interrupted |
+| `ctrl+enter` / `alt+s` | send everything queued now: a running command moves to the background, a generating model is interrupted (`alt+s` works without Kitty keyboard support) |
+| `ctrl+x` | pop the last queued message back into the editor |
 | `esc` | interrupt |
 | `ctrl+b` | move a running command to the background |
 | `shift+tab` | toggle auto-accept for tool calls |
+| `ctrl+e` / `alt+e` | expand or collapse tool outputs and diffs (`ctrl+e` when input is empty, `alt+e` anytime) |
 | `ctrl+o` | expand reasoning |
 | `ctrl+v` | paste a clipboard image |
+| `ctrl+y` | yank text killed with `ctrl+u`/`k`/`w` or `alt+d` |
+| `@file` | fuzzy-complete workspace file paths |
 | `!cmd` | run a shell command yourself; its output joins the next turn |
 
-Commands: `/model`, `/effort`, `/fast`, `/compact`, `/clear`, `/resume`, `/fork`, `/agents`, `/providers`, `/mcp`, `/login`, `/help`.
+The Nebula Violet TUI opens with an animated 3D ASCII/Braille atom welcome screen and renders syntax-highlighted Markdown, aligned tables, line-numbered background-tinted diff cards (with inline LSP diagnostic and caller-impact highlights), and live header badges for verification status (`✓ verified` / `● unverified`) and active LSP servers (`⌘ lsp`). Approval prompts show diff previews and flag dangerous commands (disabling Enter and Always).
 
-From the shell: `atom -c` continues the last session here, `atom -r` picks one, `atom -p "prompt"` runs once and prints, `atom models` and `atom mcp` list what's available.
+Commands: `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/providers`, `/mcp`, `/login`, `/help`.
+
+- `/prune` instantly masks stale old tool outputs with zero API calls (lossless on disk).
+- `/slim [auto|on|off]` switches context diet mode: `on` (`slim`, default — always pruning stale/old tool outputs), `auto` (cache-aware, auto-slimming on uncached providers), or `off` (`cache`, strict append-only).
+- `/review` runs an adversarial review of your current git diff for bugs, edge cases, and broken callers.
+- `/map [query]` shows a PageRank-ranked repository map of key files and symbol signatures.
+- `/lsp` inspects active/detected language servers and current diagnostic counts.
+- `/memory` lists persistent project lessons learned for the current repository.
+
+From the shell: `atom -c` continues the last session here, `atom -r [ID]` picks or resumes a session, `-m provider:model` and `--effort LEVEL` override model and reasoning effort, `--wire auto|responses|completions` selects the OpenAI wire protocol, `--sandbox` isolates shell commands inside an OS sandbox (`bwrap` on Linux / `sandbox-exec` on macOS), `--no-lsp` disables the built-in LSP client, `--slim` starts in aggressive context-diet mode, `atom -p "prompt"` runs once and prints (reads piped stdin; add `--json` for structured output), `atom models` lists models across all configured and discovered providers, `atom mcp` lists MCP tools, and `atom serve` / `atom pair` connect machines (below).
 
 ## Tools
 
-The model gets dedicated tools, so it rarely needs the shell for files:
+The model calls dedicated tools directly: `read`, `grep`, `glob`, `symbol`, `edit`, `write`, `patch`, `files`, `bash`, `elevate`, `job`, `todo`, `memory`, `fetch`, `search`, `ask`, `task`, `agent`, `make_tool`, `settings`, and `python`.
 
-- **Files and search:** `read` (files, directories; long files end with an outline of their definitions so the model reads only the ranges it needs), `grep`, `glob`, `edit` (several replacements at once), `write`, `patch` (multi-file diffs), `files` (move, copy, delete).
-- **Running things:** `bash` runs detached, with no terminal. When a command stops for input, atom shows you the prompt and you answer or decline; `sudo` asks through pkexec. Long commands move to the background and report when they finish. `python` is a persistent session like a notebook: variables persist and plots come back as images.
-- **Web:** `fetch`, `search`.
-- **Planning and people:** `todo`, `ask` (the model asks you a question).
-- **Self-tuning:** `settings` lets the model change its own session: effort, model, compaction point, how much tool output it sees, read size, subagent model, reminder interval. `make_tool` turns a repeated command sequence into a project tool (`my_<name>`); parameters arrive as quoted shell variables, tools are stored in atom's data folder rather than the repo, and running one asks for approval like `bash`.
-- **Delegation:** `task` runs a subagent, optionally as a fork that shares your context and prompt cache, or in the background. `agent` runs a team (below).
+- **Reading, symbols and edits:** `read` handles files, directories, surgical `symbol:` spans and batched `paths`; a long file ends with an outline of its definitions. `symbol` is a zero-dependency built-in LSP (`definition`, `references`, `hover`, `diagnostics`, `symbols`, `outline`) with a PageRank repo-map fallback. `edit` checks that the file was read and hasn't changed on disk since, and attaches fresh post-edit LSP diagnostics plus cross-file caller impact warnings when a public signature changes.
+- **Running things:** `bash` runs detached, with no terminal and no stdin (anything that reads input sees end of input, so nothing blocks on a prompt; `ask` is the way to ask the user). Long commands move to the background and report when they finish; only a bare `sleep` poll and a command that would kill atom or its own shell are refused. Checking a background job with `job` never blocks: it returns the output printed since your last check plus the status (`running` / `exited`), so the agent can look, decide, and keep working — the job pushes its result when it finishes.
+- **Root:** `elevate` runs a command as root. The first call asks for your password once in a desktop dialog (pkexec) and installs a session `NOPASSWD` rule; every later `elevate` (and any `sudo` inside bash) then runs with no prompt, and the rule is removed when atom exits.
+- **Python:** a persistent session, like a notebook — variables and imports survive between calls, the value of the last expression is shown, and matplotlib figures come back as images. Every script runs under a real time limit (`timeout`, default 60 s): one that outlives it is interrupted with a `Timeout` error, the variables it set are kept, and the UI never sits on a hung call.
+- **Web, planning, people:** `fetch`, `search`, `todo`, `memory` (persistent per-repo lessons surfaced in context) and `ask`.
+- **Self-tuning and delegation:** `settings` (effort, model, compaction point, output cap, read size, subagent model), `make_tool` (turns a repeated command sequence into a project tool `my_<name>`), `task` (subagent, optionally forked or in the background) and `agent` (teams).
 - **MCP:** servers from your config, over stdio or streamable HTTP. Big servers sit behind one `mcp` tool so their schemas don't ride along in every request.
 
+### Code mode (opt-in)
+
+`atom --code-mode`, or `"code_mode": true` in `config.json`, gives the model **one** tool — `python` — and every other tool becomes a method on `atom` inside it: `atom.read(path=...)`, `atom.grep(...)`, `atom.edit(...)`, `atom.bash(...)`, `atom.elevate(...)`, `atom.call('mcp__server__tool', ...)`, and `atom.tools()` / `atom.help(name)` to discover the rest. Why: one schema (~8 KB instead of ~16 KB), and one round trip for a whole batch of work — a script chains as many calls as it likes and `print`s only the answer, so file bodies and search dumps never enter the conversation. Intermediate values stay in Python between calls.
+
+- **Parallel:** `atom.parallel({'a': ('read', {'path': 'src/main.rs'}), 'b': ('grep', {'pattern': 'fn x', 'path': 'src'})})` runs the calls at once on threads and returns `{key: output}`; a failing call reports its error and maps to `None`.
+- **Approval:** a script that only reads (`atom.read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any script that could change the machine asks once, and that one yes covers every call inside it.
+- **Cannot get stuck:** every script has a deadline (the driver interrupts it), nested calls are capped to what is left of that budget and time out on the socket, `python` can't be called from inside `python`, a blocked session errors after a bounded wait instead of waiting forever, and a panicking tool is reported as an error instead of leaving the call spinning. Without `python3` on PATH, atom ignores `--code-mode` with a warning and sends the individual tools.
+
 Independent calls run in parallel; edits to the same file keep their order.
+
+## Reliability & Anti-Hallucination Guardrails
+
+- **Verified Session Ledger:** tracks every file read, edited, and command run (with exit codes) across turns, driving the live `✓ verified` / `● unverified` header indicator and surviving compaction.
+- **Claim-vs-Evidence Truth Gate:** a pre-stop gate catches unfinished todos, unverified code edits, and replies that claim tests or builds passed without an actual passing run observed after the latest edit.
+- **Adaptive Effort Escalation:** automatically steps reasoning effort up when the agent hits repeated failures or stuck loops, then settles back once unstuck.
+- **Reactive Execution Rules:** background jobs and subagents push completion events directly to the model; anti-polling and anti-sleep bash rules prevent wasteful sleep-poll loops and accidental self-kill commands.
+
+## Skills
+
+Skills are folders with a `SKILL.md`, in Claude Code's format. atom reads them from `.atom/skills` and `.claude/skills` in the project, its own `skills` folder in the config directory, and `~/.claude/skills`. The system prompt lists only each skill's name and description; the model loads a skill's text with the `skill` tool when the task calls for it, so an unused skill costs one line.
+
+```sh
+atom skills                     # installed and suggested skills
+atom skills add --suggested     # taste-skill, impeccable, humanizer, ponytail, caveman
+atom skills add owner/repo/path # any skill on GitHub (needs git; fetches only that folder)
+atom skills search anti slop    # browse GitHub for skills
+atom skills remove NAME
+```
+
+Installed skills are third-party instructions the model will follow: read one before you install it. `.source` in each folder records the repository and commit.
 
 ## Teams
 
@@ -87,11 +129,37 @@ The model can run persistent agents in parallel, each on any provider's model:
 
 An agent's model runs on the provider that lists it; if that provider rejects the model, the agent falls back to the main model and says so.
 
+## Clustering
+
+Pair atom on two machines, on a LAN or Tailscale, and the model on one can use the other, whatever its OS:
+
+```sh
+# on the machine to be used
+atom serve                      # listens on its Tailscale address, port 7477
+atom serve --addr 192.168.1.20  # or on a LAN address
+# it prints a one-time code; on the other machine
+atom pair 100.101.102.103 k7mq2xhp
+```
+
+The model then has a `peer` tool: `run` runs any of its tools there (`bash`, `read`, `edit`, `python`, …), `ask` messages the model on that machine, which works there and replies (the conversation continues across asks), and `info` shows its OS, folder, shell and model. `run` and `ask` ask for approval unless auto-accept is on.
+
+A paired machine has full access to the serving one: commands, files and its model. Pair only machines you control. Pairing is an X25519 key exchange authenticated by the code (valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request is signed with the shared secret, expires after 60 seconds and is never accepted twice. Requests are signed, not encrypted: on Tailscale the connection is encrypted, on a plain LAN anyone on the network can read the traffic. `atom serve` never listens on every interface by itself.
+
 ## Sessions
 
-Sessions are saved per directory after every step (atomically, so a power loss keeps the last full step). `/resume` also lists Claude Code, Codex, OpenCode and InfiniteOC sessions for the directory: continue them in atom and the new turns are written back, so the original tool can continue too.
+Sessions are saved per directory after every step (atomically, so a power loss keeps the last full step). `/resume` also lists Claude Code, Codex, OpenCode and InfiniteOC sessions for the directory: continue them in atom and the new turns are written back, so the original tool can continue too. `/search` searches past sessions in the current directory and `/export` saves a session as Markdown.
 
-Compaction keeps the newest exchanges verbatim, summarizes the rest, and carries your own messages and the list of touched files over word for word. The full transcript stays on disk (`transcript.md` in the session folder) and the summary points the model to it.
+File-mutating turns record automatic checkpoints, so `/undo` (or `/rewind`) restores files on disk and rewinds the conversation (with `/checkpoints` listing every restore point). Compaction keeps the newest exchanges verbatim, summarizes the rest, and carries your own messages, unfinished todos and the list of touched files over word for word. The full transcript stays on disk (`transcript.md` in the session folder) and the summary points the model to it.
+
+## Context and auto-compaction
+Every chat request re-sends the whole conversation, so the context size *is* the bill. atom compacts automatically, and the point is derived rather than guessed:
+
+- **The window is real.** It comes from what the provider reports for the model, the local server's loaded size, or the built-in table, and never shrinks below `context_window`. That window is the hard ceiling (88% of it, leaving room for the reply); a window learned from a real "too long" error wins over everything for the rest of the session.
+- **The budget is 64–80k, priced.** A compaction costs one pass over the context (cheap when the provider bills cache reads at a fraction, full price when it doesn't) plus the summary it writes, and it pays off once the tokens it drops would otherwise be re-sent for a few more turns. That break-even is `≈ (summary cost + kept tail) / (1 − 1/horizon)`, and it decides where in the band the budget sits: 64k when every re-sent token is billed at full price, up to 80k when a re-sent token costs a tenth, scaled by the share of the last prompt the provider actually served from cache. A bigger window never buys a bigger budget — filling a 1M window would cost money and buy nothing. A window too small for the band is its own limit.
+- **Pruning comes first.** Stale tool output is slimmed without a model call, and only what survives that gets summarized.
+- **The handoff is dense, not lossy.** The summary is written as notes, not prose: one fact per line, every path, `path:line`, symbol, command, value and error string copied character for character, verified results marked as such, failed approaches kept so they aren't retried. The newest eighth of the budget stays verbatim (the current exchange and its tool results), and the rest is carried mechanically: the user's own messages, unfinished todos, verified state, files touched, and the full transcript on disk. `/cost`, the footer and the `[atom: …]` note show the point in force.
+
+`/compact` forces it, `/prune` only prunes, and `settings` (`compact_at`) pins an explicit budget for one session.
 
 ## Configuration
 
@@ -117,24 +185,32 @@ Compaction keeps the newest exchanges verbatim, summarizes the rest, and carries
 
 | Key | Meaning |
 |---|---|
-| `auth` | `claude` (Claude Code login), `anthropic` (API key) or `openai` (any OpenAI-compatible API) |
+| `auth` | `claude` (Claude Code login), `anthropic` (API key), `google` (Google/Antigravity subscription) or `openai` (any OpenAI-compatible API) |
 | `base_url`, `api_key`, `model` | the endpoint; `api_key` may be `$ENV_VAR` |
 | `providers` | more providers by name, each with `auth`, `base_url` and `api_key`; their models join `/model` |
 | `subagent_model` | default model for subagents and agents |
 | `effort`, `max_tokens`, `fast`, `show_thinking` | request options |
-| `compact_at` or `context_window` | override the discovered context size |
+| `compact_at` | an explicit compaction budget in tokens (turns auto-compaction off); `0` or unset keeps it automatic |
+| `context_window` | the model's real window, when the provider doesn't report one (a fact, not a budget: a bigger reported window wins) |
+| `compact_cap` | optional ceiling on the derived budget (`0` = the 64–80k band) |
+| `working_set` | optional hard ceiling on the context sent per request (`0` = off; the adaptive point normally makes this unnecessary) |
+| `context_mode` | context diet mode: `slim` (default — always prune stale/old tool outputs), `auto` (cache-aware with automatic slimming on uncached providers), or `cache` (strict append-only) |
 | `keepalive_min` | keep the prompt cache warm while idle (off by default: each ping resends the context) |
 | `threads`, `fallbacks`, `eager_tools` | Anthropic API features, on by default only for api.anthropic.com |
-| `brave_api_key` | Brave Search for the search tool (DuckDuckGo otherwise) |
+| `wire` | OpenAI wire protocol: `auto` (default), `responses`, or `completions` |
+| `code_mode` | route tool calls through one `python` tool (`atom.*` API) instead of one schema per tool; default `false`: the model gets every tool directly *and* `atom.*` inside `python` for chains; `true` keeps only `python` |
+| `lsp`, `sandbox`, `adaptive_effort` | enable/disable built-in LSP (`true`), OS shell sandbox (`false`), and adaptive effort escalation (`true`) |
+| `brave_api_key`, `google_cse_key` + `google_cse_cx`, `tavily_api_key`, `searx_url` | search tool engines, tried in that order (also `BRAVE_API_KEY`, `GOOGLE_CSE_KEY`/`GOOGLE_CSE_CX`, `TAVILY_API_KEY`, `SEARXNG_URL`); without them it falls back to DuckDuckGo, then to keyless Stack Exchange, Hacker News and Wikipedia |
 | `mcp_servers` | MCP servers, in Claude Code's `mcpServers` format |
+| `peers` | paired machines, written by `atom pair` and `atom serve` (holds secrets; the file is private) |
 
 Project instructions come from `AGENTS.md` (or `CLAUDE.md`) in each directory from the repository root down to the working directory.
 
 ## Design
 
-- **Light:** four crate dependencies (crossterm, serde_json, ureq, unicode-width), no async runtime. The binary is 3.5 MB and idles with no CPU.
+- **Light:** five crate dependencies (crossterm, ring, serde_json, ureq, unicode-width), no async runtime. The binary is 3.5 MB and idles with no CPU.
 - **Fast:** tool calls start while the model is still streaming, independent calls run in parallel, and connections are reused.
-- **Cheap:** the history is append-only, so the prompt cache keeps hitting. On Anthropic's API, message threads send only new turns. Repeated reads, searches and unchanged command output come back as short notices.
+- **Cheap:** slim mode is on by default — zero-LLM-call micro-pruning continuously strips superseded file reads, old bulky tool outputs, and completed-turn reasoning while keeping full discovered context window headroom (up to 400k), with `/prune`, `/slim [auto|on|off]`, 2-breakpoint prompt caching (including Anthropic over OpenRouter), and live token/cost/saved-tokens tracking (`/cost` and the header gauge). On Anthropic's API, message threads send only new turns. Repeated reads, searches and unchanged command output come back as short notices.
 
 ## Development
 
@@ -149,12 +225,15 @@ The code is in `src/`:
 | File | |
 |---|---|
 | `main.rs` | command line |
-| `tui.rs` | the full-screen interface |
-| `agent.rs` | conversations, the tool loop, subagents, compaction, sessions |
-| `api.rs` | Anthropic and OpenAI-compatible streaming, model discovery |
-| `tools.rs` | built-in tools |
+| `tui.rs` | Nebula Violet full-screen interface, 3D ASCII atom, diff cards |
+| `agent.rs` | conversations, tool loop, verification ledger & truth gate, subagents, compaction, sessions |
+| `api.rs` | Anthropic, OpenAI `/v1/responses` and Chat Completions streaming, model discovery |
+| `tools.rs` | built-in tools (`read`, `symbol`, `memory`, `edit`, `bash`, sandboxing, checkpoints) |
+| `lsp.rs` | zero-dependency LSP client, post-edit diagnostics and IDE queries |
+| `repomap.rs` | multi-language symbol graph, PageRank repo-map, surgical spans and caller lookup |
 | `team.rs` | agent teams, messages, votes |
 | `mcp.rs` | MCP client |
+| `cluster.rs` | pairing machines, the `peer` tool |
 | `providers.rs` | provider discovery |
 | `config.rs` | config and login |
 | `interop.rs` | Claude Code, Codex and OpenCode sessions |
