@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="#install">Install</a> &nbsp; / &nbsp;
-  <a href="#one-bug-two-branches">Walkthrough</a> &nbsp; / &nbsp;
+  <a href="#demos">Demos</a> &nbsp; / &nbsp;
   <a href="docs/manual.md">Manual</a> &nbsp; / &nbsp;
   <a href="https://github.com/riz3y0/atom/releases">Releases</a> &nbsp; / &nbsp;
   <a href="https://github.com/riz3y0/atom/actions/workflows/ci.yml">Builds</a>
@@ -55,20 +55,31 @@ Run these from a project you trust. Choose a [provider](docs/manual.md#providers
 > [!IMPORTANT]
 > Atom can change files and run commands with your permissions. Review approvals before accepting. Keep auto-accept off while exploring. The optional `--sandbox` limits shell commands on supported systems. It does not isolate every tool.
 
-## One bug, two branches
+## Demos
 
-Suppose a parser test fails only on the last line of a file. You have two plausible fixes and want to try both.
+### From a failing case to a passing check
 
-| In Atom | What happens |
-| --- | --- |
-| `/map parser` | Find the definitions worth reading. |
-| `!cargo test parser` | Run the failing case yourself. Atom sees the output on the next turn. |
-| `/fork` | Save a separate conversation for the experiment. Both sessions share the working directory. |
-| `Try fixing the reader in @src/parser.rs` | Follow the diff as Atom edits. Press **Alt+E** to expand it. |
-| **F2** | Inspect the command, outcome, and touched files. |
-| `/checkpoints` → `/undo` | Restore checkpointed edits before trying the other approach. Shell side effects stay on disk. |
+A slug generator turns three spaces between words into three hyphens, producing `night---sky`. Watch Atom find the file, change the whitespace handling, and run two tests. Press **F2** to see which command passed and which file changed.
 
-Close the terminal and pick up here with `atom -c`. Use `atom -r` to choose between saved conversations.
+<details>
+<summary>▶ Play the edit and verification demo · 14 seconds</summary>
+
+![Atom completes a file path, edits slug.py, runs two unit tests and opens the F2 session view](docs/run.gif)
+
+</details>
+
+### Bring a prompt back without running it
+
+Press **Ctrl+R**, type a word you remember, and press **Enter** to put the matching prompt back in the editor. Type `/` to browse commands or narrow the list to `/map`.
+
+<details>
+<summary>▶ Play the keyboard demo · 9 seconds</summary>
+
+![Atom searches prompt history for spaces, restores the matching draft and filters slash commands](docs/keys.gif)
+
+</details>
+
+Both recordings use the Atom terminal interface in a temporary project. A scripted local provider supplied the model responses. Atom performed the file edit and ran the tests with auto-accept enabled for the demo.
 
 ## While it works
 
@@ -81,6 +92,12 @@ Close the terminal and pick up here with `atom -c`. Use `atom -r` to choose betw
 | **Esc** | Interrupt the current turn or close a panel. |
 
 Prefer a quieter terminal? Set `ATOM_REDUCED_MOTION=1`. For scripts, `atom -p "Summarize the changes" --json` returns the response, session ID, usage, and verification evidence. Command excerpts can contain sensitive data.
+
+## Leave a trail
+
+Use `/fork` to try a different approach in a separate conversation. Both sessions share the working directory. Check `/checkpoints` before using `/undo` to restore files. Shell side effects stay on disk.
+
+Resume the last conversation with `atom -c`, or choose a saved session with `atom -r`.
 
 ## Under the hood
 
