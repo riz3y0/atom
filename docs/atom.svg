@@ -1,0 +1,25 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="title">
+<title id="title">atom · A coding agent for your terminal</title>
+<defs>
+  <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="12" cy="12" r="1" fill="#404454"/></pattern>
+  <radialGradient id="field"><stop stop-color="#9586c5" stop-opacity=".28"/><stop offset="1" stop-color="#15161b" stop-opacity="0"/></radialGradient>
+  <linearGradient id="orbit"><stop stop-color="#ae98e4"/><stop offset=".5" stop-color="#f8f2ff"/><stop offset="1" stop-color="#91d8cc"/></linearGradient>
+  <g id="ring" stroke="url(#orbit)" fill="none">
+    <ellipse rx="198" ry="57" stroke-width="2.5"/>
+    <ellipse rx="210" ry="66" stroke-dasharray="2 7" opacity=".55"/>
+    <circle cx="198" cy="0" r="7" stroke="#18181c" fill="#ace0d7" stroke-width="3"/>
+  </g>
+</defs>
+<rect width="1200" height="340" fill="#141519"/>
+<rect x="600" width="600" height="340" fill="url(#grid)"/>
+<circle cx="891" cy="170" r="310" fill="url(#field)"/>
+<g transform="translate(890 170) rotate(-13) scale(.78)">
+  <use xlink:href="#ring"/><use xlink:href="#ring" transform="rotate(60)"/><use xlink:href="#ring" transform="rotate(120)"/>
+  <circle r="23" fill="#201d2d" stroke="#cebbef"/><circle r="14" fill="#f3edff"/>
+</g>
+<g font-family="DejaVu Sans Mono,monospace">
+  <text x="64" y="194" font-size="154" font-weight="bold" letter-spacing="-13" fill="#f3f2f6">atom</text>
+  <path d="M413 182h64" stroke="#abdacf" stroke-width="15"/>
+  <text x="74" y="260" fill="#c6c7d5" font-size="24">A coding agent for your terminal</text>
+</g>
+</svg>
