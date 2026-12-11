@@ -1,0 +1,59 @@
+name: Publish Atom
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful main CI run to publish (can still be running)
+        required: true
+      version:
+        description: Release tag
+        required: true
+        default: v0.1.0
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.ref == 'refs/heads/main'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id }}
+      TAG: ${{ inputs.version }}
+    steps:
+      - name: Verify the source and wait for every platform
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          info=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          jq -e '.path == ".github/workflows/ci.yml" and .head_branch == "main" and .event == "push"' <<< "$info"
+          echo "SOURCE=$(jq -r .head_sha <<< "$info")" >> "$GITHUB_ENV"
+          while [ "$(jq -r .status <<< "$info")" != completed ]; do
+            sleep 25
+            info=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          done
+          jq -e '.conclusion == "success"' <<< "$info"
+      - name: Publish tested binaries and checksums
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --dir artifacts
+          files=(atom-linux-x86_64 atom-macos-arm64 atom-windows-x86_64.exe)
+          for file in "${files[@]}"; do
+            cp "artifacts/$file/$file" "$file"
+            test -s "$file"
+          done
+          file atom-linux-x86_64 | grep 'ELF 64-bit'
+          file atom-macos-arm64 | grep 'Mach-O 64-bit'
+          file atom-windows-x86_64.exe | grep 'PE32+'
+          sha256sum "${files[@]}" > SHA256SUMS
+          for script in install.sh install.ps1; do
+            gh api "repos/$GH_REPO/contents/$script?ref=$SOURCE" -H 'Accept: application/vnd.github.raw+json' > "$script"
+            grep -F "${TAG#v}" "$script"
+          done
+          gh release create "$TAG" --target "$SOURCE" --title "Atom $TAG" \
+            --notes "A terminal coding agent for Linux, Apple silicon and Windows. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
+            "${files[@]}" SHA256SUMS install.sh install.ps1
