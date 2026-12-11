@@ -1233,7 +1233,7 @@ fn rand_bytes(b: &mut [u8]) {
     }
 }
 
-fn uuid4() -> String {
+pub(crate) fn uuid4() -> String {
     let mut b = [0u8; 16];
     rand_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -1242,7 +1242,7 @@ fn uuid4() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-fn iso_now() -> String {
+pub(crate) fn iso_now() -> String {
     let ms = now_ms();
     let (y, m, d) = crate::agent::civil((ms / 86_400_000) as i64);
     let t = (ms % 86_400_000) / 1000;

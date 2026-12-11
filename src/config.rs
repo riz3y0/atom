@@ -30,6 +30,16 @@ const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json";
 const GOOGLE_CALLBACK_PORT: u16 = 36742;
 const GOOGLE_REDIRECT_URI: &str = "http://localhost:36742/oauth-callback";
+/// Public OAuth client of the Codex CLI, used to sign in with a ChatGPT
+/// account and spend its subscription quota.
+const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const OPENAI_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
+const OPENAI_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const OPENAI_CALLBACK_PORT: u16 = 1455;
+const OPENAI_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
+/// The Codex backend that serves ChatGPT-plan requests (Responses API).
+pub const CHATGPT_BASE: &str = "https://chatgpt.com/backend-api/codex";
+pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.2-codex";
 const GOOGLE_SCOPES: [&str; 5] = [
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -53,6 +63,9 @@ static CLAUDE_REJECTED_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static GOOGLE_TOKEN: OnceLock<Mutex<Option<(String, u64)>>> = OnceLock::new();
 static GOOGLE_REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static GOOGLE_REJECTED_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static CHATGPT_TOKEN: OnceLock<Mutex<Option<(String, String, u64)>>> = OnceLock::new();
+static CHATGPT_REFRESH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CHATGPT_REJECTED_TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static GOOGLE_PROJECT_CACHE: OnceLock<Mutex<String>> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -62,9 +75,16 @@ pub enum Auth {
     OpenAI,
     /// Google Antigravity subscription, via Google OAuth.
     Google,
+    /// ChatGPT subscription (Plus/Pro/...), via OpenAI OAuth like the Codex CLI.
+    ChatGpt,
 }
 
 impl Auth {
+    /// Speaks the OpenAI wire formats (chat completions or Responses).
+    pub fn openai_wire(self) -> bool {
+        matches!(self, Auth::OpenAI | Auth::ChatGpt)
+    }
+
     /// The `auth` value in config.json.
     pub fn name(self) -> &'static str {
         match self {
@@ -72,6 +92,7 @@ impl Auth {
             Auth::Anthropic => "anthropic",
             Auth::OpenAI => "openai",
             Auth::Google => "google",
+            Auth::ChatGpt => "chatgpt",
         }
     }
 }
@@ -302,6 +323,10 @@ pub fn home() -> PathBuf {
 /// $XDG_* when set; else Windows' %APPDATA% / %LOCALAPPDATA%, or ~/.config
 /// and ~/.local/share elsewhere (macOS included, like most CLI tools).
 fn xdg_in(home: &Path, var: &str, windows: &str, fallback: &str) -> PathBuf {
+    // Process-wide config overrides belong to the current user only.
+    if home != crate::config::home() {
+        return home.join(fallback).join("atom");
+    }
     let env = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
     env(var).or_else(|| if cfg!(windows) { env(windows) } else { None }).unwrap_or_else(|| home.join(fallback)).join("atom")
 }
@@ -349,8 +374,8 @@ pub fn load() -> Option<Config> {
 /// model/provider, so they are cleared unless explicitly set on the provider entry.
 pub fn for_provider(raw: &Value, p: &Provider) -> Option<Config> {
     let mut v = raw.clone();
-    let prev_oa = raw["auth"].as_str() == Some("openai");
-    let new_oa = p.auth == Auth::OpenAI;
+    let prev_oa = matches!(raw["auth"].as_str(), Some("openai" | "chatgpt"));
+    let new_oa = p.auth.openai_wire();
     let o = v.as_object_mut()?;
     for k in ["context_window", "compact_at", "threads", "eager_tools", "fast", "fallbacks"] {
         o.remove(k);
@@ -383,6 +408,7 @@ fn parse(v: &Value) -> Option<Config> {
         "anthropic" => Auth::Anthropic,
         "openai" => Auth::OpenAI,
         "google" => Auth::Google,
+        "chatgpt" => Auth::ChatGpt,
         _ => return None,
     };
     let base_url = match auth {
@@ -390,13 +416,14 @@ fn parse(v: &Value) -> Option<Config> {
         Auth::Anthropic => s("base_url").unwrap_or_else(|| "https://api.anthropic.com".into()),
         Auth::OpenAI => s("base_url").unwrap_or_else(|| "https://api.openai.com/v1".into()),
         Auth::Google => s("base_url").unwrap_or_else(|| ANTIGRAVITY_ENDPOINTS[0].into()),
+        Auth::ChatGpt => s("base_url").unwrap_or_else(|| CHATGPT_BASE.into()),
     }
     .trim_end_matches('/')
     .to_string();
     let api_key = s("api_key").map(|k| resolve_key(&k)).unwrap_or_default();
-    let oa = auth == Auth::OpenAI;
+    let oa = auth.openai_wire();
     // Anthropic-only extras stay off for other providers and proxies.
-    let official = auth != Auth::OpenAI && url_host(&base_url).eq_ignore_ascii_case("api.anthropic.com");
+    let official = !oa && url_host(&base_url).eq_ignore_ascii_case("api.anthropic.com");
     let flag = |k: &str, d: bool| v[k].as_bool().unwrap_or(d);
     // `compact_at` is the only explicit budget: `context_window` states the
     // model's real window (a fact), so it must not switch auto-compaction off.
@@ -442,7 +469,11 @@ fn parse(v: &Value) -> Option<Config> {
         compact_cap,
         search,
         subagent_model: s("subagent_model"),
-        model: s("model").unwrap_or_else(|| if auth == Auth::Google { DEFAULT_GOOGLE_MODEL.into() } else { DEFAULT_MODEL.into() }),
+        model: s("model").unwrap_or_else(|| match auth {
+            Auth::Google => DEFAULT_GOOGLE_MODEL.into(),
+            Auth::ChatGpt => DEFAULT_CHATGPT_MODEL.into(),
+            _ => DEFAULT_MODEL.into(),
+        }),
         auth,
         base_url,
         api_key,
@@ -539,6 +570,10 @@ pub fn login() -> Res<()> {
         println!("  {:>2}) {}", opts.len(), opts.last().unwrap().0);
     }
     println!("services:");
+    if !opts.iter().any(|o| o.1 == "chatgpt") {
+        opts.push(("chatgpt · ChatGPT subscription (OpenAI sign-in, like Codex)".into(), "chatgpt".into(), "chatgpt", CHATGPT_BASE.into(), None));
+        println!("  {:>2}) {}", opts.len(), opts.last().unwrap().0);
+    }
     opts.push(("google · Antigravity subscription (Google sign-in)".into(), "google".into(), "google", crate::config::ANTIGRAVITY_ENDPOINTS[0].into(), None));
     println!("  {:>2}) {}", opts.len(), opts.last().unwrap().0);
     for &(name, auth, base) in crate::providers::ENDPOINTS.iter() {
@@ -564,8 +599,15 @@ pub fn login() -> Res<()> {
             println!("using the Google sign-in from the Antigravity CLI (agy)");
         }
     }
+    if auth == "chatgpt" {
+        if chatgpt_login_exists(&home()) {
+            println!("using the existing ChatGPT sign-in ({})", chatgpt_creds_path(&home()).map(|p| p.display().to_string()).unwrap_or_default());
+        } else {
+            chatgpt_login()?;
+        }
+    }
     let mut p = json!({"auth": auth});
-    if !matches!(auth, "claude" | "google") {
+    if !matches!(auth, "claude" | "google" | "chatgpt") {
         let base = if base.is_empty() { ask("base url: ")? } else { base };
         if base.is_empty() {
             return Err("base url is required".into());
@@ -612,7 +654,12 @@ pub fn login() -> Res<()> {
         println!("added {n}; its models are in /model (as plain names, or {n}:model)");
         return Ok(());
     }
-    let model = pick_model(&list, if auth == "openai" { "" } else if auth == "google" { DEFAULT_GOOGLE_MODEL } else { DEFAULT_MODEL })?;
+    let model = pick_model(&list, match auth {
+        "openai" => "",
+        "google" => DEFAULT_GOOGLE_MODEL,
+        "chatgpt" => DEFAULT_CHATGPT_MODEL,
+        _ => DEFAULT_MODEL,
+    })?;
     let ctx = list.iter().find(|m| m.id == model).and_then(|m| m.ctx).or_else(|| api.local_ctx(&model));
     let official = auth == "claude" || p["base_url"].as_str().is_some_and(|b| url_host(b).eq_ignore_ascii_case("api.anthropic.com"));
     // The old default stays usable as an extra provider.
@@ -1314,7 +1361,7 @@ fn google_post(url: &str, form: &str) -> Res<Value> {
             }
             e => e.to_string(),
         })?;
-    serde_json::from_reader(r.into_reader()).map_err(|e| format!("Google token response: {e}"))
+    serde_json::from_reader(r.into_reader()).map_err(|e| format!("token response: {e}"))
 }
 
 fn b64url(data: &[u8]) -> String {
@@ -1372,7 +1419,7 @@ fn oauth_code(input: &str) -> Result<String, String> {
         }
     }
     if !error.is_empty() {
-        return Err(format!("Google sign-in failed: {error}"));
+        return Err(format!("sign-in failed: {error}"));
     }
     if !code.is_empty() {
         return Ok(code);
@@ -1386,10 +1433,10 @@ fn oauth_code(input: &str) -> Result<String, String> {
 /// One-shot local HTTP server for the OAuth redirect, on the fixed callback
 /// port the Google client is registered with. Returns `None` when the port is
 /// taken (then the user pastes the redirect URL instead).
-fn callback_listener() -> Option<std::sync::mpsc::Receiver<String>> {
+fn callback_listener(port: u16) -> Option<std::sync::mpsc::Receiver<String>> {
     use std::io::{Read, Write as _};
     use std::net::TcpListener;
-    let listener = TcpListener::bind(("127.0.0.1", GOOGLE_CALLBACK_PORT)).ok()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(300);
@@ -1405,7 +1452,7 @@ fn callback_listener() -> Option<std::sync::mpsc::Receiver<String>> {
                     let body = if path.contains("code=") {
                         "<html><body><h3>Signed in to atom.</h3>You can close this window.</body></html>"
                     } else {
-                        "<html><body><h3>Waiting for the Google sign-in to finish…</h3></body></html>"
+                        "<html><body><h3>Waiting for the sign-in to finish…</h3></body></html>"
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1425,18 +1472,18 @@ fn callback_listener() -> Option<std::sync::mpsc::Receiver<String>> {
     Some(rx)
 }
 
-fn wait_for_code(rx: Option<std::sync::mpsc::Receiver<String>>) -> Res<String> {
+fn wait_for_code(rx: Option<std::sync::mpsc::Receiver<String>>, port: u16) -> Res<String> {
     match rx {
         Some(rx) => {
             println!("waiting for the browser to finish sign-in…");
             match rx.recv_timeout(Duration::from_secs(300)) {
                 Ok(url) => oauth_code(&url),
-                Err(_) => Err("timed out waiting for Google sign-in".into()),
+                Err(_) => Err("timed out waiting for the browser sign-in".into()),
             }
         }
         None => {
             let hint = format!(
-                "open the URL above in a browser. If it is on another machine, forward the callback first: ssh -L {GOOGLE_CALLBACK_PORT}:localhost:{GOOGLE_CALLBACK_PORT} <this-host>"
+                "open the URL above in a browser. If it is on another machine, forward the callback first: ssh -L {port}:localhost:{port} <this-host>"
             );
             println!("{hint}");
             oauth_code(&ask("paste the full redirect URL (or just the code): ")?)
@@ -1508,7 +1555,7 @@ pub fn google_login() -> Res<()> {
     if !open_browser(&url) {
         println!("(couldn't open a browser here)");
     }
-    let code = wait_for_code(callback_listener())?;
+    let code = wait_for_code(callback_listener(GOOGLE_CALLBACK_PORT), GOOGLE_CALLBACK_PORT)?;
     let form = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&client_secret={}&code_verifier={}",
         form_encode(&code),
@@ -1547,6 +1594,170 @@ pub fn google_login() -> Res<()> {
     Ok(())
 }
 
+// ---- ChatGPT subscription (OpenAI OAuth, the Codex CLI's client) ----
+
+/// Codex CLI's home: $CODEX_HOME, else ~/.codex. A home that isn't this
+/// user's (tests) ignores $CODEX_HOME so it can't pick up the real login.
+fn codex_home(home: &Path) -> PathBuf {
+    let env = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty() && home == crate::config::home());
+    env.map(PathBuf::from).unwrap_or_else(|| home.join(".codex"))
+}
+
+/// The JSON claims of a JWT (unverified: only read for expiry and account id).
+fn jwt_claims(jwt: &str) -> Option<Value> {
+    let payload = jwt.split('.').nth(1)?;
+    serde_json::from_slice(&crate::media::unbase64(payload)?).ok()
+}
+
+/// (access token, ChatGPT account id, expiry in ms) from a Codex-format
+/// `auth.json`: `{"tokens": {"access_token", "refresh_token", "id_token", "account_id"}}`.
+fn chatgpt_tok(v: &Value) -> Option<(String, String, u64)> {
+    let t = &v["tokens"];
+    let access = t["access_token"].as_str().filter(|a| !a.is_empty())?;
+    let exp = jwt_claims(access).and_then(|c| c["exp"].as_u64()).unwrap_or(0) * 1000;
+    let claim = |jwt: Option<&str>| {
+        jwt.and_then(jwt_claims).and_then(|c| c["https://api.openai.com/auth"]["chatgpt_account_id"].as_str().map(String::from))
+    };
+    let account = t["account_id"]
+        .as_str()
+        .filter(|a| !a.is_empty())
+        .map(String::from)
+        .or_else(|| claim(t["id_token"].as_str()))
+        .or_else(|| claim(Some(access)))?;
+    Some((access.to_string(), account, exp))
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn has_chatgpt_refresh(v: &Value) -> bool {
+    v["tokens"]["refresh_token"].as_str().is_some_and(|t| !t.is_empty())
+}
+
+/// Where the ChatGPT login lives: atom's own (`chatgpt.json`), else the Codex
+/// CLI's `auth.json`. Codex's file is used in place, never copied: its
+/// refresh token rotates, so two copies would sign one of them out.
+fn chatgpt_creds_path(home: &Path) -> Option<PathBuf> {
+    let own = xdg_in(home, "XDG_CONFIG_HOME", "APPDATA", ".config").join("chatgpt.json");
+    [own, codex_home(home).join("auth.json")].into_iter().find(|p| read_json(p).is_some_and(|v| has_chatgpt_refresh(&v)))
+}
+
+/// Signed in to a ChatGPT plan: atom's own login or the Codex CLI's.
+pub fn chatgpt_login_exists(home: &Path) -> bool {
+    chatgpt_creds_path(home).is_some()
+}
+
+fn chatgpt_cache() -> &'static Mutex<Option<(String, String, u64)>> {
+    CHATGPT_TOKEN.get_or_init(|| Mutex::new(None))
+}
+
+fn chatgpt_rejected() -> &'static Mutex<Option<String>> {
+    CHATGPT_REJECTED_TOKEN.get_or_init(|| Mutex::new(None))
+}
+
+/// Drop the cached ChatGPT access token after a 401 so the next request
+/// refreshes it (even if the file still holds that token).
+pub fn invalidate_chatgpt_token(failed: &str) {
+    let mut g = chatgpt_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().is_some_and(|t| t.0 == failed) {
+        *g = None;
+    }
+    *chatgpt_rejected().lock().unwrap_or_else(|e| e.into_inner()) = Some(failed.to_string());
+}
+
+/// Current (access token, account id) for the ChatGPT backend, refreshed when
+/// about to expire. Refreshes are serialized across threads and atom
+/// processes, and written back to the file the login came from.
+pub fn chatgpt_token() -> Res<(String, String)> {
+    let usable = |t: &(String, String, u64)| {
+        t.2 > now_ms() + 60_000 && chatgpt_rejected().lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(t.0.as_str())
+    };
+    let cached = || chatgpt_cache().lock().unwrap_or_else(|e| e.into_inner()).clone().filter(usable);
+    if let Some(t) = cached() {
+        return Ok((t.0, t.1));
+    }
+    let _guard = CHATGPT_REFRESH_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = cached() {
+        return Ok((t.0, t.1));
+    }
+    let _file_lock = FileLock::acquire(&config_dir().join(".chatgpt.atom.lock"));
+    let path = chatgpt_creds_path(&home()).ok_or("not signed in to ChatGPT; run `atom login` (or `codex login`)")?;
+    let mut v = read_json(&path).ok_or_else(|| format!("{}: unreadable", path.display()))?;
+    let store = |t: (String, String, u64)| {
+        *chatgpt_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+        Ok((t.0, t.1))
+    };
+    if let Some(t) = chatgpt_tok(&v).filter(usable) {
+        return store(t);
+    }
+    let rt = v["tokens"]["refresh_token"].as_str().unwrap_or("");
+    let form = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={}&scope={}",
+        form_encode(rt),
+        form_encode(OPENAI_CLIENT_ID),
+        form_encode("openid profile email")
+    );
+    let j = google_post(OPENAI_TOKEN_URL, &form)
+        .map_err(|e| format!("ChatGPT token refresh failed ({e}); run `atom login` (or `codex login`) again"))?;
+    for k in ["id_token", "access_token", "refresh_token"] {
+        if let Some(s) = j[k].as_str().filter(|s| !s.is_empty()) {
+            v["tokens"][k] = s.into();
+        }
+    }
+    v["last_refresh"] = crate::interop::iso_now().into();
+    let pretty = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    write_private(&path, pretty.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    store(chatgpt_tok(&v).ok_or("ChatGPT token refresh: no usable access token")?)
+}
+
+fn chatgpt_auth_url(challenge: &str, state: &str) -> String {
+    format!(
+        "{OPENAI_AUTH_URL}?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state={state}&originator=codex_cli_rs",
+        form_encode(OPENAI_CLIENT_ID),
+        form_encode(OPENAI_REDIRECT_URI),
+        form_encode("openid profile email offline_access"),
+    )
+}
+
+/// `atom login` → ChatGPT: browser OAuth with PKCE (the Codex CLI's flow),
+/// tokens stored in atom's config dir in Codex's `auth.json` format.
+pub fn chatgpt_login() -> Res<()> {
+    let (verifier, challenge) = pkce_pair();
+    let (state, _) = pkce_pair();
+    let url = chatgpt_auth_url(&challenge, &state);
+    println!("\nSign in with the ChatGPT account whose plan atom should use:\n\n{url}\n");
+    if !open_browser(&url) {
+        println!("(couldn't open a browser here)");
+    }
+    let code = wait_for_code(callback_listener(OPENAI_CALLBACK_PORT), OPENAI_CALLBACK_PORT)?;
+    let form = format!(
+        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
+        form_encode(&code),
+        form_encode(OPENAI_REDIRECT_URI),
+        form_encode(OPENAI_CLIENT_ID),
+        form_encode(&verifier)
+    );
+    let j = google_post(OPENAI_TOKEN_URL, &form).map_err(|e| format!("ChatGPT sign-in failed: {e}"))?;
+    let mut v = json!({"OPENAI_API_KEY": null, "tokens": {}, "last_refresh": crate::interop::iso_now()});
+    for k in ["id_token", "access_token", "refresh_token"] {
+        v["tokens"][k] = j[k].as_str().filter(|s| !s.is_empty()).ok_or_else(|| format!("ChatGPT sign-in: no {k} in response"))?.into();
+    }
+    let (_, account, _) = chatgpt_tok(&v).ok_or("ChatGPT sign-in: no ChatGPT account id in the token")?;
+    v["tokens"]["account_id"] = account.into();
+    let path = config_dir().join("chatgpt.json");
+    write_private(&path, serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    *chatgpt_rejected().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *chatgpt_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let email = v["tokens"]["id_token"].as_str().and_then(jwt_claims).and_then(|c| c["email"].as_str().map(String::from));
+    match email {
+        Some(e) => println!("✓ signed in to ChatGPT as {e}"),
+        None => println!("✓ signed in to ChatGPT"),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1567,6 +1778,39 @@ mod tests {
         assert!(oauth_code("http://localhost:36742/oauth-callback").is_err());
         assert!(oauth_code("").is_err());
         assert!(oauth_code("not a code").is_err());
+    }
+
+    fn fake_jwt(claims: Value) -> String {
+        format!("h.{}.s", b64url(claims.to_string().as_bytes()))
+    }
+
+    #[test]
+    fn chatgpt_creds_prefer_atom_then_codex_and_read_account() {
+        let home = tmp_dir("chatgpt");
+        assert!(!chatgpt_login_exists(&home));
+        let id = fake_jwt(json!({"email": "a@b.c", "https://api.openai.com/auth": {"chatgpt_account_id": "acct-1"}}));
+        let access = fake_jwt(json!({"exp": 2_000_000_000u64}));
+        let codex = home.join(".codex/auth.json");
+        fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        let v = json!({"tokens": {"id_token": id, "access_token": access, "refresh_token": "rt"}});
+        fs::write(&codex, v.to_string()).unwrap();
+        assert_eq!(chatgpt_creds_path(&home).as_deref(), Some(codex.as_path()));
+        assert_eq!(chatgpt_tok(&v).unwrap(), (access.clone(), "acct-1".into(), 2_000_000_000_000));
+        let mut own = v.clone();
+        own["tokens"]["account_id"] = "acct-2".into();
+        let own_path = xdg_in(&home, "XDG_CONFIG_HOME", "APPDATA", ".config").join("chatgpt.json");
+        if !own_path.starts_with(&home) {
+            return; // $XDG_CONFIG_HOME points outside the fake home: don't touch it.
+        }
+        fs::create_dir_all(own_path.parent().unwrap()).unwrap();
+        fs::write(&own_path, own.to_string()).unwrap();
+        assert_eq!(chatgpt_creds_path(&home), Some(own_path));
+        assert_eq!(chatgpt_tok(&own).unwrap().1, "acct-2");
+        let url = chatgpt_auth_url("ch", "st");
+        for part in ["code_challenge=ch", "state=st", "redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback", "offline_access"] {
+            assert!(url.contains(part), "{part} in {url}");
+        }
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

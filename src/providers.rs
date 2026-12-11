@@ -114,6 +114,7 @@ pub fn configured(raw: &Value, env: &dyn Fn(&str) -> Option<String>) -> Vec<Prov
             "claude" => Auth::Claude,
             "anthropic" => Auth::Anthropic,
             "google" => Auth::Google,
+            "chatgpt" => Auth::ChatGpt,
             _ => Auth::OpenAI,
         };
         let key = p["api_key"].as_str().unwrap_or("");
@@ -125,6 +126,7 @@ pub fn configured(raw: &Value, env: &dyn Fn(&str) -> Option<String>) -> Vec<Prov
             (Auth::Claude, _) => "https://api.anthropic.com".to_string(),
             (Auth::Anthropic, None) => "https://api.anthropic.com".to_string(),
             (Auth::Google, None) => crate::config::ANTIGRAVITY_ENDPOINTS[0].to_string(),
+            (Auth::ChatGpt, None) => crate::config::CHATGPT_BASE.to_string(),
             (_, Some(b)) => b.trim_end_matches('/').to_string(),
             (Auth::OpenAI, None) => match ENDPOINTS.iter().find(|e| e.0 == name.as_str() && e.1 == Auth::OpenAI) {
                 Some(&(_, _, b)) => b.to_string(),
@@ -160,6 +162,16 @@ fn gather(home: &Path, env: &dyn Fn(&str) -> Option<String>, probe: bool) -> Vec
             base_url: crate::config::ANTIGRAVITY_ENDPOINTS[0].into(),
             api_key: String::new(),
             source: "Google Antigravity login".into(),
+            env_var: None,
+        });
+    }
+    if crate::config::chatgpt_login_exists(home) {
+        v.push(Provider {
+            name: "chatgpt".into(),
+            auth: Auth::ChatGpt,
+            base_url: crate::config::CHATGPT_BASE.into(),
+            api_key: String::new(),
+            source: "ChatGPT login".into(),
             env_var: None,
         });
     }

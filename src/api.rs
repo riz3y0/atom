@@ -1,5 +1,5 @@
 use crate::Res;
-use crate::config::{Auth, Config, antigravity_headers, claude_token, google_project, google_token, invalidate_claude_token, invalidate_google_token, now_ms, url_host};
+use crate::config::{Auth, Config, antigravity_headers, chatgpt_token, claude_token, google_project, google_token, invalidate_chatgpt_token, invalidate_claude_token, invalidate_google_token, now_ms, url_host};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -400,7 +400,10 @@ pub struct Api {
 impl Api {
     pub fn new(cfg: Config) -> Self {
         let http = shared_http();
-        let threads = cfg.threads && cfg.auth != Auth::OpenAI;
+        let threads = cfg.threads && !cfg.auth.openai_wire();
+        // The ChatGPT backend keeps nothing (`store: false`); a stable key
+        // per conversation is what routes requests to a warm prompt cache.
+        let cache_key = if cfg.auth == Auth::ChatGpt { crate::interop::uuid4() } else { String::new() };
         Api {
             cfg,
             http,
@@ -412,7 +415,7 @@ impl Api {
             resp_sent: 0,
             responses_disabled: false,
             no_resp_include_model: None,
-            cache_key: String::new(),
+            cache_key,
             no_thinking_model: None,
             no_stream_options: false,
             no_reasoning_model: None,
@@ -431,6 +434,9 @@ impl Api {
     }
 
     fn use_responses(&self) -> bool {
+        if self.cfg.auth == Auth::ChatGpt {
+            return true;
+        }
         if self.cfg.auth != Auth::OpenAI || self.responses_disabled {
             return false;
         }
@@ -455,7 +461,7 @@ impl Api {
     /// response chain (sending deltas rather than full message history).
     #[allow(dead_code)]
     pub fn is_threaded_active(&self) -> bool {
-        (self.threads && !matches!(self.cfg.auth, Auth::OpenAI | Auth::Google) && self.prev.is_some())
+        (self.threads && !matches!(self.cfg.auth, Auth::OpenAI | Auth::Google | Auth::ChatGpt) && self.prev.is_some())
             || (self.use_responses() && self.resp_prev.is_some())
     }
 
@@ -479,7 +485,7 @@ impl Api {
     /// turn follows when the conversation ends with the assistant.
     /// Single-attempt short-timeout request so idle pings never block for 60s.
     pub fn ping(&mut self, system: &str, tools: &Value, msgs: &mut Vec<Value>) -> Res<Usage> {
-        if matches!(self.cfg.auth, Auth::OpenAI | Auth::Google) || msgs.is_empty() {
+        if matches!(self.cfg.auth, Auth::OpenAI | Auth::Google | Auth::ChatGpt) || msgs.is_empty() {
             return Ok(Usage::default());
         }
         let body = self.ping_body(system, tools, msgs);
@@ -522,10 +528,13 @@ impl Api {
         if self.cfg.auth == Auth::Google {
             return Ok(google_models());
         }
+        if self.cfg.auth == Auth::ChatGpt {
+            return self.chatgpt_models(limit);
+        }
         let base = self.cfg.base_url.clone();
         let url = match self.cfg.auth {
             Auth::OpenAI => format!("{base}/models"),
-            Auth::Google => unreachable!(),
+            Auth::Google | Auth::ChatGpt => unreachable!(),
             _ if base.ends_with("/v1") => format!("{base}/models?limit=1000"),
             _ => format!("{base}/v1/models?limit=1000"),
         };
@@ -634,11 +643,14 @@ impl Api {
         if self.cfg.auth == Auth::Google {
             return self.send_google(system, tools, msgs, cancel, on);
         }
-        if self.cfg.auth == Auth::OpenAI {
+        if self.cfg.auth.openai_wire() {
             if self.use_responses() {
                 if let Some(r) = self.try_send_responses(system, tools, msgs, cancel, on)? {
                     return Ok(r);
                 }
+            }
+            if self.cfg.auth == Auth::ChatGpt {
+                return Err("the ChatGPT backend rejected the Responses request".into());
             }
             return self.send_openai_chat(system, tools, msgs, cancel, on);
         }
@@ -717,7 +729,8 @@ impl Api {
         on: &mut dyn FnMut(Delta),
     ) -> Res<Option<Reply>> {
         let n = msgs.len();
-        let h = self.headers(false)?;
+        let mut h = self.headers(false)?;
+        let mut refreshed = false;
         let url = format!("{}/responses", self.cfg.base_url);
         let mut prev = self
             .resp_prev
@@ -736,6 +749,14 @@ impl Api {
                 Ok(mut r) => {
                     r.content.retain(|b| b["type"] != "text" || b["text"].as_str().is_some_and(|t| !t.is_empty()));
                     return Ok(Some(self.keep_response(r, n)));
+                }
+                Err(e) if e.starts_with("HTTP 401") && self.cfg.auth == Auth::ChatGpt && !refreshed => {
+                    refreshed = true;
+                    if let Some((t, _)) = self.token.take() {
+                        invalidate_chatgpt_token(&t);
+                    }
+                    h = self.headers(false)?;
+                    last_err = e;
                 }
                 Err(e) => {
                     if prev.is_some() && is_prev_response_error(&e) {
@@ -878,7 +899,8 @@ impl Api {
     }
 
     fn keep_response(&mut self, r: Reply, n: usize) -> Reply {
-        let stored = !r.id.is_empty() && r.stop != "refusal" && r.stop != "max_tokens" && !r.content.is_empty();
+        let stored = self.cfg.auth != Auth::ChatGpt
+            && !r.id.is_empty() && r.stop != "refusal" && r.stop != "max_tokens" && !r.content.is_empty();
         if stored {
             self.resp_prev = Some(r.id.clone());
             self.resp_sent = n + 1;
@@ -951,9 +973,18 @@ impl Api {
             Auth::Claude => h.push(("authorization", format!("Bearer {}", claude_token(&mut self.token)?))),
             Auth::Anthropic if !key.is_empty() => h.push(("x-api-key", key.clone())),
             Auth::OpenAI if !key.is_empty() => h.push(("authorization", format!("Bearer {key}"))),
+            Auth::ChatGpt => {
+                let (access, account) = chatgpt_token()?;
+                h.push(("authorization", format!("Bearer {access}")));
+                h.push(("chatgpt-account-id", account));
+                h.push(("openai-beta", "responses=experimental".into()));
+                h.push(("originator", "codex_cli_rs".into()));
+                h.push(("session_id", self.cache_key.clone()));
+                self.token = Some((access, 0));
+            }
             _ => {}
         }
-        if self.cfg.auth != Auth::OpenAI {
+        if !self.cfg.auth.openai_wire() {
             h.push(("anthropic-version", "2023-06-01".into()));
             let mut betas = vec![];
             if self.cfg.auth == Auth::Claude {
@@ -1167,12 +1198,22 @@ impl Api {
             })
             .unwrap_or_default();
         let slice = &msgs[start.min(msgs.len())..];
+        let chatgpt = self.cfg.auth == Auth::ChatGpt;
+        let mut input = to_responses_input(slice);
+        if chatgpt {
+            // Nothing is stored server-side, so items can't refer to ids.
+            for i in &mut input {
+                if let Some(o) = i.as_object_mut() {
+                    o.remove("id");
+                }
+            }
+        }
         let mut b = json!({
             "model": self.cfg.model,
             "instructions": system,
-            "input": to_responses_input(slice),
+            "input": input,
             "stream": true,
-            "store": true,
+            "store": !chatgpt,
         });
         if let Some(id) = prev {
             b["previous_response_id"] = id.into();
@@ -1183,7 +1224,7 @@ impl Api {
         if !tools.is_empty() {
             b["tools"] = tools.into();
         }
-        if self.cfg.max_tokens > 0 {
+        if self.cfg.max_tokens > 0 && !chatgpt {
             b["max_output_tokens"] = self.cfg.max_tokens.into();
         }
         if self.no_reasoning_model.as_deref() != Some(self.cfg.model.as_str()) {
@@ -1208,6 +1249,9 @@ impl Api {
             if let Some(r) = self.cfg.cache_retention() {
                 b["prompt_cache_retention"] = r.into();
             }
+        }
+        if chatgpt && !self.cache_key.is_empty() {
+            b["prompt_cache_key"] = self.cache_key.as_str().into();
         }
         b.to_string()
     }
@@ -2082,6 +2126,42 @@ const GOOGLE_MODEL_IDS: [&str; 6] = [
     "claude-opus-5-5-high",
     "gpt-oss-120b-medium",
 ];
+
+/// Fallback when the ChatGPT backend's model list can't be read.
+const CHATGPT_MODEL_IDS: [&str; 4] = ["gpt-5.2-codex", "gpt-5.2", "gpt-5.1-codex-max", "gpt-5.1-codex-mini"];
+
+impl Api {
+    /// Models the ChatGPT plan serves, from the Codex backend's own list
+    /// (`{"models": [{"slug", "context_window"}]}`), else a fixed fallback.
+    fn chatgpt_models(&mut self, limit: Duration) -> Res<Vec<ModelInfo>> {
+        let url = format!("{}/models?client_version=0.99.0", self.cfg.base_url);
+        let mut req = self.http.get(&url).timeout(limit);
+        for (k, v) in self.headers(false)? {
+            req = req.set(k, &v);
+        }
+        let listed: Vec<ModelInfo> = req
+            .call()
+            .ok()
+            .and_then(|r| serde_json::from_reader::<_, Value>(r.into_reader()).ok())
+            .map(|v| {
+                v["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m["visibility"].as_str().is_none_or(|s| s == "list"))
+                    .filter_map(|m| {
+                        let id = m["slug"].as_str().or(m["id"].as_str())?;
+                        Some(ModelInfo { id: id.into(), ctx: m["context_window"].as_u64().or_else(|| known_ctx(id)) })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+        Ok(CHATGPT_MODEL_IDS.iter().map(|id| ModelInfo { id: (*id).into(), ctx: known_ctx(id) }).collect())
+    }
+}
 
 fn google_models() -> Vec<ModelInfo> {
     let listed = crate::config::agy_models();
@@ -3013,6 +3093,34 @@ fn parse_responses(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn chatgpt_body_is_stateless() {
+        let mut cfg = test_cfg(Auth::ChatGpt, crate::config::CHATGPT_BASE, "gpt-5.2-codex");
+        cfg.max_tokens = 32_000;
+        let mut api = Api::new(cfg);
+        assert!(api.use_responses() && !api.cache_key.is_empty());
+        api.resp_prev = Some("resp_1".into());
+        api.resp_sent = 1;
+        let msgs = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t", "openai_item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "e", "summary": []}},
+                {"type": "text", "text": "hello"}
+            ]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "again"}]}),
+        ];
+        let b: Value = serde_json::from_str(&api.responses_body_with("sys", &json!([]), &msgs, None, 0)).unwrap();
+        assert_eq!(b["store"], false);
+        assert!(b.get("max_output_tokens").is_none() && b.get("previous_response_id").is_none());
+        assert_eq!(b["prompt_cache_key"], api.cache_key.as_str());
+        assert_eq!(b["input"][1]["type"], "reasoning");
+        assert!(b["input"][1].get("id").is_none());
+        assert_eq!(b["input"][1]["encrypted_content"], "e");
+        let r = api.keep_response(Reply { id: "resp_2".into(), model: String::new(), content: vec![json!({"type": "text", "text": "x"})], stop: "end_turn".into(), usage: Usage::default() }, 3);
+        assert_eq!(r.id, "resp_2");
+        assert!(api.resp_prev.is_none());
+    }
     use super::*;
 
     fn test_cfg(auth: Auth, base_url: &str, model: &str) -> Config {
@@ -3513,8 +3621,20 @@ data: {"type":"message_stop"}
         std::thread::spawn(move || {
             for step in 0..2 {
                 let Ok((mut s, _)) = listener.accept() else { break };
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
+                // Drain the request before closing to avoid a TCP reset on Windows.
+                use std::io::{BufRead, BufReader};
+                let mut reader = BufReader::new(&s);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; len]).unwrap();
                 let (status, ctype, body) = if step == 0 {
                     ("400 Bad Request", "application/json", r#"{"error":{"message":"thinking display not supported"}}"#)
                 } else {

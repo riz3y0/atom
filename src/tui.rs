@@ -1,6 +1,9 @@
 //! Full-screen TUI: header, scrollable transcript, input box, footer.
 //! Each frame is diffed against the previous one; only changed rows are written.
 
+mod panel;
+use panel::Panel;
+use crate::agent::VerifiedLedger;
 use crate::Res;
 use crate::agent::{Agent, AskReq, Cmd, Ev, Stats};
 use crate::config::{self, Auth, Config, data_dir};
@@ -33,30 +36,26 @@ const ITALIC: &str = "\x1b[3m";
 const UNDER: &str = "\x1b[4m";
 const STRIKE: &str = "\x1b[9m";
 
-// Harmonized "Nebula Violet" truecolor semantic palette
-const RED: &str = "\x1b[38;2;251;113;133m"; // soft rose-coral
-const GREEN: &str = "\x1b[38;2;110;231;183m"; // soft emerald-mint
-const YELLOW: &str = "\x1b[38;2;252;211;77m"; // warm amber-gold
-const MAGENTA: &str = "\x1b[38;2;196;132;255m"; // vivid orchid-purple
-const CYAN: &str = "\x1b[38;2;125;211;252m"; // crisp ice-cyan
-
-// Signature Nebula Violet accents
-const ACCENT: &str = "\x1b[38;2;180;116;255m"; // luminous amethyst-violet
-const VIOLET_DEEP: &str = "\x1b[38;2;114;72;255m"; // #7248FF
-const VIOLET: &str = "\x1b[38;2;156;98;255m"; // #9C62FF
-const ORCHID: &str = "\x1b[38;2;210;138;255m"; // #D28AFF
-const LAVENDER: &str = "\x1b[38;2;236;214;255m"; // #ECD6FF
-const PINK_GLOW: &str = "\x1b[38;2;244;114;182m"; // #F472B6
-const PLUM_MUTED: &str = "\x1b[38;2;134;116;172m"; // #8674AC
-const PLUM_FAINT: &str = "\x1b[38;2;86;72;120m"; // #564878
-
-// Subtle dark-velvet & diff surface tints (always terminated cleanly with RST)
-const BG_VELVET: &str = "\x1b[48;2;28;20;48m";
-const BG_SELECT: &str = "\x1b[48;2;56;38;98m";
-const BG_DIFF_ADD: &str = "\x1b[48;2;18;44;38m";
-const BG_DIFF_DEL: &str = "\x1b[48;2;54;22;38m";
-const BG_DIFF_HUNK: &str = "\x1b[48;2;36;26;66m";
-const BG_CARD_HDR: &str = "\x1b[48;2;34;24;58m";
+// Graphite surfaces with cool highlights and semantic status colors.
+const RED: &str = "\x1b[38;2;231;165;165m";
+const GREEN: &str = "\x1b[38;2;182;203;169m";
+const YELLOW: &str = "\x1b[38;2;223;204;159m";
+const MAGENTA: &str = "\x1b[38;2;202;186;221m";
+const CYAN: &str = "\x1b[38;2;172;208;203m";
+const ACCENT: &str = "\x1b[38;2;202;186;221m";
+const VIOLET_DEEP: &str = "\x1b[38;2;144;134;170m";
+const VIOLET: &str = "\x1b[38;2;179;199;223m";
+const ORCHID: &str = "\x1b[38;2;202;186;221m";
+const LAVENDER: &str = "\x1b[38;2;242;242;242m";
+const PINK_GLOW: &str = "\x1b[38;2;223;154;175m";
+const PLUM_MUTED: &str = "\x1b[38;2;192;192;192m";
+const PLUM_FAINT: &str = "\x1b[38;2;155;155;155m";
+const BG_VELVET: &str = "\x1b[48;2;24;24;24m";
+const BG_SELECT: &str = "\x1b[48;2;61;61;61m";
+const BG_DIFF_ADD: &str = "\x1b[48;2;28;48;40m";
+const BG_DIFF_DEL: &str = "\x1b[48;2;56;36;39m";
+const BG_DIFF_HUNK: &str = "\x1b[48;2;36;40;51m";
+const BG_CARD_HDR: &str = "\x1b[48;2;37;37;37m";
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ORBIT_EMBLEM: [&str; 4] = ["✦", "◈", "✧", "◇"];
@@ -80,15 +79,13 @@ fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-/// Smooth cyclical cosmic purple spectrum:
-/// Deep Indigo -> Electric Violet -> Luminous Orchid -> Neon Rose -> Soft Lavender -> Deep Indigo.
 fn purple_spectrum(t: f64) -> (u8, u8, u8) {
     const STOPS: [(u8, u8, u8); 5] = [
-        (100, 66, 245),  // Deep Indigo
-        (152, 88, 255),  // Electric Violet
-        (208, 128, 255), // Luminous Orchid
-        (244, 114, 182), // Neon Rose
-        (186, 144, 255), // Soft Lavender
+        (146, 160, 185),
+        (179, 199, 223),
+        (202, 186, 221),
+        (226, 226, 226),
+        (172, 208, 203),
     ];
     let p = t.rem_euclid(1.0) * STOPS.len() as f64;
     let i = (p.floor() as usize) % STOPS.len();
@@ -170,7 +167,7 @@ fn gradient_rule(w: usize, phase: f64, pulse: bool) -> String {
     for i in 0..w {
         let x = i as f64 / denom;
         let arch = (x * std::f64::consts::PI).sin().powf(0.65);
-        let base = lerp_rgb((56, 42, 92), (124, 80, 214), arch);
+        let base = lerp_rgb((71, 71, 71), (136, 146, 160), arch);
         let rgb = if pulse {
             let mut dist = (x - pulse_pos).abs();
             if dist > 0.5 {
@@ -193,7 +190,7 @@ fn gradient_rule(w: usize, phase: f64, pulse: bool) -> String {
     out
 }
 
-/// Rounded top border `╭───╮` with a travelling neon-orchid light pulse while running.
+/// Square top border `┌───┐` with a travelling neon-orchid light pulse while running.
 fn pulse_border_top(w: usize, phase: f64) -> String {
     if w < 2 {
         return "─".repeat(w);
@@ -205,9 +202,9 @@ fn pulse_border_top(w: usize, phase: f64) -> String {
     let mut last_rgb: Option<(u8, u8, u8)> = None;
     for i in 0..w {
         let ch = if i == 0 {
-            '╭'
+            '┌'
         } else if i == inner + 1 {
-            '╮'
+            '┐'
         } else {
             '─'
         };
@@ -218,8 +215,8 @@ fn pulse_border_top(w: usize, phase: f64) -> String {
         }
         let wave = (-(dist / 0.08).powi(2)).exp();
         let halo = (-(dist / 0.20).powi(2)).exp() * 0.55;
-        let c1 = lerp_rgb((118, 78, 210), (210, 138, 255), halo);
-        let rgb = lerp_rgb(c1, (250, 216, 255), wave);
+        let c1 = lerp_rgb((98, 98, 98), (172, 208, 203), halo);
+        let rgb = lerp_rgb(c1, (216, 227, 233), wave);
         if last_rgb != Some(rgb) {
             out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
             last_rgb = Some(rgb);
@@ -505,7 +502,8 @@ struct Entry {
 }
 
 /// (name, description, takes an argument)
-const COMMANDS: [(&str, &str, bool); 29] = [
+const COMMANDS: [(&str, &str, bool); 30] = [
+    ("status", "inspect session checks, touched files, plan and usage (F2)", false),
     ("help", "keys and commands", false),
     ("clear", "start a new session", false),
     ("compact", "summarize the conversation to free context", false),
@@ -537,7 +535,7 @@ const COMMANDS: [(&str, &str, bool); 29] = [
     ("exit", "quit (resume later with atom -c)", false),
 ];
 
-const KEYS: &str = "!cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
+const KEYS: &str = "F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
 enum Msg {
     Term(Event),
@@ -570,7 +568,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
         agent.git_branch(),
         agent.todos(),
         agent.checkpoints(),
-        agent.verified_state(),
+        agent.evidence(),
     );
     let (tx, rx) = mpsc::channel::<Msg>();
     let (ctx, crx) = mpsc::channel::<Cmd>();
@@ -591,7 +589,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     ui.git_branch = branch;
     ui.todos = todos;
     ui.checkpoints = checkpoints;
-    ui.verified = verified;
+    ui.evidence = verified;
     ui.has_convo = !history.is_empty();
     for (role, t) in history {
         ui.items.push(Item::new(match role {
@@ -679,7 +677,7 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
                         emit(Ev::Stats(a.stats()));
                         emit(Ev::Todos(a.todos()));
                         emit(Ev::Checkpoints(a.checkpoints()));
-                        emit(Ev::Verified(a.verified_state()));
+                        emit(Ev::Verified(a.evidence()));
                         emit(Ev::Info("new session".into()));
                     }
                     Err(e) => emit(Ev::Error(e)),
@@ -901,8 +899,9 @@ struct Ui {
     sessions: Vec<crate::agent::SessionInfo>,
     todos: Vec<(String, String)>,
     checkpoints: Vec<CheckpointSummary>,
-    /// Live verification badge state: None = neutral, Some(true) = verified passing, Some(false) = unverified/failed.
-    verified: Option<bool>,
+    evidence: VerifiedLedger,
+    panel: Option<Panel>,
+    reduced_motion: bool,
     /// Cached workspace file list for `@file` autocomplete.
     files: Vec<String>,
     files_loaded_at: Option<Instant>,
@@ -995,7 +994,9 @@ impl Ui {
             sessions: vec![],
             todos: vec![],
             checkpoints: vec![],
-            verified: None,
+            evidence: VerifiedLedger::default(),
+            panel: None,
+            reduced_motion: std::env::var_os("ATOM_REDUCED_MOTION").is_some_and(|s| s != "0"),
             files: vec![],
             files_loaded_at: None,
             files_loading: false,
@@ -1060,7 +1061,7 @@ impl Ui {
             self.menu_open_at = None;
         } else if k != self.menu_kind {
             self.menu_kind = k;
-            self.menu_open_at = Some(Instant::now());
+            self.menu_open_at = (!self.reduced_motion).then(Instant::now);
         }
     }
 
@@ -1252,11 +1253,11 @@ impl Ui {
             });
         };
         // ~60 fps while ANY item is revealing or a popup menu is sliding open.
-        if self.items.iter().any(Item::revealing) || self.menu_open_at.is_some() {
+        if self.panel.is_none() && !self.reduced_motion && (self.items.iter().any(Item::revealing) || self.menu_open_at.is_some()) {
             return Some(Duration::from_millis(16));
         }
         // ~25 fps on the welcome screen (real-time 3D ASCII atom!) or during brief 350ms tool completion flash.
-        if self.items.is_empty() || self.items.iter().any(Item::animating) {
+        if self.panel.is_none() && !self.reduced_motion && ((self.items.is_empty() && self.boot_at.elapsed().as_secs() < 5) || self.items.iter().any(Item::animating)) {
             consider(Duration::from_millis(40));
         }
         // ~16 fps while running, shimmering, or showing a pulsing danger modal.
@@ -1265,7 +1266,7 @@ impl Ui {
             || self.items.iter().any(Item::live)
             || self.ask.as_ref().is_some_and(|a| a.req.danger.is_some())
         {
-            consider(Duration::from_millis(60));
+            consider(Duration::from_millis(if self.reduced_motion || self.panel.is_some() { 500 } else { 60 }));
         }
         if let Some(t) = self.ctrl_c_at {
             if let Some(rem) = CTRL_C_WINDOW.checked_sub(t.elapsed()) {
@@ -1364,6 +1365,12 @@ impl Ui {
         match m {
             Msg::Ev(e) => self.on_ev(e),
             Msg::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Msg::Term(Event::Paste(s)) if self.panel.is_some() => {
+                if let Some(Panel::History { query, selected }) = &mut self.panel {
+                    query.push_str(&sanitize_reply_paste(&s));
+                    *selected = 0;
+                }
+            }
             Msg::Term(Event::Paste(s)) => {
                 if self.ask.is_some() {
                     return;
@@ -1382,6 +1389,14 @@ impl Ui {
                 self.clear_rewind_hint();
                 let clean = sanitize_paste(&s);
                 self.splice_input(&clean);
+            }
+            Msg::Term(Event::Mouse(m)) if self.panel.is_some() => {
+                let key = match m.kind {
+                    MouseEventKind::ScrollUp => KeyCode::Up,
+                    MouseEventKind::ScrollDown => KeyCode::Down,
+                    _ => return,
+                };
+                self.panel_key(KeyEvent::new(key, KeyModifiers::NONE));
             }
             Msg::Term(Event::Mouse(m)) => match m.kind {
                 MouseEventKind::ScrollUp => {
@@ -1499,21 +1514,24 @@ impl Ui {
                 }
             }
             Ev::ToolOut { id, ok, out } => {
+                let motion_off = self.reduced_motion;
                 if let Some(it) = self.tool(&id) {
                     if let Kind::Tool { start, dur, done, .. } = &mut it.kind {
                         *dur = Some(start.elapsed());
                         *done = Some((ok, out));
                     }
-                    it.done_at = Some(Instant::now());
+                    it.done_at = (!motion_off).then(Instant::now);
                     it.invalidate();
                 }
                 self.status = "thinking".into();
             }
             Ev::Ask(req, tx) => {
+                self.panel = None;
                 self.status = "waiting for approval".into();
                 self.ask = Some(AskPrompt { req, tx, shown_at: Instant::now(), scroll: 0, sel: 0 });
             }
             Ev::Input { prompt, options, tx } => {
+                self.panel = None;
                 let rp = ReplyPrompt { prompt, options, sel: 0, tx };
                 if self.reply.is_none() {
                     self.status = "waiting for your input".into();
@@ -1527,7 +1545,7 @@ impl Ui {
             Ev::Stats(s) => self.stats = s,
             Ev::Todos(t) => self.todos = t,
             Ev::Checkpoints(c) => self.checkpoints = c,
-            Ev::Verified(v) => self.verified = v,
+            Ev::Verified(v) => self.evidence = v,
             Ev::State(s) => {
                 self.o.model = s.model;
                 self.o.effort = s.effort;
@@ -1544,7 +1562,7 @@ impl Ui {
                     self.scroll = 0;
                     self.last_total = 0;
                     self.has_convo = !history.is_empty();
-                    self.verified = None;
+                    self.evidence = VerifiedLedger::default();
                     if history.is_empty() {
                         self.boot_at = Instant::now();
                     }
@@ -1802,6 +1820,10 @@ impl Ui {
         // 2. Strictly isolated `reply` mode (passwords/secrets NEVER leak to history, LLM, or kill_buf).
         if self.reply.is_some() {
             self.on_key_reply(k, ctrl, alt);
+            return;
+        }
+
+        if self.panel_key(k) {
             return;
         }
 
@@ -2471,6 +2493,7 @@ impl Ui {
     fn command(&mut self, c: &str) {
         let (name, arg) = c.split_once(' ').map_or((c, ""), |(a, b)| (a, b.trim()));
         match name {
+            "status" => self.panel = Some(Panel::Session { top: 0 }),
             "help" | "?" => {
                 for (n, d, _) in COMMANDS {
                     self.note(format!("/{n:<12} {d}"));
@@ -2710,7 +2733,7 @@ impl Ui {
                 *r = strip_ansi(r);
             }
         }
-        let cursor_vis = self.ask.is_none();
+        let cursor_vis = self.ask.is_none() && self.panel.is_none();
         let cur_state = (cx, cy, cursor_vis);
         if rows == self.prev && self.prev_cursor == Some(cur_state) {
             return;
@@ -2745,6 +2768,9 @@ impl Ui {
     }
 
     fn frame(&mut self, w: usize, h: usize) -> (Vec<String>, (u16, u16)) {
+        if self.panel.is_some() {
+            return (self.panel_rows(w, h), (0, 0));
+        }
         let show_rule = h >= 12;
         let todo = if h >= 8 { self.todo_bar(w) } else { None };
         let fixed_chrome = 3 + usize::from(show_rule) + usize::from(todo.is_some());
@@ -2766,14 +2792,7 @@ impl Ui {
         let mut rows = Vec::with_capacity(h);
         rows.push(self.header(w));
         if show_rule {
-            let (phase, pulse) = if self.running {
-                (self.started.elapsed().as_secs_f64() * 0.42, true)
-            } else if self.items.is_empty() {
-                (self.boot_at.elapsed().as_secs_f64() * 0.16, true)
-            } else {
-                (0.0, false)
-            };
-            rows.push(gradient_rule(w, phase, pulse));
+            rows.push(format!("{PLUM_FAINT}{}{RST}", "─".repeat(w)));
         }
         rows.extend(view);
         if let Some(tb) = todo {
@@ -2789,13 +2808,13 @@ impl Ui {
 
     fn header(&self, w: usize) -> String {
         let s = &self.stats;
-        let (emblem, grad_phase) = if self.running {
+        let (emblem, grad_phase) = if self.running && !self.reduced_motion {
             let ms = self.started.elapsed().as_millis();
             let g = ORBIT_EMBLEM[(ms / 160) as usize % ORBIT_EMBLEM.len()];
             let col = fg_rgb(purple_spectrum((ms as f64) / 1800.0));
             (format!("{col}{g}{RST}"), (ms as f64) / 2600.0)
         } else if self.items.is_empty() {
-            let t = self.boot_at.elapsed().as_secs_f64();
+            let t = self.boot_time();
             let g = ORBIT_EMBLEM[((t * 3.0) as usize) % ORBIT_EMBLEM.len()];
             let col = fg_rgb(purple_spectrum(t * 0.22));
             (format!("{col}{g}{RST}"), t * 0.18)
@@ -2808,7 +2827,7 @@ impl Ui {
 
         // Right-side telemetry segments (prioritized: verified, active LSP, ctx gauge, cache, cost).
         let mut right_parts: Vec<String> = Vec::new();
-        match self.verified {
+        match self.evidence.verified_state() {
             Some(true) => right_parts.push(format!("{GREEN}✓ verified{RST}")),
             Some(false) => right_parts.push(format!("{YELLOW}● unverified{RST}")),
             None => {}
@@ -3038,11 +3057,8 @@ impl Ui {
         } else {
             self.status.clone()
         };
-        // A silent model (no reasoning stream) still feels gracefully alive.
-        const VERBS: [&str; 6] = ["Thinking", "Orbiting context", "Analyzing", "Synthesizing", "Drafting", "Verifying"];
-        if self.transient_status.is_none() && matches!(st.as_str(), "waiting for model" | "thinking") && ms > 1500 {
-            st = VERBS[((ms - 1500) / 2400) as usize % VERBS.len()].into();
-        } else if st == "thinking" {
+        // A timer cannot tell us what the model is doing.
+        if st == "thinking" {
             st = "Thinking".into();
         }
         let bash = self.items.iter().any(|i| matches!(&i.kind, Kind::Tool { name, done: None, .. } if name == "bash"));
@@ -3085,8 +3101,13 @@ impl Ui {
         }
         let expand_lbl = if self.expand_tools { "ctrl+e collapse" } else { "ctrl+e expand" };
         let think_lbl = if self.expand { "ctrl+o hide think" } else { "ctrl+o think" };
-        let extra = format!(" · {expand_lbl} · {think_lbl} · /undo · @file");
-        let extra = trunc(&extra, rem);
+        let mut extra = String::new();
+        for hint in ["F2 status", "ctrl+r history", expand_lbl, think_lbl, "/undo", "@file"] {
+            if vis(&extra) + 3 + vis(hint) <= rem {
+                extra.push_str(" · ");
+                extra.push_str(hint);
+            }
+        }
         format!("  {astyle}{auto}{RST}{PLUM_FAINT}{extra}{RST}")
     }
 
@@ -3221,7 +3242,7 @@ impl Ui {
         let border = if let Some(ask) = &self.ask {
             if ask.req.danger.is_some() {
                 // Subtle pulsing rose-red border on dangerous approval prompts.
-                let pulse = (ask.shown_at.elapsed().as_millis() / 450) % 2 == 0;
+                let pulse = self.reduced_motion || (ask.shown_at.elapsed().as_millis() / 450) % 2 == 0;
                 if pulse { RED } else { PINK_GLOW }
             } else {
                 YELLOW
@@ -3244,10 +3265,10 @@ impl Ui {
             };
             format!("{border}│{RST} {styled}{} {border}│{RST}", " ".repeat(inner.saturating_sub(width)))
         };
-        let top_border = if is_normal && self.running {
+        let top_border = if is_normal && self.running && !self.reduced_motion {
             pulse_border_top(w, self.started.elapsed().as_secs_f64() * 0.48)
         } else {
-            format!("{border}╭{rule}╮{RST}")
+            format!("{border}┌{rule}┐{RST}")
         };
         let mut rows = vec![top_border];
         let caret;
@@ -3421,12 +3442,16 @@ impl Ui {
             }
             caret = (1 + cr - first, 4 + cc);
         }
-        rows.push(format!("{border}╰{rule}╯{RST}"));
+        rows.push(format!("{border}└{rule}┘{RST}"));
         (rows, caret.0, caret.1)
     }
 
+    fn boot_time(&self) -> f64 {
+        if self.reduced_motion { 5.0 } else { self.boot_at.elapsed().as_secs_f64().min(5.0) }
+    }
+
     fn welcome_rows(&self, w: usize, rows: usize) -> Vec<String> {
-        let t_secs = self.boot_at.elapsed().as_secs_f64();
+        let t_secs = self.boot_time();
         let boot_p = (t_secs / 0.85).clamp(0.0, 1.0);
         self.welcome_rows_at(w, rows, t_secs, boot_p)
     }
@@ -3512,25 +3537,25 @@ impl Ui {
             }
         }
 
-        // Claude Code-style purple-bordered welcome card (or compact 2-line footer when rows < atom_rows + 4).
+        // Workspace welcome card (or compact 2-line footer when rows < atom_rows + 4).
         let rem_rows = rows.saturating_sub(block.len());
         let card_w = w.saturating_sub(4).min(78);
         if rem_rows >= 4 && card_w >= 24 {
             let inner = card_w - 4;
             let card_pad = " ".repeat(w.saturating_sub(card_w) / 2);
 
-            // Top rounded border with subtle title pill `✦ atom vX.Y.Z`.
+            // Top border with subtle title pill `✦ atom vX.Y.Z`.
             let title_plain = format!(" ✦ atom v{ver} ");
             let pill_w = vis(&title_plain);
             let title_pill = format!("{BG_CARD_HDR}{ORCHID} ✦ {BOLD}{LAVENDER}atom {PLUM_MUTED}v{ver} {RST}");
             let top_line = if pill_w + 4 <= card_w {
                 let right_dashes = card_w.saturating_sub(2 + pill_w + 1);
                 format!(
-                    "{card_pad}{VIOLET}╭─{RST}{title_pill}{PLUM_MUTED}{}{VIOLET}╮{RST}",
+                    "{card_pad}{VIOLET}┌─{RST}{title_pill}{PLUM_MUTED}{}{VIOLET}┐{RST}",
                     "─".repeat(right_dashes)
                 )
             } else {
-                format!("{card_pad}{VIOLET}╭{}╮{RST}", "─".repeat(card_w - 2))
+                format!("{card_pad}{VIOLET}┌{}┐{RST}", "─".repeat(card_w - 2))
             };
             block.push(if vis(&top_line) > w { trunc_styled(&top_line, w) } else { top_line });
 
@@ -3566,14 +3591,14 @@ impl Ui {
                 let sp = SPIN[((t_secs * 12.0) as usize) % SPIN.len()];
                 format!("{ORCHID}{sp}{RST} {PLUM_MUTED}discovering models…{RST}")
             } else if self.stats.limit > 0 {
-                format!("{GREEN}●{RST} {PLUM_MUTED}{} ctx · cache ready{RST}{lsp_note}", k(self.stats.limit))
+                format!("{GREEN}●{RST} {PLUM_MUTED}{} ctx{RST}{lsp_note}", k(self.stats.limit))
             } else {
-                format!("{GREEN}●{RST} {PLUM_MUTED}context · cache ready{RST}{lsp_note}")
+                format!("{GREEN}●{RST} {PLUM_MUTED}new session{RST}{lsp_note}")
             };
 
             let body_slots = rem_rows.saturating_sub(2).min(3);
             if card_w >= 64 && body_slots >= 3 {
-                // 2-column Claude Code layout!
+                // 2-column layout!
                 let left_w = inner / 2 - 1;
                 let right_w = inner.saturating_sub(left_w + 3);
                 let pad_col = |s: String, col_w: usize| -> String {
@@ -3616,7 +3641,7 @@ impl Ui {
 
                 // Row 2: Session | shift+tab, /undo
                 let l2 = format!("{PLUM_MUTED}Session   {RST}{sess_styled}");
-                let r2 = format!("{ORCHID}shift+tab{RST} {PLUM_MUTED}auto{RST}  {ORCHID}/undo{RST} {PLUM_MUTED}rewind{RST}");
+                let r2 = format!("{ORCHID}F2{RST} {PLUM_MUTED}status{RST}  {ORCHID}ctrl+r{RST} {PLUM_MUTED}history{RST}");
                 block.push(card_row(format!(
                     "{} {PLUM_FAINT}│{RST} {}",
                     pad_col(l2, left_w),
@@ -3640,9 +3665,9 @@ impl Ui {
                 }
             }
 
-            // Bottom rounded purple-gradient border.
+            // Bottom gradient border.
             let bot = format!(
-                "{card_pad}{VIOLET}╰{RST}{}{VIOLET}╯{RST}",
+                "{card_pad}{VIOLET}└{RST}{}{VIOLET}┘{RST}",
                 gradient_rule(card_w - 2, t_secs * 0.14, false)
             );
             block.push(if vis(&bot) > w { trunc_styled(&bot, w) } else { bot });
@@ -3690,7 +3715,7 @@ impl Ui {
                     Kind::Text(t) | Kind::Think { text: t, .. } => t.as_str(),
                     _ => "",
                 };
-                it.shown = snap_reveal(text, raw_target);
+                it.shown = if self.reduced_motion { len } else { snap_reveal(text, raw_target) };
                 it.w = 0;
             }
             // Expire brief 350ms tool-completion pulse cleanly with one final settled render.
@@ -4998,7 +5023,7 @@ fn tool_lines_ex(
     v.push(head);
     let last_idx = body.len().saturating_sub(1);
     for (i, b) in body.into_iter().enumerate() {
-        let conn = if i == last_idx { "  ╰─ " } else { "  │  " };
+        let conn = if i == last_idx { "  └─ " } else { "  │  " };
         let row = format!("{PLUM_FAINT}{conn}{RST}{b}{RST}");
         v.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
     }
@@ -5239,7 +5264,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         if let Some((fc, fl, ref lang)) = fence {
             let run = trimmed.chars().take_while(|&c| c == fc).count();
             if run >= fl && trimmed[run * fc.len_utf8()..].trim().is_empty() {
-                out.push(format!("{PLUM_MUTED}╰───{RST}"));
+                out.push(format!("{PLUM_MUTED}└───{RST}"));
                 fence = None;
             } else {
                 let code_w = tw.saturating_sub(2).max(1);
@@ -5256,7 +5281,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         if let Some((fc, fl, info)) = parse_fence_open(trimmed) {
             let lang = info.split_whitespace().next().unwrap_or("").to_string();
             if lang.is_empty() {
-                out.push(format!("{PLUM_MUTED}╭───{RST}"));
+                out.push(format!("{PLUM_MUTED}┌───{RST}"));
             } else {
                 let lbl = trunc(&lang, tw.saturating_sub(4));
                 let rem = tw.saturating_sub(4 + vis(&lbl)).min(16);
@@ -5265,7 +5290,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
                 } else {
                     String::new()
                 };
-                out.push(format!("{PLUM_MUTED}╭─{RST} {CYAN}{BOLD}{lbl}{RST}{tail_rule}"));
+                out.push(format!("{PLUM_MUTED}┌─{RST} {CYAN}{BOLD}{lbl}{RST}{tail_rule}"));
             }
             fence = Some((fc, fl, lang));
             i += 1;
@@ -6559,6 +6584,46 @@ mod tests {
     }
 
     #[test]
+    fn local_panels_preserve_drafts_and_never_execute_history() {
+        let (mut ui, rx) = test_ui();
+        ui.hist = vec!["!echo hi".into(), "Review 文書".into(), "!echo hi".into()];
+        ui.set_input("unfinished");
+        ui.cur = 3;
+        ui.evidence.record_edit("日本語.rs");
+        ui.evidence.record_check("cargo test".into(), false, "error: broken");
+        ui.on_key(key(KeyCode::F(2), KeyModifiers::NONE));
+        for (w, h) in [(20, 6), (40, 12), (80, 24)] {
+            let rows = ui.frame(w, h).0;
+            assert_eq!(rows.len(), h);
+            assert!(rows.iter().all(|s| vis(s) <= w));
+            if w == 80 {
+                assert!(strip_ansi(&rows.join("\n")).contains("cargo test"));
+            }
+        }
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(ui.cur, 3);
+        ui.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        ui.handle(Msg::Term(Event::Paste("文書".into())));
+        assert_eq!(ui.input.iter().collect::<String>(), "unfinished");
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "Review 文書");
+        ui.on_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(), "!echo hi");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn welcome_settles_and_reduced_motion_skips_boot() {
+        let (mut ui, _) = test_ui();
+        ui.reduced_motion = true;
+        assert_eq!(ui.boot_time(), 5.0);
+        ui.reduced_motion = false;
+        ui.boot_at = Instant::now() - Duration::from_secs(8);
+        assert!(ui.wake().is_none_or(|d| d >= Duration::from_millis(500)));
+    }
+
+    #[test]
     fn markdown() {
         let mut c = false;
         assert_eq!(md("## Title", &mut c), format!("{BOLD}Title{RST}"));
@@ -6670,7 +6735,7 @@ See [atom](https://example.com) now.";
         assert!(plain.contains("Alice") && plain.contains("100"));
 
         // Syntax-highlighted code block with top label and gutter.
-        assert!(plain.contains("╭─ rust"));
+        assert!(plain.contains("┌─ rust"));
         assert!(plain.contains("│ pub fn add"));
         assert!(joined.contains(MAGENTA)); // keywords
         assert!(joined.contains(GREEN)); // strings
@@ -6685,8 +6750,8 @@ See [atom](https://example.com) now.";
         let fenced = "~~~python\ndef hi():\n    return 1\n~~~\n\n````md\n```rust\nfn x() {}\n```\n````";
         let frows = render_md(fenced, 60);
         let fplain = strip_ansi(&frows.join("\n"));
-        assert!(fplain.contains("╭─ python"));
-        assert!(fplain.contains("╭─ md"));
+        assert!(fplain.contains("┌─ python"));
+        assert!(fplain.contains("┌─ md"));
         assert!(fplain.contains("│ ```rust"));
         assert_eq!(extract_last_code_block(fenced).as_deref(), Some("```rust\nfn x() {}\n```"));
     }
@@ -7102,6 +7167,7 @@ See [atom](https://example.com) now.";
 
         // Welcome screen ticks at ~25fps; once an active convo item exists and settles, animation ticks stop!
         // (Parallel tests in this binary may temporarily have a global background job polling at 500ms.)
+        ui.reduced_motion = false;
         assert_eq!(ui.wake(), Some(Duration::from_millis(40)));
         ui.items.push(Item::new(Kind::User("hello".into())));
         assert!(
@@ -7113,7 +7179,7 @@ See [atom](https://example.com) now.";
 
     #[test]
     fn purple_gradients_and_shimmer_preserve_plain_text() {
-        let sample = "Nebula Violet Shimmer ✦";
+        let sample = "Graphite Shimmer ✦";
         let g = gradient_text(sample, 0.15, 0.6);
         assert_eq!(strip_ansi(&g), sample);
         assert_eq!(vis(&g), vis(sample));
@@ -7172,7 +7238,7 @@ See [atom](https://example.com) now.";
         let eplain = strip_ansi(&ejoined);
         assert!(eplain.contains("+2 -1"), "expected +2 -1 diff stat in edit header: {eplain}");
         assert!(eplain.contains("18ms"));
-        assert!(eplain.contains("╰─ "), "expected structured tree terminator: {eplain}");
+        assert!(eplain.contains("└─ "), "expected structured tree terminator: {eplain}");
         assert!(ejoined.contains(BG_DIFF_ADD) && ejoined.contains(BG_DIFF_DEL) && ejoined.contains(BG_DIFF_HUNK));
         for r in &elines {
             assert!(vis(r) <= 80, "edit card overflowed: {}", strip_ansi(r));
@@ -7227,7 +7293,7 @@ See [atom](https://example.com) now.";
         }
 
         // 5. User prompt velvet card & Assistant streaming cursor `▍` ONLY while shown < len.
-        let user_rows = render(&Kind::User("Make atom glow in Nebula Violet".into()), 48, usize::MAX, None, false, false);
+        let user_rows = render(&Kind::User("Make atom glow in Graphite".into()), 48, usize::MAX, None, false, false);
         assert!(user_rows.iter().any(|r| r.contains(BG_VELVET) && strip_ansi(r).contains("❯ Make atom")));
         for r in &user_rows {
             assert!(vis(r) <= 48, "user card overflowed: {}", strip_ansi(r));
@@ -7339,7 +7405,7 @@ See [atom](https://example.com) now.";
     fn tui_audit_regressions_alignment_osc8_wake_and_danger_deny() {
         let (mut ui, _crx) = test_ui();
 
-        // 1. Welcome card top border aligns identically with body & bottom border (`╮` not 1 col short).
+        // 1. Welcome card top border aligns identically with body & bottom border (`┐` not 1 col short).
         ui.boot_at = Instant::now() - Duration::from_secs(2);
         let wrows = ui.welcome_rows(80, 30);
         let card_lines: Vec<String> = wrows
@@ -7347,7 +7413,7 @@ See [atom](https://example.com) now.";
             .map(|r| strip_ansi(r))
             .filter(|p| {
                 let t = p.trim();
-                t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰')
+                t.starts_with('┌') || t.starts_with('│') || t.starts_with('└')
             })
             .collect();
         assert!(card_lines.len() >= 3, "expected welcome card lines: {card_lines:?}");
@@ -7425,9 +7491,14 @@ See [atom](https://example.com) now.";
         };
 
         // 1. Live verified badge transitions (`Some(true)`, `Some(false)`, `None`, empty `Ev::Session`).
-        assert_eq!(ui.verified, None);
-        ui.on_ev(Ev::Verified(Some(true)));
-        assert_eq!(ui.verified, Some(true));
+        assert_eq!(ui.evidence.verified_state(), None);
+        ui.on_ev(Ev::Verified({
+            let mut l = VerifiedLedger::default();
+            l.record_edit("lib.rs");
+            l.record_check("cargo test".into(), true, "ok");
+            l
+        }));
+        assert_eq!(ui.evidence.verified_state(), Some(true));
         for w in [20, 40, 60, 80, 120] {
             let hdr = ui.header(w);
             assert!(vis(&hdr) <= w, "header(verified=true, w={w}) overflowed: {:?}", strip_ansi(&hdr));
@@ -7437,8 +7508,12 @@ See [atom](https://example.com) now.";
             }
         }
 
-        ui.on_ev(Ev::Verified(Some(false)));
-        assert_eq!(ui.verified, Some(false));
+        ui.on_ev(Ev::Verified({
+            let mut l = ui.evidence.clone();
+            l.record_edit("lib.rs");
+            l
+        }));
+        assert_eq!(ui.evidence.verified_state(), Some(false));
         for w in [20, 40, 60, 80, 120] {
             let hdr = ui.header(w);
             assert!(vis(&hdr) <= w, "header(verified=false, w={w}) overflowed: {:?}", strip_ansi(&hdr));
@@ -7450,7 +7525,7 @@ See [atom](https://example.com) now.";
 
         // Empty Ev::Session resets verified badge back to None.
         ui.on_ev(Ev::Session { id: "fresh".into(), history: vec![], forked: false });
-        assert_eq!(ui.verified, None);
+        assert_eq!(ui.evidence.verified_state(), None);
         assert!(!strip_ansi(&ui.header(100)).contains("verified"));
 
         // Active LSP header badge formatting (narrow & wide).
@@ -7503,7 +7578,7 @@ See [atom](https://example.com) now.";
             .map(|r| strip_ansi(r))
             .filter(|p| {
                 let t = p.trim();
-                t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰')
+                t.starts_with('┌') || t.starts_with('│') || t.starts_with('└')
             })
             .collect();
         let top_w = vis(card_lines.first().unwrap().trim());
@@ -7511,7 +7586,7 @@ See [atom](https://example.com) now.";
             assert_eq!(vis(cl.trim()), top_w, "welcome card border misaligned: {card_lines:?}");
         }
 
-        // 3. `symbol` & `memory` Nebula Violet tool cards.
+        // 3. `symbol` & `memory` Graphite tool cards.
         let sym_in = json!({ "action": "references", "query": "parse_header", "path": "src/parser.rs" });
         let sym_out = "src/parser.rs:42:pub fn parse_header(s: &str)\nsrc/main.rs:88:let h = parse_header(buf);";
         let slines = tool_lines("symbol", &sym_in, Instant::now(), Some(Duration::from_millis(12)), "", Some(&(true, sym_out.into())), 72, false);

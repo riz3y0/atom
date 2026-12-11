@@ -2754,7 +2754,7 @@ while True:
         )
         .unwrap();
         let diag_block = after_file_change(&tmp, &file).expect("should receive diagnostics");
-        assert!(diag_block.contains("[lsp diagnostics for src/foo.rs: 1 error, 1 warning]"), "{diag_block}");
+        assert!(diag_block.replace('\\', "/").contains("[lsp diagnostics for src/foo.rs: 1 error, 1 warning]"), "{diag_block}");
         assert!(diag_block.contains("2:11 error[E0308]: mismatched types: expected `usize`, found `u64`"), "{diag_block}");
         assert!(diag_block.contains("1:4  warning[unused]: unused variable"), "{diag_block}");
 

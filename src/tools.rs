@@ -114,6 +114,9 @@ struct CheckpointStore {
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Called synchronously after a nested tool finishes, before returning to Python.
+type Observer = Arc<dyn Fn(&str, &Value, bool, &str, Instant) + Send + Sync>;
+
 /// Shared by tool calls that run in parallel; cheap to clone.
 #[derive(Clone)]
 pub struct Ctx {
@@ -130,6 +133,7 @@ pub struct Ctx {
     /// Approves a call the model makes from code mode: the agent loop gates
     /// direct calls, so a call inside python asks through here (None: denied).
     pub approve: Option<Approver>,
+    pub observe: Option<Observer>,
     /// Earlier results by call: (output hash, when). Repeats of web calls and
     /// unchanged command output come back as a short notice.
     memo: Arc<Mutex<HashMap<String, (u64, Instant)>>>,
@@ -160,6 +164,7 @@ impl Ctx {
             py: Arc::default(),
             ask: None,
             approve: None,
+            observe: None,
             checkpoints: Arc::default(),
             sandbox: Arc::new(AtomicBool::new(false)),
             lsp: Arc::new(AtomicBool::new(true)),
@@ -203,6 +208,7 @@ impl Ctx {
             py: Arc::default(),
             // A subagent never gets to approve its own gated calls.
             approve: None,
+            observe: None,
             checkpoints: self.checkpoints.clone(),
             ..self.clone()
         }
@@ -2486,11 +2492,7 @@ fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Com
         add_path(&ctx.cwd);
         add_path(dir);
         for fixed in [Path::new("/tmp"), Path::new("/private/tmp")] {
-            if let Some(s) = sandbox_exec_esc(fixed) {
-                if !subpaths.contains(&s) {
-                    subpaths.push(s);
-                }
-            }
+            add_path(fixed);
         }
         add_path(&std::env::temp_dir());
         if let Some(td) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()).map(PathBuf::from) {
@@ -4335,10 +4337,14 @@ fn bridge_request(line: &str) -> Res<Value> {
     let head = format!("→ atom.{name}({})", summary(name, &input));
     *session.now.lock().unwrap_or_else(|e| e.into_inner()) = head.clone();
     let now = session.now.clone();
+    let started = Instant::now();
     let (ok, mut text) = run(name, &input, &session.ctx, &session.cancel, &|t| *now.lock().unwrap_or_else(|e| e.into_inner()) = format!("{head}\n{t}"));
+    if let Some(observe) = &session.ctx.observe {
+        observe(name, &input, ok, &text, started);
+    }
     session.now.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if text.len() > BRIDGE_MAX {
-        text.truncate(BRIDGE_MAX);
+        text.truncate(text.floor_char_boundary(BRIDGE_MAX));
         text.push_str("\n[… output cut at 4 MB in code mode; narrow the call …]");
     }
     Ok(json!({"ok": ok, "output": text}))
@@ -4601,7 +4607,7 @@ fn py_send(py: &mut Py, code: &str, timeout: Duration, cancel: &AtomicBool, tail
     writeln!(py.stdin, "{}", json!({"code": code, "timeout": timeout.as_secs()}))
         .and_then(|_| py.stdin.flush())
         .map_err(|_| "python: the interpreter died".to_string())?;
-    let backstop = timeout + Duration::from_secs(20);
+    let backstop = timeout + Duration::from_secs(if cfg!(windows) { 1 } else { 20 });
     let t0 = Instant::now();
     let now = BRIDGE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).get(&py.token).map(|s| s.now.clone());
     let mut shown = String::new();
@@ -4623,7 +4629,7 @@ fn py_send(py: &mut Py, code: &str, timeout: Duration, cancel: &AtomicBool, tail
         }
         if t0.elapsed() > backstop {
             return Err(format!(
-                "python: no reply {}s after the script's own {}s deadline; the interpreter was wedged and has been killed",
+                "python: Timeout, interrupted after {}s grace beyond the {}s deadline",
                 backstop.as_secs() - timeout.as_secs(),
                 timeout.as_secs()
             ));
@@ -5876,6 +5882,12 @@ mod tests {
         assert!(!ok && out.contains("Timeout") && out.contains("interrupted"), "{out}");
         // Interrupted by the driver's own deadline, long before the Rust backstop.
         assert!(started.elapsed() < Duration::from_secs(6), "took {:?}", started.elapsed());
+        // Windows lacks SIGALRM, so the driver replaces the interpreter.
+        if cfg!(windows) {
+            assert!(out.contains("restarted"), "{out}");
+            assert_eq!(go("python", json!({"code": "print('keep' in globals())"}), &c), (true, "False".into()));
+            return;
+        }
         // Same interpreter afterwards: the variable is still there.
         assert_eq!(go("python", json!({"code": "print(keep)"}), &c), (true, "1".into()));
     }
@@ -6034,7 +6046,7 @@ mod tests {
         assert!(!ok && out.contains("can't run inside python"), "{out}");
         // A tool failure reaches the script as an exception, not a silent string.
         let (ok, out) = go("python", json!({"code": "atom.read(path='cm/missing.txt')"}), &c);
-        assert!(!ok && out.contains("cm/missing.txt"), "{out}");
+        assert!(!ok && out.replace('\\', "/").contains("cm/missing.txt"), "{out}");
     }
 
     #[test]
@@ -7021,7 +7033,7 @@ pub fn beta(z: i32) -> i32 {
     fn sh_quote_roundtrips_through_bash() {
         let raw = "echo 'a b' && printf '%s' \"c'd\"\nsecond line";
         let script = format!("printf %s {}", sh_quote(raw));
-        let out = Command::new("bash").arg("-c").arg(&script).output().unwrap();
+        let out = Command::new(&shell().0).arg("-c").arg(&script).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), raw);
         assert_eq!(sh_quote(""), "''");
     }
