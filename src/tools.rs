@@ -5984,15 +5984,17 @@ mod tests {
         let c = ctx();
         go("write", json!({"path": "pp/a.txt", "content": "alpha\n"}), &c);
         go("write", json!({"path": "pp/b.txt", "content": "beta\n"}), &c);
-        let started = Instant::now();
-        let (ok, out) = go(
-            "python",
-            json!({"code": "r = atom.parallel({'a': ('bash', {'command': 'sleep 0.5; echo A'}), 'b': ('bash', {'command': 'sleep 0.5; echo B'}), 'c': ('bash', {'command': 'sleep 0.5; echo C'})})\nprint(sorted(v.strip() for v in r.values()))"}),
-            &c,
-        );
+        // A sequential executor cannot finish the first call until all three
+        // have started. This isolates concurrency from interpreter startup time.
+        let code = r#"
+def rendezvous(label):
+    command = f"touch pp/{label}; until test -f pp/A && test -f pp/B && test -f pp/C; do sleep 0.1; done; echo {label}"
+    return ('bash', {'command': command, 'timeout': 10})
+r = atom.parallel({label: rendezvous(label) for label in 'ABC'})
+print(sorted(v.strip() for v in r.values()))
+"#;
+        let (ok, out) = go("python", json!({"code": code}), &c);
         assert!(ok, "{out}");
-        // Three 0.5s calls in a row would be 1.5s; together they are ~0.5s.
-        assert!(started.elapsed() < Duration::from_millis(1100), "took {:?}", started.elapsed());
         assert!(out.contains("['A', 'B', 'C']"), "{out}");
         let (ok, out) = go(
             "python",
