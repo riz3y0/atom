@@ -45,7 +45,7 @@ pub fn classify(name: &str, out: &str) -> Failure {
         Failure::Timeout
     } else if has(&["429", "rate limit", "too many requests"]) {
         Failure::RateLimit
-    } else if has(&["connection reset", "connection refused", "connection closed", "forcibly closed", "connection aborted", "disconnected", "temporarily unavailable", "broken pipe", "unexpected eof", " 502", " 503", " 504", "dns"]) {
+    } else if has(&["connection reset", "connection refused", "connection closed", "forcibly closed", "connection aborted", "connection was aborted", "disconnected", "temporarily unavailable", "broken pipe", "unexpected eof", " 502", " 503", " 504", "dns"]) {
         Failure::Network
     } else if has(&["no such file", "not found", "does not exist", "cannot find"]) {
         Failure::NotFound
@@ -126,6 +126,10 @@ mod tests {
         assert_eq!(classify("edit", "a.rs changed on disk since you last read/edited it"), Failure::StaleFile);
         assert_eq!(classify("fetch", "HTTP 429 Too Many Requests; retry after 2s"), Failure::RateLimit);
         assert_eq!(classify("fetch", "request timed out after 30s"), Failure::Timeout);
+        // Windows words a dropped connection differently.
+        let win = "http://127.0.0.1:1/x: io: An established connection was aborted by the software in your host machine. (os error 10053)";
+        assert_eq!(classify("fetch", win), Failure::Network);
+        assert_eq!(classify("fetch", "io: An existing connection was forcibly closed by the remote host. (os error 10054)"), Failure::Network);
         assert_eq!(classify("write", "/etc/x: Permission denied (os error 13)"), Failure::Permission);
         assert_eq!(classify("bash", "error: test parse::x ... timed out; file not found"), Failure::Other);
         assert_eq!(classify("bash", "interrupted"), Failure::Interrupted);

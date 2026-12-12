@@ -170,7 +170,7 @@ fn host(path: &Path) -> Result<()> {
     // SAFETY: establish the controlling terminal on the child's redirected stdin.
     unsafe {
         cmd.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -243,8 +243,8 @@ fn receive(s: &mut UnixStream, master: &mut File, buf: &mut [u8]) -> Result<()> 
             ws_row: ws.ws_row.saturating_add(1),
             ..ws
         };
-        libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &blank);
-        if libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) < 0 {
+        libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &blank);
+        if libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) < 0 {
             return Err(io::Error::last_os_error());
         }
     }
