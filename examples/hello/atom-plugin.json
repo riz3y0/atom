@@ -1,0 +1,20 @@
+{
+  "api": 1,
+  "name": "hello",
+  "version": "1.0.0",
+  "description": "A first Atom plugin",
+  "commands": {
+    "explain": {
+      "description": "Explain a symbol and trace one caller",
+      "prompt": "Explain this symbol using its definition and one real caller. Cite both locations. Symbol: {{args}}"
+    }
+  },
+  "tools": {
+    "greet": {
+      "description": "Greet someone by name",
+      "command": "printf 'Hello, %s!\\n' \"$P_NAME\"",
+      "params": { "name": "Who to greet" },
+      "timeout": 10
+    }
+  }
+}

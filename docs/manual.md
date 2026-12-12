@@ -29,7 +29,11 @@ All providers' models are in one `/model` list: pick a name and atom switches to
 
 | Key | |
 |---|---|
+| `Ctrl+P` or `/palette` | fuzzy search actions, plugins, settings, models and saved sessions. Enter opens a view or loads a command for review |
+| `F3` or `/timeline` | [restore a file or rewind edited turns](#time-machine) |
+| `F4` or `/workspace` | [open the split view](#workspace-and-previews) |
 | `F2` or `/status` | inspect recent checks, touched files, plan, checkpoints and usage. Scroll with arrows or Page Up/Down, then press Esc to return |
+| `/tools` (also in `Ctrl+P`) | every tool call of the session with its state and timing. Enter shows a call's arguments, output, diff and diagnostics; `f` jumps to the next failure; `x` cancels one running call (Esc still interrupts the turn); `o` opens the call's file in the workspace |
 | `ctrl+r` | search recent prompts. Type to filter, use ↑/↓ to select, Enter to edit, or Esc to keep your draft |
 | `enter` | send; while busy, queue (queued messages go together as one) |
 | `ctrl+enter` / `alt+s` | send everything queued now: a running command moves to the background, a generating model is interrupted (`alt+s` works without Kitty keyboard support) |
@@ -37,16 +41,16 @@ All providers' models are in one `/model` list: pick a name and atom switches to
 | `esc` | interrupt |
 | `ctrl+b` | move a running command to the background |
 | `shift+tab` | toggle auto-accept for tool calls |
-| `ctrl+e` / `alt+e` | expand or collapse tool outputs and diffs (`ctrl+e` when input is empty, `alt+e` anytime) |
+| `ctrl+e` / `alt+e` | expand or collapse tool outputs, diffs and call groups (`ctrl+e` when input is empty, `alt+e` anytime) |
 | `ctrl+o` | expand reasoning |
 | `ctrl+v` | paste a clipboard image |
 | `ctrl+y` | yank text killed with `ctrl+u`/`k`/`w` or `alt+d` |
 | `@file` | fuzzy-complete workspace file paths |
 | `!cmd` | run a shell command yourself; its output joins the next turn |
 
-The Graphite interface opens with a rotating Braille atom that settles after five seconds. Set `ATOM_REDUCED_MOTION=1` to skip the entrance, menu slide and gradual text reveal. Atom renders syntax-highlighted Markdown, aligned tables, line-numbered background-tinted diff cards (with inline LSP diagnostic and caller-impact highlights), and live header badges for verification status (`✓ verified` / `● unverified`) and active LSP servers (`⌘ lsp`). Approval prompts show diff previews and flag dangerous commands (disabling Enter and Always).
+The Graphite interface opens with a rotating Braille atom that settles after five seconds. Set `ATOM_REDUCED_MOTION=1` to skip the entrance, menu slide and gradual text reveal, and to show running calls with a still mark instead of a spinner. Atom renders syntax-highlighted Markdown, aligned tables, line-numbered background-tinted diff cards (with inline LSP diagnostic and caller-impact highlights), and live header badges for verification status (`✓ verified` / `● unverified`) and active LSP servers (`⌘ lsp`). Approval prompts show diff previews and flag dangerous commands (disabling Enter and Always).
 
-Commands: `/status`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/providers`, `/mcp`, `/login`, `/help`.
+Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/providers`, `/mcp`, `/login`, `/help`.
 
 - `/prune` instantly masks stale old tool outputs with zero API calls (lossless on disk).
 - `/slim [auto|on|off]` switches context diet mode: `on` (`slim`, default — always pruning stale/old tool outputs), `auto` (cache-aware, auto-slimming on uncached providers), or `off` (`cache`, strict append-only).
@@ -57,7 +61,58 @@ Commands: `/status`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`
 
 From the shell: `atom -c` continues the last session here, `atom -r [ID]` picks or resumes a session, `-m provider:model` and `--effort LEVEL` override model and reasoning effort, `--wire auto|responses|completions` selects the OpenAI wire protocol, `--sandbox` isolates shell commands inside an OS sandbox (`bwrap` on Linux / `sandbox-exec` on macOS), `--no-lsp` disables the built-in LSP client, `--slim` starts in aggressive context-diet mode, `atom -p "prompt"` runs once and prints (reads piped stdin; add `--json` for structured output), `atom models` lists models across all configured and discovered providers, `atom mcp` lists MCP tools, and `atom serve` / `atom pair` connect machines (below).
 
+## Workspace and previews
+
+Press **F4** at 84 columns or wider. The right pane follows recent file tools and shows the latest read, write or edit with available diagnostics. Use `/workspace src/main.rs` to watch the beginning of a specific text file under 1 MB. Press F4 again to close it. At smaller widths Atom gives the conversation the whole screen.
+
+Open `/preview README.md` for rendered Markdown or `/preview http://localhost:3000` for readable page text. Web previews fetch the URL without running JavaScript. The default build renders PNG, JPEG, GIF and WebP directly in the terminal. Set `NO_COLOR=1` for a monochrome preview. Local previews accept files up to 8 MiB. Run a program with `!command` and use `/preview` without a path to scroll through the last completed shell output.
+
+### Ask a model to show you something
+
+In an interactive session, ask “Show me a preview of README.md” or “Open the workspace beside our chat.” Models with tool support can call `present` to display a workspace file, web page, inline Markdown, the last shell output, the split workspace, session status, timeline or context overview. Web requests use the usual approval flow. If another view is open, close it with Esc first.
+
+The tool returns whether the view opened. It does not send its contents back to the model. The model can separately read files or fetch URLs with its existing tools. The display tool cannot approve actions, restore files or activate plugins. Detached sessions support it when you attach. Print mode and subagents cannot open views.
+
+## Time Machine
+
+**F3** opens edited turns with their prompt, tracked files and checks recorded after edits. Select a file to restore its contents from before the turn. This also creates a backup you can reverse with `/undo`. Select the turn itself to rewind through that turn and all newer checkpoints. Press Enter and then **y** to confirm, or Esc to cancel.
+
+Restoring can overwrite later manual edits. A file created in the selected turn disappears when restored. Only changes captured by Atom’s file tools have checkpoints. Shell commands and other external changes may be missing. After compaction, Atom can restore files even when it can no longer rewind the corresponding messages.
+
+## Models and memory
+
+Use `/route FAST STRONG` with two or more exact model IDs from the current provider in ascending order of capability. Atom weighs prompt length and keywords, model order, estimated rates, observed request duration and available context. Unknown windows use a conservative 16K estimate. If nothing fits, the current model stays selected. This is a heuristic and model costs can vary. Choose a model manually or use `/route off` to stop routing.
+
+Use `/remember builds Use the locked dependency graph` to save a project decision and `/forget builds` to remove it. Check `/memory` to review decisions, detected formatter files and recurring check outcomes. Atom counts passes and failures for a small list of common commands such as `cargo test`. These counters live alongside project memory outside the checkout and omit arguments and command output. New sessions use the accumulated patterns.
+
+## Context inspector
+
+Use `/context` to see estimated token counts, pinned instructions and numbered messages. Inspect the assembled system prompt with `/context system`, tool schemas with `/context tools` and individual messages with `/context 4`. Providers may transform the request, and the next turn can trigger pruning or compaction.
+
+- `/pin Keep the CLI backwards compatible` keeps an instruction across compaction and session resume. Use `/unpin 1` to remove it.
+- `/drop 4` replaces tool outputs in message 4 with a placeholder while preserving tool call IDs. Check the current numbers first. Copies in backups, logs or earlier provider requests remain.
+
+## Detached sessions
+
+Run `atom background lab`, then `atom attach lab`. Send a prompt and press **Ctrl+B** followed by **d** to leave Atom running. Reattach with the same command. Use `atom background list` to see sessions or `/exit` inside a session to stop it. Approval prompts wait for you. Linux and macOS use a built-in session host and a private Unix socket. One terminal can attach at a time. Press Ctrl+B twice to send Ctrl+B to Atom. Sessions created with the earlier tmux backend remain accessible through `tmux -L atom attach -t atom-lab`. The Windows fallback requires tmux.
+
+## Parallel trials
+
+From a clean Git repository root, run `atom race --auto 'cargo test --locked' 'Improve parser error messages'`. **Both workers auto-approve tools and can spend API credits.** Use trusted projects and commands only. Worktrees separate files but share host access and Git metadata.
+
+Atom starts two workers with different strategies on detached worktrees at the same commit, with plugins disabled. It runs your benchmark sequentially on each changed candidate and reports duration, exit result and patch size. Benchmark commands that change the candidate invalidate it.
+
+Use `atom race show ID` to reopen the report. Inspect the numbered logs, benchmark outputs and patches in the directory it prints. Run `atom race apply ID 2` to apply a passing candidate to the original clean checkout at the same commit. Review new files with `git status`. The trials remain available for inspection. After saving any wanted changes, remove each trial with `git worktree remove --force PATH` using its numbered worktree path. This discards its uncommitted changes.
+
 ## Tools
+
+### Multiple calls in one response
+
+Ask Atom to “read the manifest, find the parser tests and search for callers together.” A model can issue those calls in a single response. Atom runs up to eight independent operations concurrently and returns results in request order. Calls that share a file queue behind conflicting edits. Shell commands run in order. When a later step needs a result, such as a path from a search, the model can use the next response.
+
+For models that emit only one tool call per response, the native `batch` tool accepts 2–8 calls to `read`, `grep`, `glob`, `symbol`, `edit`, `write`, `patch`, `files`, `bash`, `fetch` or `search`. Each has its own result, approvals and checkpoint behavior. Denial stops remaining unscheduled work. Previously completed changes stay in place. Both approaches work without Python or code mode.
+
+### Tool reference
 
 The model calls dedicated tools directly: `read`, `grep`, `glob`, `symbol`, `edit`, `write`, `patch`, `files`, `bash`, `elevate`, `job`, `todo`, `memory`, `fetch`, `search`, `ask`, `task`, `agent`, `make_tool`, `settings`, and `python`.
 
@@ -77,7 +132,7 @@ The model calls dedicated tools directly: `read`, `grep`, `glob`, `symbol`, `edi
 - **Approval:** a script that only reads (`atom.read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any script that could change the machine asks once, and that one yes covers every call inside it.
 - **Cannot get stuck:** every script has a deadline (the driver interrupts it), nested calls are capped to what is left of that budget and time out on the socket, `python` can't be called from inside `python`, a blocked session errors after a bounded wait instead of waiting forever, and a panicking tool is reported as an error instead of leaving the call spinning. Without `python3` on PATH, atom ignores `--code-mode` with a warning and sends the individual tools.
 
-Independent calls run in parallel; edits to the same file keep their order.
+Independent calls run in parallel; edits to the same file keep their order. When one response makes several calls, the transcript shows them as one row with progress, elapsed time and the first failure, in the order the model made them. A call that has to wait says why, such as "waiting for the edit to parser.rs", and later calls that touch something else start without waiting behind it. Identical searches in one response run once. A read-only call that hits a timeout, rate limit or dropped connection is retried twice before the model sees the error; commands and edits are never replayed. When a file changed on disk since the model read it, a failed `edit` shows the current lines where it lands so the model can send it again without another read.
 
 ## Reliability & Anti-Hallucination Guardrails
 
@@ -87,6 +142,12 @@ Independent calls run in parallel; edits to the same file keep their order.
 - **Claim-vs-Evidence Truth Gate:** a pre-stop gate catches unfinished todos, unverified code edits, and replies that claim tests or builds passed without an actual passing run observed after the latest edit.
 - **Adaptive Effort Escalation:** automatically steps reasoning effort up when the agent hits repeated failures or stuck loops, then settles back once unstuck.
 - **Reactive Execution Rules:** background jobs and subagents push completion events directly to the model; anti-polling and anti-sleep bash rules prevent wasteful sleep-poll loops and accidental self-kill commands.
+
+## Plugins
+
+[Plugin guide and examples](plugins.md) · `atom plugins --help` · `/plugins`
+
+Plugins add namespaced slash commands and shell tools. Install a local folder with `atom plugins install PATH`, review the installed manifest with `atom plugins show NAME`, and activate it with `atom plugins enable NAME`. Inside Atom, use `/plugins help` for management commands and `/plugins reload` to pick up changes made in your shell. Use `--no-plugins` to start without them.
 
 ## Skills
 
@@ -194,11 +255,13 @@ Project instructions come from `AGENTS.md` (or `CLAUDE.md`) in each directory fr
 
 ## Design
 
-- **Light:** five crate dependencies (crossterm, ring, serde_json, ureq, unicode-width), no async runtime. The welcome animation settles after five seconds.
+- Atom uses synchronous Rust networking and a terminal event loop. The welcome animation settles after five seconds.
 - **Fast:** tool calls start while the model is still streaming, independent calls run in parallel, and connections are reused.
 - **Cheap:** slim mode is on by default — zero-LLM-call micro-pruning continuously strips superseded file reads, old bulky tool outputs, and completed-turn reasoning while keeping full discovered context window headroom (up to 400k), with `/prune`, `/slim [auto|on|off]`, 2-breakpoint prompt caching (including Anthropic over OpenRouter), and live token/cost/saved-tokens tracking (`/cost` and the header gauge). On Anthropic's API, message threads send only new turns. Repeated reads, searches and unchanged command output come back as short notices.
 
 ## Development
+
+From this checkout, install the full build with `cargo install --locked --path .`. For a smaller build without raster image decoding, use `cargo install --locked --path . --no-default-features`. Markdown, web text, tool output and session views work in both. The v0.1.0 release predates these features.
 
 ```sh
 cargo test --release
@@ -220,6 +283,7 @@ The code is in `src/`:
 | `team.rs` | agent teams, messages, votes |
 | `mcp.rs` | MCP client |
 | `cluster.rs` | pairing machines, the `peer` tool |
+| `plugins.rs` | plugin management, validation and session registry |
 | `providers.rs` | provider discovery |
 | `config.rs` | config and login |
 | `interop.rs` | Claude Code, Codex and OpenCode sessions |

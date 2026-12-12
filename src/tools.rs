@@ -55,6 +55,9 @@ struct FileState {
     size: u64,
     hash: u64,
     read_ranges: Vec<(usize, usize)>,
+    /// Hash of changed on-disk content whose text around an edit was shown
+    /// after a stale edit: an edit (never a whole-file write) may apply to it.
+    stale_shown: Option<u64>,
 }
 
 type Seen = HashMap<PathBuf, FileState>;
@@ -85,6 +88,7 @@ fn range_covered(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct CheckpointSummary {
+    pub checks: Vec<String>,
     pub id: usize,
     pub label: String,
     pub msg_index: usize,
@@ -94,6 +98,7 @@ pub struct CheckpointSummary {
 
 #[derive(Clone)]
 struct CheckpointEntry {
+    checks: Vec<String>,
     id: usize,
     label: String,
     msg_index: usize,
@@ -314,7 +319,7 @@ impl Ctx {
                         }
                     }
                     max_id = max_id.max(id);
-                    entries.push(CheckpointEntry { id, label, msg_index, timestamp, files, order });
+                    entries.push(CheckpointEntry { id, label, msg_index, timestamp, files, order, checks: serde_json::from_value(item["checks"].clone()).unwrap_or_default() });
                 }
                 store.entries = entries;
                 store.next_id = max_id;
@@ -341,7 +346,7 @@ impl Ctx {
             .entries
             .iter()
             .map(|e| CheckpointSummary {
-                id: e.id,
+                checks: e.checks.clone(), id: e.id,
                 label: e.label.clone(),
                 msg_index: e.msg_index,
                 files: e.order.iter().map(|p| display_rel(&cwd, p)).collect(),
@@ -350,46 +355,59 @@ impl Ctx {
             .collect()
     }
 
-    /// Undo the most recent file checkpoint, restoring disk state atomically.
-    #[allow(dead_code)]
-    pub fn undo_last(&self) -> Res<(String, usize, Vec<String>)> {
-        let entry = {
-            let mut store = self.checkpoints.lock().unwrap();
-            store.pending = None;
-            let e = store.entries.pop().ok_or_else(|| "nothing to undo".to_string())?;
-            cleanup_checkpoint_blobs(store.dir.as_deref(), e.id);
-            save_checkpoints(&store);
-            e
-        };
-        let restored = restore_checkpoint_entry(self, &entry)?;
-        Ok((entry.label, entry.msg_index, restored))
+    pub fn checkpoint_check(&self, command: &str, ok: bool) {
+        let mut s = self.checkpoints.lock().unwrap();
+        if s.pending.is_some() {
+            return;
+        }
+        if let Some(e) = s.entries.last_mut() {
+            e.checks.push(format!("{} {}", if ok { "✓" } else { "✗" }, command.chars().take(120).collect::<String>()));
+            save_checkpoints(&s);
+        }
     }
 
-    /// Revert all checkpoints from newest back through checkpoint `id` inclusive.
-    #[allow(dead_code)]
+    pub fn restore_file(&self, id: usize, index: usize, msg_index: usize) -> Res<String> {
+        let mut e = self.checkpoints.lock().unwrap().entries.iter().find(|e| e.id == id).cloned().ok_or("checkpoint expired")?;
+        let p = e.order.get(index).cloned().ok_or("file unavailable")?;
+        validate_restore(&self.cwd, &p)?;
+        e.order = vec![p.clone()];
+        self.begin_checkpoint(&format!("Restore {} from #{id}", display_rel(&self.cwd, &p)), msg_index);
+        snapshot_path(self, &p, None);
+        if self.checkpoints.lock().unwrap().pending.take().is_some() {
+            return Err("cannot back up current file".into());
+        }
+        Ok(restore_checkpoint_entry(self, &e)?.remove(0))
+    }
+
+    pub fn undo_last(&self) -> Res<(String, usize, Vec<String>)> {
+        let (id, label) =
+            self.checkpoints.lock().unwrap().entries.last().map(|e| (e.id, e.label.clone())).ok_or("nothing to undo")?;
+        self.undo_to(id).map(|(i, f)| (label, i, f))
+    }
+
     pub fn undo_to(&self, id: usize) -> Res<(usize, Vec<String>)> {
-        let popped = {
-            let mut store = self.checkpoints.lock().unwrap();
-            let pos = store.entries.iter().position(|e| e.id == id).ok_or_else(|| format!("no checkpoint {id}"))?;
-            store.pending = None;
-            let drained: Vec<CheckpointEntry> = store.entries.drain(pos..).collect();
-            for e in &drained {
-                cleanup_checkpoint_blobs(store.dir.as_deref(), e.id);
+        let mut store = self.checkpoints.lock().unwrap();
+        let pos = store.entries.iter().position(|e| e.id == id).ok_or_else(|| format!("no checkpoint {id}"))?;
+        let target = store.entries[pos].msg_index;
+        for entry in &store.entries[pos..] {
+            for p in &entry.order {
+                validate_restore(&self.cwd, p)?;
             }
-            save_checkpoints(&store);
-            drained
-        };
-        let target_msg_index = popped.first().map_or(0, |e| e.msg_index);
+        }
         let mut restored = Vec::new();
-        // Revert newest to oldest so earlier pre-states win on files touched across multiple checkpoints.
-        for entry in popped.iter().rev() {
+        for entry in store.entries[pos..].iter().rev() {
             for f in restore_checkpoint_entry(self, entry)? {
                 if !restored.contains(&f) {
                     restored.push(f);
                 }
             }
         }
-        Ok((target_msg_index, restored))
+        store.pending = None;
+        for entry in store.entries.split_off(pos) {
+            cleanup_checkpoint_blobs(store.dir.as_deref(), entry.id);
+        }
+        save_checkpoints(&store);
+        Ok((target, restored))
     }
 
     /// Update checkpoint message indices after conversation compaction drops the
@@ -460,17 +478,30 @@ fn save_checkpoints(store: &CheckpointStore) {
             "id": e.id,
             "label": e.label,
             "msg_index": e.msg_index,
-            "timestamp": e.timestamp,
+            "timestamp": e.timestamp, "checks": e.checks,
             "files": files_json,
         }));
     }
     let _ = crate::config::write_atomic(&dir.join("index.json"), Value::Array(index).to_string().as_bytes());
 }
 
+fn validate_restore(cwd: &Path, p: &Path) -> Res<()> {
+    let root = cwd.canonicalize().map_err(|e| e.to_string())?;
+    let ancestor = p.ancestors().find(|x| x.exists() || x.is_symlink());
+    if !p.starts_with(cwd)
+        || p.components().any(|c| matches!(c, Component::ParentDir))
+        || !ancestor.and_then(|x| x.canonicalize().ok()).is_some_and(|x| x.starts_with(root))
+    {
+        return Err(format!("unsafe restore path {}", p.display()));
+    }
+    Ok(())
+}
+
 fn restore_checkpoint_entry(ctx: &Ctx, entry: &CheckpointEntry) -> Res<Vec<String>> {
     let cwd = normalize_path(&ctx.cwd, ".");
     let mut restored = Vec::new();
     for p in &entry.order {
+        validate_restore(&cwd,p)?;
         match entry.files.get(p) {
             Some(Some(bytes)) => {
                 if let Some(parent) = p.parent() {
@@ -518,6 +549,7 @@ fn snapshot_path(ctx: &Ctx, p: &Path, known_bytes: Option<&[u8]>) {
         store.next_id += 1;
         let id = store.next_id;
         store.entries.push(CheckpointEntry {
+            checks: vec![],
             id,
             label,
             msg_index,
@@ -662,6 +694,7 @@ pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
         d.as_array_mut().unwrap().push(json!({"name": "ask", "description": "Ask the user a question and wait for the answer. Only for decisions that are theirs or when you're blocked; otherwise decide yourself. List options when they're clear-cut.",
             "input_schema": obj(json!({"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}}), &["question"])}));
     }
+    d.as_array_mut().unwrap().push(crate::agent::batch::definition());
     if eager {
         for t in d.as_array_mut().into_iter().flatten() {
             t["eager_input_streaming"] = true.into();
@@ -718,12 +751,13 @@ pub fn defs(eager: bool, task: bool) -> Value {
 
 pub fn needs_ok(name: &str, i: &Value) -> bool {
     match name {
+        "present" => i["target"].as_str().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://")),
         // In code mode the python script is the checkpoint: a read-only script
         // needs no approval, and one approval covers everything the script does.
         // Outside code mode python is just Python: it always asks, as before.
         "python" => !code_mode() || !python_readonly(i["code"].as_str().unwrap_or("")),
         "bash" | "elevate" | "write" | "edit" | "fetch" | "patch" => true,
-        n if n.starts_with("my_") => true,
+        n if n.starts_with("my_") || crate::plugins::is_tool(n) => true,
         "files" => i["op"].as_str() != Some("mkdir"),
         n if crate::mcp::is_mcp(n) => crate::mcp::needs_ok(n, i),
         "peer" => crate::cluster::needs_ok(i),
@@ -781,12 +815,13 @@ fn python_readonly(code: &str) -> bool {
 /// Calls that must not overlap with any other call.
 pub fn barrier(name: &str) -> bool {
     // write and edit are ordered per file by the scheduler, not globally.
-    matches!(name, "patch" | "files")
+    matches!(name, "patch" | "files" | "present" | "batch")
 }
 
 /// One-line description of a call, for the UI and permission prompts.
 pub fn summary(name: &str, i: &Value) -> String {
     match name {
+        "present" => format!("{} {}", i["view"].as_str().unwrap_or(""), i["target"].as_str().unwrap_or("")).trim().to_owned(),
         "bash" | "elevate" => {
             let c = i["command"].as_str().unwrap_or("");
             let first = c.lines().next().unwrap_or("");
@@ -837,7 +872,7 @@ pub fn summary(name: &str, i: &Value) -> String {
         "todo" => format!("{} items", i["items"].as_array().map_or(0, |a| a.len())),
         "ask" => i["question"].as_str().unwrap_or("").to_string(),
         "make_tool" => format!("{} {}", i["action"].as_str().unwrap_or(""), i["name"].as_str().unwrap_or("")),
-        n if n.starts_with("my_") => i.to_string().chars().take(120).collect(),
+        n if n.starts_with("my_") || crate::plugins::is_tool(n) => i.to_string().chars().take(120).collect(),
         "settings" => {
             let s = i.to_string();
             if s == "{}" { "show".into() } else { s.chars().take(120).collect() }
@@ -905,6 +940,7 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
             let header = if files.is_empty() { String::new() } else { format!("files: {}\n", files.join(", ")) };
             Some(format!("{header}{}", cap_lines(diff, 40)))
         }
+        n if crate::plugins::is_tool(n) => Some(crate::plugins::session().tools.get(n)?.script(i).unwrap_or_else(|e| e)),
         "bash" => Some(cap_lines(i["command"].as_str()?, 25)),
         "python" => Some(cap_lines(i["code"].as_str()?, 25)),
         "files" => {
@@ -925,6 +961,11 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
 pub fn is_dangerous(name: &str, i: &Value, cwd: &Path) -> Option<String> {
     let cwd_norm = normalize_path(cwd, ".");
     match name {
+        n if crate::plugins::is_tool(n) => {
+            let registry = crate::plugins::session();
+            let tool = registry.tools.get(n)?;
+            detect_dangerous_bash(&tool.command).or_else(|| detect_dangerous_bash(&tool.script(i).ok()?))
+        }
         "bash" => {
             let cmd = i["command"].as_str().unwrap_or("");
             detect_dangerous_bash(cmd)
@@ -1289,6 +1330,12 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
         "glob" => glob(i, ctx),
         "todo" => todo(i, ctx),
         "make_tool" => make_tool(i, ctx),
+        n if crate::plugins::is_tool(n) => crate::plugins::session().tools.get(n)
+            .ok_or_else(|| format!("plugin tool {n} is not enabled"))
+            .and_then(|tool| {
+                let script = tool.script(i)?;
+                bash_run(&json!({"command":script,"timeout":tool.timeout}), ctx, cancel, tail, false)
+            }),
         n if n.starts_with("my_") => run_custom(n, i, ctx, cancel, tail),
         "ask" => ask(i, ctx),
         "python" => python(i, ctx, cancel, tail),
@@ -3048,7 +3095,7 @@ fn read_symbol(p: &Path, sym: &str, ctx: &Ctx, byte_budget: Option<usize>) -> Re
                 merge_range(&mut ranges, start_clamped, last);
                 seen.insert(
                     p.to_path_buf(),
-                    FileState { mtime, size, hash, read_ranges: ranges },
+                    FileState { mtime, size, hash, read_ranges: ranges, stale_shown: None },
                 );
             }
         }
@@ -3137,7 +3184,7 @@ fn read_single(raw_p: &str, i: &Value, ctx: &Ctx, byte_budget: Option<usize>, ba
     if head_len == 0 {
         ctx.seen.lock().unwrap().insert(
             p,
-            FileState { mtime, size: 0, hash: fnv1a(b""), read_ranges: Vec::new() },
+            FileState { mtime, size: 0, hash: fnv1a(b""), read_ranges: Vec::new(), stale_shown: None },
         );
         return Ok("(empty file)".into());
     }
@@ -3239,7 +3286,7 @@ fn read_single(raw_p: &str, i: &Value, ctx: &Ctx, byte_budget: Option<usize>, ba
                 merge_range(&mut ranges, off, cov_end);
                 seen.insert(
                     p,
-                    FileState { mtime, size, hash: stored_hash, read_ranges: ranges },
+                    FileState { mtime, size, hash: stored_hash, read_ranges: ranges, stale_shown: None },
                 );
             }
         }
@@ -3305,6 +3352,7 @@ fn write(i: &Value, ctx: &Ctx) -> Res<String> {
                 size: meta.len(),
                 hash: fnv1a(content.as_bytes()),
                 read_ranges: Vec::new(),
+                stale_shown: None,
             },
         );
     }
@@ -3421,6 +3469,22 @@ fn closest_snippet(haystack: &str, needle: &str) -> Option<String> {
     Some(out)
 }
 
+/// The current lines where `needle` matches (a few lines of context), or the closest match.
+fn text_around(s: &str, needle: &str) -> Option<String> {
+    let Some(at) = s.find(needle) else {
+        return closest_snippet(s, needle);
+    };
+    let lines: Vec<&str> = s.lines().collect();
+    let first = s[..at].matches('\n').count();
+    let last = first + needle.matches('\n').count();
+    let (from, to) = (first.saturating_sub(3), (last + 4).min(lines.len()).min(first + 40));
+    let mut out = format!("\nLines {}-{}:", from + 1, to);
+    for (i, line) in lines[from..to].iter().enumerate() {
+        let _ = write!(out, "\n{}\t{}", from + i + 1, &line[..floor(line, 160)]);
+    }
+    Some(out)
+}
+
 fn match_locations(s: &str, needle: &str, total: usize) -> String {
     let mut out = String::from("\nMatches at:");
     for (byte_idx, _) in s.match_indices(needle).take(10) {
@@ -3494,10 +3558,24 @@ fn edit(i: &Value, ctx: &Ctx) -> Res<String> {
     let prev = ctx.seen.lock().unwrap().get(&p).cloned();
     let was_seen = prev.is_some();
     if let Some(st) = prev {
-        if check_staleness(&p, &st, &meta, Some(&raw)) {
+        if st.stale_shown != Some(fnv1a(&raw)) && check_staleness(&p, &st, &meta, Some(&raw)) {
+            let now = String::from_utf8_lossy(&raw);
+            let shown: Vec<String> = list.iter().filter_map(|(old, _, _)| text_around(&now, old)).collect();
+            if shown.is_empty() {
+                return Err(format!(
+                    "{} changed on disk since you last read/edited it; read it again before editing.",
+                    p.display()
+                ));
+            }
+            // Showing the current text where the edit lands is the fresh read:
+            // the same edit may now go ahead, but a whole-file write may not.
+            if let Some(st) = ctx.seen.lock().unwrap().get_mut(&p) {
+                st.stale_shown = Some(fnv1a(&raw));
+            }
             return Err(format!(
-                "{} changed on disk since you last read/edited it; read it again before editing.",
-                p.display()
+                "{} changed on disk since you last read/edited it. Its current text where your edit lands:{}\nIf your edit still fits this text, send it again; otherwise read the file.",
+                p.display(),
+                shown.concat()
             ));
         }
     }
@@ -3514,6 +3592,7 @@ fn edit(i: &Value, ctx: &Ctx) -> Res<String> {
                 size: new_meta.len(),
                 hash: fnv1a(after.as_bytes()),
                 read_ranges: Vec::new(),
+                stale_shown: None,
             },
         );
     }
@@ -4013,15 +4092,21 @@ fn make_tool(i: &Value, ctx: &Ctx) -> Res<String> {
 /// Run a custom tool: its parameters become shell variables, safely quoted.
 fn run_custom(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> Res<String> {
     let c = custom_load(&ctx.cwd).1.iter().find(|c| format!("my_{}", c.name) == name).cloned().ok_or_else(|| format!("no tool {name}"))?;
+    let script = parameterized_script(&c.command, c.params.iter().map(|(k, _)| k.as_str()), i);
+    bash_run(&json!({"command": script}), ctx, cancel, tail, false)
+}
+
+pub(crate) fn parameterized_script<'a>(command: &str, params: impl Iterator<Item = &'a str>, i: &Value) -> String {
     let ps = shell().2 == "PowerShell";
     let mut script = String::new();
-    for (k, _) in &c.params {
+    for k in params {
         let v = i[k].as_str().map_or_else(|| if i[k].is_null() { String::new() } else { i[k].to_string() }, String::from);
         let var = format!("P_{}", k.to_uppercase());
         script += &if ps { format!("$env:{var} = '{}'\n", v.replace('\'', "''")) } else { format!("{var}='{}'\n", v.replace('\'', "'\\''")) };
     }
-    script += &c.command;
-    bash_run(&json!({"command": script}), ctx, cancel, tail, false)}
+    script.push_str(command);
+    script
+}
 
 fn ask(i: &Value, ctx: &Ctx) -> Res<String> {
     let mut q = arg(i, "question")?.trim().to_string();
@@ -4370,6 +4455,7 @@ fn cap_to_budget(name: &str, mut input: Value, deadline: Option<&Instant>) -> Va
 /// for the whole call, and `ask` needs the agent thread that call occupies.
 fn bridge_refusal(name: &str) -> Option<String> {
     match name {
+        n if crate::plugins::is_tool(n) => Some(format!("call {n} directly outside Python for its own approval preview")),
         "python" => Some("python can't run inside python (this session is already running your code); keep it in plain Python".into()),
         "ask" => Some("the user can't be asked from inside python; ask with the ask tool, then continue".into()),
         _ => None,
@@ -5517,7 +5603,9 @@ pub fn memory_list_text(cwd: &Path) -> String {
     out.trim_end().to_string()
 }
 
-fn memory(i: &Value, ctx: &Ctx) -> Res<String> {
+mod learning;
+pub use learning::{learn_check,patterns};
+pub fn memory(i: &Value, ctx: &Ctx) -> Res<String> {
     let action = arg(i, "action")?;
     match action {
         "list" => Ok(memory_list_text(&ctx.cwd)),
@@ -6195,6 +6283,23 @@ print(sorted(v.strip() for v in r.values()))
     }
 
     #[test]
+    fn stale_edit_shows_current_text_and_the_same_edit_can_follow() {
+        let c = ctx();
+        fs::write(c.cwd.join("st.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        assert!(go("read", json!({"path": "st.rs"}), &c).0);
+        fs::write(c.cwd.join("st.rs"), "// header added elsewhere\nfn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        let edit = json!({"path": "st.rs", "old_string": "fn b() {}", "new_string": "fn b() { todo!() }"});
+        let (ok, err) = go("edit", edit.clone(), &c);
+        assert!(!ok && err.contains("changed on disk") && err.contains("3\tfn b() {}") && err.contains("send it again"), "{err}");
+        // A whole-file write still needs a real read.
+        let (ok, err) = go("write", json!({"path": "st.rs", "content": "clobber\n"}), &c);
+        assert!(!ok && err.contains("changed on disk"), "{err}");
+        let (ok, out) = go("edit", edit, &c);
+        assert!(ok, "{out}");
+        assert_eq!(fs::read_to_string(c.cwd.join("st.rs")).unwrap(), "// header added elsewhere\nfn a() {}\nfn b() { todo!() }\nfn c() {}\n");
+    }
+
+    #[test]
     fn edit_crlf_diagnostics_null_and_post_diff() {
         let c = ctx();
         // CRLF file: multi-line edit with LF old_string/new_string must work transparently and keep CRLF!
@@ -6222,6 +6327,22 @@ print(sorted(v.strip() for v in r.values()))
         go("write", json!({"path": "dup.txt", "content": "foo alpha\nbar\nfoo beta\nbaz\nfoo gamma\n"}), &c);
         let (ok, err) = go("edit", json!({"path": "dup.txt", "old_string": "foo", "new_string": "qux"}), &c);
         assert!(!ok && err.contains("3 times") && err.contains("line 1: foo alpha") && err.contains("line 3: foo beta") && err.contains("line 5: foo gamma"), "{err}");
+    }
+
+    #[test]
+    fn single_file_restore_reversible() {
+        let c = ctx();
+        c.begin_checkpoint("first", 0);
+        for name in ["one", "two"] {
+            assert!(go("write", json!({"path":name,"content":"ok"}), &c).0)
+        }
+        c.checkpoint_check("cargo test", true);
+        assert!(c.checkpoints()[0].checks[0].contains("cargo test"));
+        c.restore_file(1, 0, 1).unwrap();
+        assert!(!c.cwd.join("one").exists());
+        assert!(c.cwd.join("two").exists());
+        c.undo_last().unwrap();
+        assert_eq!(fs::read_to_string(c.cwd.join("one")).unwrap(), "ok");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod agent;
 mod api;
+mod http;
 mod cluster;
 mod skills;
 mod config;
@@ -8,6 +9,9 @@ mod lsp;
 mod mcp;
 mod media;
 mod net;
+mod plugins;
+mod race;
+mod background;
 mod providers;
 mod repomap;
 mod team;
@@ -26,6 +30,11 @@ usage: atom [options]        interactive session
        atom mcp              connect the configured MCP servers and list their tools
        atom serve [--addr IP[:PORT]]  let a paired machine use this one (Tailscale address by default)
        atom pair ADDRESS CODE  pair with a machine running atom serve
+       atom background NAME     start a detached Atom session
+       atom attach NAME         reconnect to a running session
+       atom background list     list detached and attached sessions
+       atom race --auto BENCHMARK TASK   compare two auto-approved worktrees
+       atom plugins [list|init|validate|install|show|enable|disable|update|remove] [NAME|PATH]
        atom skills [add NAME|OWNER/REPO[/PATH]|--suggested | remove NAME | search WORDS]  skills: list, install, browse
 
 options:
@@ -36,6 +45,7 @@ options:
       --wire PROTOCOL     OpenAI wire protocol: auto, responses, completions
       --sandbox           run shell commands in an OS sandbox (bwrap / sandbox-exec)
       --code-mode         tool calls go through one python tool (atom.* API); only python (by default you get both)
+      --no-plugins        ignore installed plugins for this session
       --no-lsp            disable built-in LSP diagnostics and symbol server
       --slim              force the slim context diet (always prune; already the default)
   -p, --print TEXT        run one prompt non-interactively (auto-approves tools; pipes stdin)
@@ -52,6 +62,7 @@ enum Action {
     Serve(Option<String>),
     Pair(String, String),
     Skills(Vec<String>),
+    Plugins(Vec<String>),
     Help,
     Version,
     Run(RunOpts),
@@ -67,6 +78,7 @@ struct RunOpts {
     wire: Option<String>,
     sandbox: bool,
     no_lsp: bool,
+    no_plugins: bool,
     code_mode: bool,
     slim: bool,
     prompt: Option<String>,
@@ -122,6 +134,7 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                     }
                     return Ok(Action::Mcp);
                 }
+                "plugins" | "mods" => return Ok(Action::Plugins(args.collect())),
                 "skills" => return Ok(Action::Skills(args.collect())),
                 "serve" => {
                     let mut addr = None;
@@ -190,6 +203,7 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                 }
                 opts.sandbox = true;
             }
+            "--no-plugins" if inline.is_none() => opts.no_plugins = true,
             "--no-lsp" => {
                 if inline.is_some() {
                     return Err("--no-lsp does not take a value".into());
@@ -244,7 +258,14 @@ fn set_raw_flag(cfg: &mut config::Config, key: &str, val: serde_json::Value) {
 }
 
 fn main() {
-    let action = match parse_args(std::env::args().skip(1)) {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("background" | "attach" | "__host")) {
+        return check(background::run(&args));
+    }
+    if args.first().is_some_and(|s| s == "race") {
+        return check(race::run(&args[1..]).map(|s| println!("{s}")));
+    }
+    let action = match parse_args(args.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("atom: {e}\n\n{HELP}");
@@ -257,6 +278,7 @@ fn main() {
         Action::Mcp => return list_mcp(),
         Action::Serve(addr) => return check(cluster::serve(addr)),
         Action::Pair(addr, code) => return check(cluster::pair(&addr, &code)),
+        Action::Plugins(a) => return check(plugins::cli(&a)),
         Action::Skills(a) => return check(skills::cli(&a)),
         Action::Help => return println!("{HELP}"),
         Action::Version => return println!("atom {}", env!("CARGO_PKG_VERSION")),
@@ -304,6 +326,7 @@ fn main() {
     if want_code && !tools::set_code_mode(true) {
         eprintln!("atom: warning: code mode needs python3 on PATH; continuing with the individual tools");
     }
+    plugins::start(opts.no_plugins);
     let res = match opts.prompt {
         Some(p) => agent::print_mode(cfg, p, opts.resume, opts.json),
         None => tui::run(cfg, opts.resume, opts.yolo, opts.pick),
@@ -412,6 +435,16 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Action, String> {
         parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn plugins_cli_and_session_opt_out() {
+        for alias in ["plugins", "mods"] {
+            assert_eq!(parse(&[alias, "enable", "hello"]).unwrap(), Action::Plugins(vec!["enable".into(), "hello".into()]));
+        }
+        let Action::Run(opts) = parse(&["--no-plugins", "-p", "hello"]).unwrap() else { panic!() };
+        assert!(opts.no_plugins);
+        assert!(parse(&["--no-plugins=true"]).is_err());
     }
 
     #[test]

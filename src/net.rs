@@ -12,15 +12,17 @@ const UA: &str = "Mozilla/5.0 (compatible; atom/0.1)";
 const MAX_BODY: u64 = 5 << 20;
 static FETCH_N: AtomicU64 = AtomicU64::new(0);
 
-fn http() -> &'static ureq::Agent {
-    static A: OnceLock<ureq::Agent> = OnceLock::new();
+fn http() -> &'static crate::http::Client {
+    static A: OnceLock<crate::http::Client> = OnceLock::new();
     A.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+        crate::http::Client::new(ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(30)))
             .user_agent(UA)
-            .redirects(5)
-            .build()
+            .max_redirects(5)
+            .build())
     })
 }
 
@@ -41,7 +43,7 @@ pub fn fetch(i: &Value, spill: &std::path::Path) -> Res<String> {
         None => req.call(),
     };
     let r = match resp {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Ok(r) | Err(crate::http::Error::Status(_, r)) => r,
         Err(e) => return Err(format!("{url}: {e}")),
     };
     let (status, at, ctype) = (r.status(), r.get_url().to_string(), r.content_type().to_ascii_lowercase());
@@ -184,7 +186,7 @@ fn brave(q: &str, n: usize, key: &str) -> Res<Vec<Hit>> {
 fn get_json(url: &str) -> Res<Value> {
     let r = match http().get(url).set("Accept", "application/json").call() {
         Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => {
+        Err(crate::http::Error::Status(code, r)) => {
             let body: String = r.into_string().unwrap_or_default().chars().take(300).collect();
             return Err(format!("HTTP {code}: {}", body.trim()));
         }
@@ -220,7 +222,7 @@ fn tavily(q: &str, n: usize, key: &str) -> Res<Vec<Hit>> {
         .send_string(&body.to_string());
     let r = match r {
         Ok(r) => r,
-        Err(ureq::Error::Status(code, r)) => {
+        Err(crate::http::Error::Status(code, r)) => {
             let body: String = r.into_string().unwrap_or_default().chars().take(300).collect();
             return Err(format!("tavily search: HTTP {code}: {}", body.trim()));
         }
@@ -369,7 +371,8 @@ fn encode_path(s: &str) -> String {
 fn duckduckgo(q: &str, n: usize) -> Res<Vec<Hit>> {
     let r = http()
         .post("https://html.duckduckgo.com/html/")
-        .send_form(&[("q", q)])
+        .set("content-type","application/x-www-form-urlencoded")
+        .send_string(&format!("q={}",encode(q)))
         .map_err(|e| format!("search: {e}"))?;
     let html = r.into_string().map_err(|e| format!("search: {e}"))?;
     let hits = ddg_results(&html, n);

@@ -1,0 +1,1 @@
+{"api":1,"name":"dusk","description":"Ink blue accents and a turn completion notification","version":"1.0.0","theme":{"accent":"#93aaff","cyan":"#91e6df","muted":"#a7abc4"},"hooks":{"turn_end":"Turn complete"}}

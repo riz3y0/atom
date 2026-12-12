@@ -368,7 +368,7 @@ enum Mode {
 
 pub struct Api {
     pub cfg: Config,
-    http: ureq::Agent,
+    http: crate::http::Client,
     token: Option<(String, u64)>,
     threads: bool,
     /// Response id to continue the thread from, and how many of our
@@ -389,6 +389,7 @@ pub struct Api {
     no_thinking_model: Option<String>,
     /// OpenAI-compatible server rejected `stream_options`.
     no_stream_options: bool,
+    no_parallel_model: Option<String>,
     /// Model name that rejected `reasoning_effort` / `reasoning`.
     no_reasoning_model: Option<String>,
     /// Model name that rejected `reasoning.summary` in Responses API.
@@ -418,6 +419,7 @@ impl Api {
             cache_key,
             no_thinking_model: None,
             no_stream_options: false,
+            no_parallel_model: None,
             no_reasoning_model: None,
             no_reasoning_summary_model: None,
             google_model_checked: false,
@@ -473,7 +475,7 @@ impl Api {
             _ => self.cfg.base_url.clone(),
         };
         match self.http.head(&url).timeout(Duration::from_secs(10)).call() {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => {
+            Ok(r) | Err(crate::http::Error::Status(_, r)) => {
                 let _ = r.into_string();
             }
             Err(_) => {}
@@ -503,13 +505,13 @@ impl Api {
                     read_usage(&v["usage"], &mut u);
                     return Ok(u);
                 }
-                Err(ureq::Error::Status(401, r)) if self.cfg.auth == Auth::Claude && attempt == 0 => {
+                Err(crate::http::Error::Status(401, r)) if self.cfg.auth == Auth::Claude && attempt == 0 => {
                     let _ = r.into_string();
                     invalidate_claude_token(self.token.as_ref().map(|(t, _)| t.as_str()));
                     self.token = None;
                     continue;
                 }
-                Err(ureq::Error::Status(code, r)) => {
+                Err(crate::http::Error::Status(code, r)) => {
                     let text = r.into_string().unwrap_or_default();
                     return Err(format!("HTTP {code}: {} ({})", api_error(&text), host(&url)));
                 }
@@ -549,13 +551,13 @@ impl Api {
                     v = serde_json::from_reader(r.into_reader()).map_err(|e| e.to_string())?;
                     break;
                 }
-                Err(ureq::Error::Status(401, r)) if self.cfg.auth == Auth::Claude && attempt == 0 => {
+                Err(crate::http::Error::Status(401, r)) if self.cfg.auth == Auth::Claude && attempt == 0 => {
                     let _ = r.into_string();
                     invalidate_claude_token(self.token.as_ref().map(|(t, _)| t.as_str()));
                     self.token = None;
                     continue;
                 }
-                Err(ureq::Error::Status(c, r)) => {
+                Err(crate::http::Error::Status(c, r)) => {
                     return Err(format!("HTTP {c}: {}", api_error(&r.into_string().unwrap_or_default())));
                 }
                 Err(e) => return Err(e.to_string()),
@@ -679,6 +681,19 @@ impl Api {
         self.stream(system, tools, msgs, Mode::Plain, cancel, on)
     }
 
+    // Some compatible endpoints reject the optional hint. Retry only on a
+    // request validation error naming this field, before any stream output.
+    fn disable_parallel_hint(&mut self, error: &str) -> bool {
+        if (error.starts_with("HTTP 400") || error.starts_with("HTTP 422"))
+            && error.to_ascii_lowercase().contains("parallel_tool_calls")
+            && self.no_parallel_model.as_deref() != Some(self.cfg.model.as_str())
+        {
+            self.no_parallel_model = Some(self.cfg.model.clone());
+            return true;
+        }
+        false
+    }
+
     fn send_openai_chat(
         &mut self,
         system: &str,
@@ -690,10 +705,14 @@ impl Api {
         let h = self.headers(false)?;
         let url = format!("{}/chat/completions", self.cfg.base_url);
         let mut last_err = String::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let body = self.openai_body(system, tools, msgs);
             match run_stream(&self.http, url.clone(), h.clone(), body, Protocol::OpenAiChat, cancel, on) {
                 Ok(r) => return Ok(r),
+                Err(e) if self.disable_parallel_hint(&e) => {
+                    last_err = e;
+                    continue;
+                }
                 Err(e) if e.starts_with("HTTP 400") => {
                     let low = e.to_ascii_lowercase();
                     if !self.no_stream_options && (low.contains("stream_options") || low.contains("include_usage")) {
@@ -739,7 +758,7 @@ impl Api {
             .map(|id| (id, self.resp_sent));
         self.resp_sent = 0;
         let mut last_err = String::new();
-        for _ in 0..6 {
+        for _ in 0..7 {
             let (prev_id, start) = match &prev {
                 Some((id, s)) => (Some(id.as_str()), *s),
                 None => (None, 0),
@@ -759,6 +778,10 @@ impl Api {
                     last_err = e;
                 }
                 Err(e) => {
+                    if self.disable_parallel_hint(&e) {
+                        last_err = e;
+                        continue;
+                    }
                     if prev.is_some() && is_prev_response_error(&e) {
                         prev = None;
                         last_err = e;
@@ -1140,6 +1163,9 @@ impl Api {
         }
         if !tools.is_empty() {
             b["tools"] = tools.into();
+            if self.no_parallel_model.as_deref() != Some(self.cfg.model.as_str()) {
+                b["parallel_tool_calls"] = true.into();
+            }
         }
         if self.cfg.max_tokens > 0 {
             let k = if uses_max_completion_tokens(&self.cfg.base_url, &self.cfg.model) {
@@ -1223,6 +1249,9 @@ impl Api {
         }
         if !tools.is_empty() {
             b["tools"] = tools.into();
+            if self.no_parallel_model.as_deref() != Some(self.cfg.model.as_str()) {
+                b["parallel_tool_calls"] = true.into();
+            }
         }
         if self.cfg.max_tokens > 0 && !chatgpt {
             b["max_output_tokens"] = self.cfg.max_tokens.into();
@@ -1259,14 +1288,16 @@ impl Api {
 
 /// One connection pool for every Api (main agent, subagents, discovery,
 /// login), so warm TLS connections get reused.
-pub fn shared_http() -> ureq::Agent {
-    static A: OnceLock<ureq::Agent> = OnceLock::new();
+pub fn shared_http() -> crate::http::Client {
+    static A: OnceLock<crate::http::Client> = OnceLock::new();
     A.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(30))
-            .timeout_read(Duration::from_secs(600))
+        crate::http::Client::new(ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(600)))
             .max_idle_connections_per_host(8)
-            .build()
+            .build())
     })
     .clone()
 }
@@ -1497,7 +1528,7 @@ enum Protocol {
 /// even while the server is silent; the abandoned stream just ends.
 /// Retries transient SSE failures if no text/tool output was emitted yet.
 fn run_stream(
-    http: &ureq::Agent,
+    http: &crate::http::Client,
     url: String,
     headers: Vec<(&'static str, String)>,
     body: String,
@@ -1566,18 +1597,12 @@ fn host(url: &str) -> &str {
 }
 
 /// Classify a transport error into `(retryable, fast_immediate_first_retry)`.
-fn classify_transport(t: &ureq::Transport) -> (bool, bool) {
+fn classify_transport(t: &ureq::Error) -> (bool, bool) {
     let msg = t.to_string().to_ascii_lowercase();
-    match t.kind() {
-        ureq::ErrorKind::InvalidUrl
-        | ureq::ErrorKind::UnknownScheme
-        | ureq::ErrorKind::TooManyRedirects
-        | ureq::ErrorKind::BadStatus
-        | ureq::ErrorKind::BadHeader
-        | ureq::ErrorKind::InvalidProxyUrl
-        | ureq::ErrorKind::InsecureRequestHttpsOnly
-        | ureq::ErrorKind::ProxyUnauthorized => (false, false),
-        ureq::ErrorKind::Dns => {
+    match t {
+        ureq::Error::Http(_) | ureq::Error::BadUri(_) | ureq::Error::TooManyRedirects
+        | ureq::Error::InvalidProxyUrl | ureq::Error::RequireHttpsOnly(_) | ureq::Error::RedirectFailed => (false,false),
+        ureq::Error::HostNotFound => {
             let temp = msg.contains("try again") || msg.contains("temporary");
             (temp, false)
         }
@@ -1613,13 +1638,13 @@ fn classify_transport(t: &ureq::Transport) -> (bool, bool) {
 }
 
 fn post(
-    http: &ureq::Agent,
+    http: &crate::http::Client,
     url: &str,
     headers: &[(&str, String)],
     body: &str,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Delta),
-) -> Res<ureq::Response> {
+) -> Res<crate::http::Response> {
     let mut cap_ms: u64 = 1_000;
     for attempt in 0.. {
         let mut req = http.post(url).set("content-type", "application/json");
@@ -1628,7 +1653,7 @@ fn post(
         }
         let (retry, fast_reset, msg, after_ms) = match req.send_string(body) {
             Ok(r) => return Ok(r),
-            Err(ureq::Error::Status(code, r)) => {
+            Err(crate::http::Error::Status(code, r)) => {
                 let after = parse_retry_after_ms(r.header("retry-after-ms"), r.header("retry-after"));
                 let text = r.into_string().unwrap_or_default();
                 (
@@ -1638,7 +1663,7 @@ fn post(
                     after,
                 )
             }
-            Err(ureq::Error::Transport(t)) => {
+            Err(crate::http::Error::Transport(t)) => {
                 let (retryable, stale) = classify_transport(&t);
                 (retryable, stale, t.to_string(), None)
             }
@@ -2015,6 +2040,8 @@ fn parse_input(s: &str) -> Value {
 
 fn parse_anthropic(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
     let (mut content, mut bufs): (Vec<Value>, Vec<String>) = (vec![], vec![]);
+    let mut finished = Vec::new();
+    let mut next_ready = 0;
     let (mut usage, mut stop, mut id, mut model, mut stopped) = (Usage::default(), String::new(), String::new(), String::new(), false);
     for line in r.lines() {
         if cancel.load(Relaxed) {
@@ -2042,6 +2069,7 @@ fn parse_anthropic(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
                 if content.len() <= i {
                     content.resize(i + 1, Value::Null);
                     bufs.resize(i + 1, String::new());
+                    finished.resize(i + 1, false);
                 }
                 content[i] = b;
                 bufs[i].clear();
@@ -2067,8 +2095,16 @@ fn parse_anthropic(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
             }
             "content_block_stop" if i < content.len() && !content[i].is_null() => {
                 if content[i]["type"] == "tool_use" {
-                    content[i]["input"] = parse_input(&bufs[i]);
-                    on(Delta::ToolReady(content[i].clone()));
+                    if !bufs[i].is_empty() || content[i]["input"].is_null() {
+                        content[i]["input"] = parse_input(&bufs[i]);
+                    }
+                }
+                finished[i] = true;
+                while finished.get(next_ready) == Some(&true) {
+                    if content[next_ready]["type"] == "tool_use" {
+                        on(Delta::ToolReady(content[next_ready].clone()));
+                    }
+                    next_ready += 1;
                 }
             }
             "message_delta" => {
@@ -2084,6 +2120,11 @@ fn parse_anthropic(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
     }
     if !stopped && stop.is_empty() {
         return Err("stream ended unexpectedly (truncated SSE)".into());
+    }
+    for (i,b) in content.iter_mut().enumerate() {
+        if b["type"] == "tool_use" && !finished[i] {
+            b["input"] = json!({"_invalid_json":"incomplete tool call"});
+        }
     }
     content.retain(|b| !b.is_null());
     Ok(Reply { id, model, content, stop, usage })
@@ -2504,8 +2545,10 @@ fn read_openai_usage(u: &Value, out: &mut Usage) {
 
 fn parse_openai(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
     let (mut text, mut reasoning) = (String::new(), String::new());
-    // (id, name, args, tool_ready_emitted)
-    let mut calls: Vec<(String, String, String, bool)> = vec![];
+    #[derive(Default)]
+    struct Call { id: String, name: String, args: String }
+    let mut calls: Vec<Call> = vec![];
+    let mut next_ready = 0;
     let (mut usage, mut finish, mut id, mut model, mut thinking, mut done) =
         (Usage::default(), String::new(), String::new(), String::new(), false, false);
     for line in r.lines() {
@@ -2551,38 +2594,46 @@ fn parse_openai(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
             reasoning.push_str(r);
             on(Delta::ThinkingText(r.into()));
         }
-        for tc in dl["tool_calls"].as_array().into_iter().flatten() {
+        let chunks = dl["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for (pos, tc) in chunks.iter().enumerate() {
+            let cid = tc["id"].as_str().filter(|s| !s.is_empty());
+            let name = tc["function"]["name"].as_str().filter(|s| !s.is_empty());
             let i = match tc["index"].as_u64() {
                 Some(idx) => idx as usize,
-                None if tc["id"].as_str().is_some_and(|s| !s.is_empty()) || calls.is_empty() => calls.len(),
-                None => calls.len() - 1,
+                None if cid.is_some() => calls.iter().position(|c| Some(c.id.as_str()) == cid).unwrap_or(calls.len()),
+                None if name.is_some() => calls.len(),
+                None if chunks.len() > 1 => pos,
+                None => calls.len().saturating_sub(1),
             };
-            if i >= 256 {
-                continue;
-            }
-            if calls.len() <= i {
-                // Calls stream one after another: hand over the previous call
-                // once its arguments parse cleanly so it can run early.
-                let prev_idx = calls.len().saturating_sub(1);
-                if let Some((cid, name, args, emitted)) = calls.last_mut() {
-                    if !*emitted && !name.is_empty() && (args.trim().is_empty() || serde_json::from_str::<Value>(args).is_ok()) {
-                        *emitted = true;
-                        let cid = if cid.is_empty() { format!("call_{prev_idx}") } else { cid.clone() };
-                        on(Delta::ToolReady(json!({"type": "tool_use", "id": cid, "name": name, "input": parse_input(args)})));
-                    }
+            if i >= 256 { return Err("invalid tool index (limit 256)".into()); }
+            if calls.len() <= i { calls.resize_with(i + 1, Call::default); }
+            let call = &mut calls[i];
+            if let Some(cid) = cid {
+                if !call.id.is_empty() && call.id != cid {
+                    return Err(format!("conflicting tool IDs at index {i}"));
                 }
-                calls.resize(i + 1, Default::default());
+                call.id = cid.into();
             }
-            if let Some(cid) = tc["id"].as_str().filter(|s| !s.is_empty()) {
-                calls[i].0 = cid.into();
-            }
-            if let Some(n) = tc["function"]["name"].as_str().filter(|n| !n.is_empty()) {
-                calls[i].1.push_str(n);
+            if let Some(n) = name.filter(|n| call.name != *n) {
+                call.name.push_str(n);
                 on(Delta::Tool(n.into()));
             }
-            if let Some(a) = tc["function"]["arguments"].as_str() {
-                calls[i].2.push_str(a);
+            let args = &tc["function"]["arguments"];
+            if let Some(fragment) = args.as_str() {
+                call.args.push_str(fragment);
+            } else if args.is_object() {
+                call.args = args.to_string();
             }
+        }
+        // Streams can interleave arguments. Offer only the complete ordered
+        // prefix, so a later read never overtakes an unfinished write.
+        while next_ready + 1 < calls.len() {
+            let call = &calls[next_ready];
+            if call.id.is_empty() || call.name.is_empty() { break; }
+            let Ok(input) = serde_json::from_str::<Value>(&call.args) else { break };
+            if !input.is_object() { break; }
+            on(Delta::ToolReady(json!({"type":"tool_use","id":call.id,"name":call.name,"input":input})));
+            next_ready += 1;
         }
         if let Some(f) = ch["finish_reason"].as_str() {
             finish = f.into();
@@ -2598,7 +2649,7 @@ fn parse_openai(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
     if !text.is_empty() {
         content.push(json!({"type": "text", "text": text}));
     }
-    for (i, (cid, name, args, _)) in calls.iter().enumerate().filter(|(_, c)| !c.1.is_empty()) {
+    for (i, Call { id: cid, name, args }) in calls.iter().enumerate().filter(|(_, c)| !c.name.is_empty()) {
         let cid = if cid.is_empty() { format!("call_{i}") } else { cid.clone() };
         content.push(json!({"type": "tool_use", "id": cid, "name": name, "input": parse_input(args)}));
     }
@@ -2783,7 +2834,12 @@ fn finalize_resp_item(
                     tool_announced = true;
                     on(Delta::Tool(name.clone()));
                 }
-                if !ready_emitted {
+                // Deferring to the scheduler is safer than starting a read
+                // before an earlier call has disclosed its file or action.
+                let pending_before = items[..idx].iter().any(|earlier| matches!(earlier,
+                    RespItem::Empty | RespItem::FunctionCall { ready_emitted: false, .. }
+                ));
+                if !ready_emitted && !pending_before {
                     ready_emitted = true;
                     let cid = if call_id.is_empty() { format!("call_{idx}") } else { call_id.clone() };
                     on(Delta::ToolReady(json!({"type": "tool_use", "id": cid, "name": name, "input": parse_input(&args)})));
@@ -3183,6 +3239,92 @@ data: {"type":"message_stop"}
         assert_eq!(r.content[0]["signature"], "sig");
         assert_eq!(r.content[2]["input"]["command"], "ls");
         assert_eq!((r.usage.input, r.usage.cache_read, r.usage.cache_write, r.usage.output), (5, 100, 7, 42));
+    }
+
+    #[test]
+    fn parallel_calls_on_anthropic_google_and_responses() {
+        let c = AtomicBool::new(false);
+        let anthropic = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"write","input":{"path":"x","content":"new"}}}
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"read","input":{"path":"x"}}}
+data: {"type":"content_block_stop","index":1}
+data: {"type":"content_block_stop","index":0}
+data: {"type":"message_stop"}
+"#;
+        let mut order = vec![];
+        let r = parse_anthropic(anthropic.as_bytes(), &c, &mut |d| {
+            if let Delta::ToolReady(b) = d {
+                order.push(b);
+            }
+        })
+        .unwrap();
+        assert_eq!(r.content.len(), 2);
+        assert_eq!(order, r.content);
+        assert_eq!(order[0]["input"]["content"], "new");
+
+        let google = r#"data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}}},{"functionCall":{"name":"read","args":{"path":"b"}}}]},"finishReason":"STOP"}]}}
+"#;
+        let (r, _, n) = collect(|on| parse_google(google.as_bytes(), &c, on));
+        assert_eq!(n, 2);
+        assert_ne!(r.content[0]["id"], r.content[1]["id"]);
+
+        let responses = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"first","name":"write"}}
+data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"second","name":"read","arguments":"{\"path\":\"x\"}"}}
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"first","name":"write","arguments":"{\"path\":\"x\",\"content\":\"new\"}"}}
+data: {"type":"response.completed","response":{"status":"completed","id":"resp"}}
+"#;
+        let mut ready = vec![];
+        let r = parse_responses(responses.as_bytes(), &c, &mut |d| {
+            if let Delta::ToolReady(b) = d {
+                ready.push(b);
+            }
+        })
+        .unwrap();
+        assert_eq!(r.content.len(), 2);
+        assert_eq!(ready[0]["id"], "first");
+        assert_eq!(r.content[1]["id"], "second");
+    }
+
+    #[test]
+    fn parallel_streams_do_not_start_incomplete_calls() {
+        let mut sse = String::new();
+        for chunks in [
+            json!([{"id":"a","index":0,"function":{"name":"read","arguments":""}},
+                   {"id":"b","index":1,"function":{"name":"grep","arguments":"{\"pattern\":"}}]),
+            json!([{"id":"b","function":{"arguments":"\"thing\"}"}}]),
+            json!([{"id":"a","function":{"arguments":"{\"path\":\"lib.rs\"}"}}]),
+            json!([{"id":"c","function":{"name":"read","arguments":{"path":"main.rs"}}}]),
+        ] {
+            sse += &format!("data: {}\n\n", json!({"choices":[{"delta":{"tool_calls":chunks}}]}));
+        }
+        sse += "data: [DONE]\n";
+        let mut early = vec![];
+        let r = parse_openai(sse.as_bytes(), &AtomicBool::new(false), &mut |d| {
+            if let Delta::ToolReady(b) = d {
+                early.push(b);
+            }
+        })
+        .unwrap();
+        assert_eq!(r.content.len(), 3);
+        assert_eq!(early, r.content[..2]);
+        assert_eq!(early[0]["input"]["path"], "lib.rs");
+        assert_eq!(early[1]["input"]["pattern"], "thing");
+        assert_eq!(r.content[2]["input"]["path"], "main.rs");
+    }
+
+    #[test]
+    fn parallel_hint_only_when_tools_are_enabled() {
+        let mut api = Api::new(test_cfg(Auth::OpenAI, "https://api.openai.com/v1", "m"));
+        for enabled in [true, false] {
+            let tools = if enabled { json!([{"name":"read","input_schema":{}}]) } else { json!([]) };
+            for body in [api.openai_body("sys", &tools, &[]), api.responses_body("sys", &tools, &[])] {
+                let b: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(b.get("parallel_tool_calls").and_then(Value::as_bool), enabled.then_some(true));
+            }
+        }
+        assert!(!api.disable_parallel_hint("HTTP 400: unrelated error"));
+        assert!(api.disable_parallel_hint("HTTP 400: unsupported parallel_tool_calls"));
+        let b: Value = serde_json::from_str(&api.responses_body("sys", &json!([{"name":"read"}]), &[])).unwrap();
+        assert!(b.get("parallel_tool_calls").is_none());
     }
 
     #[test]

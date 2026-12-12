@@ -1,0 +1,23 @@
+{
+  "api": 1,
+  "name": "changes",
+  "version": "1.0.0",
+  "description": "Review staged work before committing",
+  "commands": {
+    "review": {
+      "description": "Review only the staged diff and check whitespace",
+      "prompt": "Review only the staged Git changes. Run plugin__changes__summary, then inspect the staged diff. Prioritize correctness bugs and missing tests. Cite the affected files and lines. Leave the working tree unchanged."
+    },
+    "message": {
+      "description": "Draft a commit message from the Git index",
+      "prompt": "Inspect the staged Git diff and draft a concise commit message describing why the change matters. Do not commit or change files. Additional guidance: {{args}}"
+    }
+  },
+  "tools": {
+    "summary": {
+      "description": "Show staged Git file statistics and flag whitespace errors",
+      "command": "git --no-pager diff --cached --stat --no-ext-diff\ngit --no-pager diff --cached --check --no-ext-diff",
+      "timeout": 15
+    }
+  }
+}

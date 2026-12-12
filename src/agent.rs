@@ -145,7 +145,9 @@ pub enum Cmd {
     Resume(String),
     Wake,
     Fork,
+    Configure(String,String),
     Undo(Option<usize>),
+    Restore(usize, usize),
     Checkpoints,
     Export(Option<String>),
     SearchSessions(String),
@@ -157,7 +159,22 @@ pub enum Cmd {
     Memory,
 }
 
+/// Where a tool call stands before it runs, or why it never ran.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallState {
+    /// Known but not started; the text says what it waits for, if anything.
+    Queued(String),
+    Approval,
+    Denied,
+    /// Never started because an earlier call was denied.
+    Skipped,
+    /// Never started because the turn was interrupted.
+    Cancelled,
+}
+
 pub enum Ev {
+    Present(Presentation, mpsc::Sender<Res<()>>),
+    Inspect(String),
     TextStart,
     Text(String),
     Thinking,
@@ -165,7 +182,11 @@ pub enum Ev {
     Waiting,
     Status(String),
     ToolGen(String),
-    Tool { id: String, name: String, input: Value },
+    /// A call started. `round` names the model response it came from.
+    Tool { round: u64, id: String, name: String, input: Value },
+    /// A call that is not running: queued, awaiting approval, or never run.
+    /// `batch` is the provider ID of the `batch` call it was unpacked from.
+    Call { round: u64, id: String, name: String, input: Value, batch: Option<String>, state: CallState },
     ToolTail { id: String, text: String },
     ToolOut { id: String, ok: bool, out: String },
     Ask(AskReq, mpsc::Sender<char>),
@@ -180,9 +201,17 @@ pub enum Ev {
     Models(Vec<ModelInfo>),
     State(SessionState),
     Model(String),
-    Session { id: String, history: Vec<(&'static str, String)>, forked: bool },
+    Session { id: String, history: Vec<Past>, forked: bool },
     Steered(String),
     Done,
+}
+
+/// Part of a saved conversation, as the transcript shows it after a resume.
+pub enum Past {
+    Said(&'static str, String),
+    /// A call and its result (None if it never got one); calls of one
+    /// response share a round.
+    Call { round: u64, id: String, name: String, input: Value, result: Option<(bool, String)> },
 }
 
 pub struct SessionInfo {
@@ -392,6 +421,14 @@ pub struct Snapshot {
 
 const MAX_PARALLEL: usize = 8;
 
+/// Model responses get session-unique round IDs, so the UI can group the
+/// calls of one response even when a review critic runs between them.
+static NEXT_ROUND: AtomicU64 = AtomicU64::new(1);
+
+fn next_round() -> u64 {
+    NEXT_ROUND.fetch_add(1, Relaxed)
+}
+
 /// Runs the tool calls of one response: read calls overlap, writes on the same
 /// file and commands serialize cleanly. Pure read-only calls can start while
 /// the response still streams.
@@ -425,6 +462,79 @@ struct Exec {
     models: Vec<String>,
     /// When set, only tools in this allowlist may run (e.g. read-only `/review` critic).
     allowed_tools: Option<HashSet<String>>,
+    /// This response's round ID, the tool name of each started call (by
+    /// index, like `ids`), and the calls the UI has heard about.
+    round: u64,
+    names: Vec<String>,
+    shown: HashSet<String>,
+    /// A `batch` call streamed: hold back queued notes until it is unpacked,
+    /// so the UI lists calls in the model's order.
+    held: bool,
+    /// Approved calls not started yet, in the model's order, with what they touch.
+    waiting: Vec<(Value, Use)>,
+    /// The wait reason last shown for each waiting call.
+    told: HashMap<String, String>,
+    /// Read-only calls by tool and input (by index, like `ids`), and calls
+    /// that share an identical earlier call's result: (call, original).
+    sigs: Vec<Option<String>>,
+    twins: Vec<(usize, usize)>,
+}
+
+/// Cancel flags of running calls, by call ID, so one call can be stopped
+/// without interrupting the turn.
+static RUNNING: Mutex<Vec<(String, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// Ask one running call to stop. False if it isn't running.
+pub fn cancel_call(id: &str) -> bool {
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    running.iter().find(|(k, _)| k == id).map(|(_, f)| f.store(true, Relaxed)).is_some()
+}
+
+/// Run one call on its own thread, passing the turn's cancel on to it, and
+/// retry a read-only call that failed for a passing reason (at most twice).
+fn run_call(name: String, input: Value, ctx: Ctx, turn: Arc<AtomicBool>, mine: Arc<AtomicBool>, tail: Arc<dyn Fn(String) + Send + Sync>) -> (bool, String) {
+    let read_only = matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "fetch" | "search");
+    let stopped = || turn.load(Relaxed) || mine.load(Relaxed);
+    let mut errors: Vec<String> = vec![];
+    for attempt in 1..=3 {
+        let (tx, rx) = mpsc::channel();
+        let (n, i, c, m, t) = (name.clone(), input.clone(), ctx.clone(), mine.clone(), tail.clone());
+        thread::spawn(move || {
+            // A panic in a tool must still finish the call: otherwise the UI
+            // spins on it, and the agent waits for a result that never comes.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::run(&n, &i, &c, &m, &|s| t(s))))
+                .unwrap_or_else(|e| (false, format!("the {n} tool panicked: {}", panic_text(&e))));
+            let _ = tx.send(r);
+        });
+        let (ok, out) = loop {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(r) => break r,
+                Err(mpsc::RecvTimeoutError::Timeout) if turn.load(Relaxed) => mine.store(true, Relaxed),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break (false, format!("the {name} tool stopped without a result")),
+            }
+        };
+        if mine.load(Relaxed) && !turn.load(Relaxed) {
+            return (false, format!("cancelled by the user\n{out}").trim_end().to_string());
+        }
+        let failure = recovery::classify(&name, &out);
+        if ok || !read_only || attempt == 3 || stopped() || !failure.transient() {
+            if errors.is_empty() {
+                return (ok, out);
+            }
+            let note = format!("[atom: attempt {attempt}; earlier attempts failed: {}]", errors.join(" · "));
+            return (ok, format!("{out}\n{note}"));
+        }
+        let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed").chars().take(120).collect::<String>();
+        tail(format!("{first} · retrying ({attempt}/2)…"));
+        errors.push(first);
+        let wait = recovery::retry_after(&out).unwrap_or(Duration::from_millis(400 << attempt));
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !stopped() {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    unreachable!("the last attempt always returns")
 }
 
 struct BgAgent {
@@ -518,7 +628,14 @@ enum Use {
 
 fn use_of(cwd: &Path, c: &Value) -> Use {
     let name = c["name"].as_str().unwrap_or("");
-    let file = || tools::normalize_path(cwd, c["input"]["path"].as_str().unwrap_or(""));
+    let file = || {
+        let path = tools::normalize_path(cwd, c["input"]["path"].as_str().unwrap_or(""));
+        // Two spellings through directory symlinks must share one write queue.
+        path.canonicalize().or_else(|_| {
+            let parent = path.parent().unwrap_or(cwd).canonicalize()?;
+            Ok::<_, std::io::Error>(parent.join(path.file_name().unwrap_or_default()))
+        }).unwrap_or(path)
+    };
     match name {
         "read" => {
             if c["input"]["paths"].as_array().is_some_and(|a| !a.is_empty()) {
@@ -529,8 +646,8 @@ fn use_of(cwd: &Path, c: &Value) -> Use {
         }
         "grep" | "glob" | "symbol" => Use::ReadAll,
         "write" | "edit" => Use::Write(file()),
-        "bash" | "python" | "task" | "peer" | "ask" | "memory" => Use::Opaque,
-        n if n.starts_with("my_") => Use::Opaque,
+        "bash" | "elevate" | "python" | "task" | "peer" | "ask" | "memory" | "todo" => Use::Opaque,
+        n if n.starts_with("my_") || crate::plugins::is_tool(n) => Use::Opaque,
         n if crate::mcp::is_mcp(n) => Use::Opaque,
         _ => Use::Free,
     }
@@ -538,6 +655,8 @@ fn use_of(cwd: &Path, c: &Value) -> Use {
 
 fn clash(a: &Use, b: &Use) -> bool {
     match (a, b) {
+        // Memoized reads may return "unchanged" to the second caller.
+        (Use::Read(p), Use::Read(q)) => p == q,
         (Use::Write(p), Use::Read(q) | Use::Write(q)) | (Use::Read(q), Use::Write(p)) => p == q,
         (Use::Write(_), Use::ReadAll) | (Use::ReadAll, Use::Write(_)) => true,
         (Use::Write(_), Use::Opaque) | (Use::Opaque, Use::Write(_)) => true,
@@ -570,11 +689,76 @@ impl Exec {
             home: None,
             models: vec![],
             allowed_tools: None,
+            round: next_round(),
+            names: vec![],
+            shown: HashSet::new(),
+            held: false,
+            waiting: vec![],
+            told: HashMap::new(),
+            sigs: vec![],
+            twins: vec![],
         }
+    }
+
+    /// Tell the UI about a call that isn't running.
+    fn note(&mut self, c: &Value, state: CallState, emit: Emit) {
+        let id = c["id"].as_str().unwrap_or("").to_string();
+        self.shown.insert(id.clone());
+        let (name, input, batch) = (c["name"].as_str().unwrap_or("").into(), c["input"].clone(), c["_batch"].as_str().map(String::from));
+        emit(Ev::Call { round: self.round, id, name, input, batch, state });
+    }
+
+    /// What a call that uses `u` waits for, in plain words; None if it can
+    /// start. `ahead` are approved calls the model made earlier that haven't
+    /// started: a call never overtakes one that touches the same thing.
+    fn why(&self, u: &Use, ahead: &[(Value, Use)]) -> Option<String> {
+        let file = |p: &PathBuf| p.file_name().map_or_else(|| p.display().to_string(), |f| f.to_string_lossy().into_owned());
+        let running = self.uses.iter().find(|(_, r)| clash(u, r)).map(|(i, r)| (r, self.names[*i].as_str()));
+        let queued = || ahead.iter().find(|(_, r)| clash(u, r)).map(|(c, r)| (r, c["name"].as_str().unwrap_or("")));
+        let Some((r, name)) = running.or_else(queued) else {
+            return (self.pending >= MAX_PARALLEL).then(|| format!("waiting for a free slot ({MAX_PARALLEL} running)"));
+        };
+        Some(match (r, name) {
+            (Use::Write(p), _) => format!("waiting for the edit to {}", file(p)),
+            (Use::Read(p), _) => format!("waiting for the read of {}", file(p)),
+            (Use::ReadAll, _) => "waiting for the search to finish".into(),
+            (_, "bash" | "elevate") => "waiting for the command to finish".into(),
+            (_, "python") => "waiting for the script to finish".into(),
+            (_, "task" | "agent") => "waiting for the subagent to finish".into(),
+            (_, "ask") => "waiting for your answer".into(),
+            (_, n) => format!("waiting for {n} to finish"),
+        })
     }
 
     fn started(&self, id: &str) -> bool {
         self.ids.iter().any(|x| x == id)
+    }
+
+    /// Queue an approved call: it starts as soon as nothing it touches is busy.
+    fn queue(&mut self, c: &Value, emit: Emit) {
+        self.waiting.push((c.clone(), use_of(&self.ctx.cwd, c)));
+        self.drain(emit);
+    }
+
+    /// Start every waiting call that clashes with no running call and no
+    /// earlier waiting call, so one blocked call doesn't hold up the rest.
+    fn drain(&mut self, emit: Emit) {
+        let mut k = 0;
+        while k < self.waiting.len() && !self.cancel.load(Relaxed) {
+            let why = self.why(&self.waiting[k].1, &self.waiting[..k]);
+            let Some(why) = why else {
+                let (c, _) = self.waiting.remove(k);
+                self.spawn(&c, emit);
+                continue;
+            };
+            let c = self.waiting[k].0.clone();
+            let id = c["id"].as_str().unwrap_or("").to_string();
+            if self.told.get(&id) != Some(&why) {
+                self.told.insert(id, why.clone());
+                self.note(&c, CallState::Queued(why), emit);
+            }
+            k += 1;
+        }
     }
 
     fn spawn(&mut self, b: &Value, emit: Emit) {
@@ -585,11 +769,24 @@ impl Exec {
             self.finish(b, false, format!("invalid JSON arguments: {bad}"), emit);
             return;
         }
-        emit(Ev::Tool { id: id.clone(), name: name.clone(), input: input.clone() });
+        emit(Ev::Tool { round: self.round, id: id.clone(), name: name.clone(), input: input.clone() });
         let i = self.ids.len();
-        self.ids.push(id);
+        // Reads aren't shared: the read memo already answers a repeat with a short note.
+        let sig = matches!(name.as_str(), "grep" | "glob" | "symbol" | "fetch" | "search").then(|| format!("{name}{input}"));
+        let twin = sig.as_ref().and_then(|s| self.sigs.iter().position(|t| t.as_ref() == Some(s)));
+        self.ids.push(id.clone());
+        self.names.push(name.clone());
+        self.sigs.push(sig);
         self.results.push(None);
         self.pending += 1;
+        // The same search twice in one response runs once; both get its result.
+        if let Some(j) = twin {
+            match self.results[j].clone() {
+                Some((ok, out)) => drop(self.tx.send(Job::Done(i, ok, out))),
+                None => self.twins.push((i, j)),
+            }
+            return;
+        }
         self.uses.push((i, use_of(&self.ctx.cwd, b)));
         let (tx, mut ctx, cancel, auto) = (self.tx.clone(), self.ctx.clone(), self.cancel.clone(), self.auto.clone());
         if name == "python" {
@@ -646,6 +843,11 @@ impl Exec {
                 None => cfg,
             }
         });
+        // Only plain tool calls honor their own cancel flag; subagents stop with the turn.
+        let mine = Arc::new(AtomicBool::new(false));
+        if sub.is_none() {
+            RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push((id, mine.clone()));
+        }
         thread::spawn(move || {
             let t = tx.clone();
             let tail = move |s| {
@@ -675,11 +877,9 @@ impl Exec {
                     (true, format!("[subagent {bg_id} started in the background; its report is push-notified automatically when it finishes — continue with other work or end your turn, do NOT poll]"))
                 }
                 None if name == "task" => (false, "Subagents can't start subagents; do the task yourself.".into()),
-                // A panic in a tool must still finish the call: otherwise the UI
-                // spins on it, and the agent waits for a result that never comes.
-                None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools::run(&name, &input, &ctx, &cancel, &tail)))
-                    .unwrap_or_else(|e| (false, format!("the {name} tool panicked: {}", panic_text(&e)))),
+                None => run_call(name, input, ctx, cancel, mine.clone(), Arc::new(tail)),
             };
+            RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, f)| !Arc::ptr_eq(f, &mine));
             let _ = tx.send(Job::Done(i, ok, out));
         });
     }
@@ -688,14 +888,22 @@ impl Exec {
     /// and does not conflict with running or deferred calls. Never speculatively run
     /// mutating tools during streaming, even in auto-accept mode.
     fn offer(&mut self, b: &Value, emit: Emit) {
+        if b["id"].as_str().is_none_or(|id| id.is_empty() || self.started(id)) { return; }
         let name = b["name"].as_str().unwrap_or("");
         let u = use_of(&self.ctx.cwd, b);
         if self.allowed_tools.as_ref().is_some_and(|set| !set.contains(name)) {
+            if !self.held {
+                self.note(b, CallState::Queued(String::new()), emit);
+            }
             self.deferred.push(u);
             return;
         }
         if tools::barrier(name) || name == "ask" {
             self.deferred_barrier = true;
+            self.held |= name == "batch";
+            if !self.held {
+                self.note(b, CallState::Queued(String::new()), emit);
+            }
             self.deferred.push(u);
             return;
         }
@@ -706,6 +914,9 @@ impl Exec {
         if read_only && clear && b["input"].get("_invalid_json").is_none() {
             self.spawn(b, emit);
         } else {
+            if !self.held {
+                self.note(b, CallState::Queued(String::new()), emit);
+            }
             self.deferred.push(u);
         }
     }
@@ -720,7 +931,14 @@ impl Exec {
             } else {
                 None
             };
-            let Some(j) = j else { return };
+            let Some(j) = j else {
+                // Nothing running: start what waits, unless the turn was interrupted.
+                if wait && !self.waiting.is_empty() && !self.cancel.load(Relaxed) {
+                    self.drain(emit);
+                    continue;
+                }
+                return;
+            };
             self.take(j, emit);
         }
     }
@@ -737,7 +955,13 @@ impl Exec {
                 self.uses.retain(|(n, _)| *n != i);
                 let shown = crate::media::describe(&out).unwrap_or_else(|| for_user(&out));
                 emit(Ev::ToolOut { id: self.ids[i].clone(), ok, out: shown });
+                for (k, _) in self.twins.iter().filter(|(_, j)| *j == i) {
+                    let same = if out.len() > 2000 { format!("(same result as the identical call {})", self.ids[i]) } else { out.clone() };
+                    let _ = self.tx.send(Job::Done(*k, ok, same));
+                }
+                self.twins.retain(|(_, j)| *j != i);
                 self.results[i] = Some((ok, out));
+                self.drain(emit);
             }
         }
     }
@@ -746,21 +970,15 @@ impl Exec {
         self.uses.iter().any(|(_, r)| clash(u, r))
     }
 
-    /// Wait only for the running calls that `c` conflicts with, and enforce MAX_PARALLEL.
-    fn settle(&mut self, c: &Value, emit: Emit) {
-        let u = use_of(&self.ctx.cwd, c);
-        while self.busy(&u) || self.pending >= MAX_PARALLEL {
-            let Ok(j) = self.rx.recv() else { return };
-            self.take(j, emit);
-        }
-    }
-
     /// A call handled on the agent's own thread (settings / invalid JSON): record its result.
     fn finish(&mut self, b: &Value, ok: bool, out: String, emit: Emit) {
         let id = b["id"].as_str().unwrap_or("").to_string();
-        emit(Ev::Tool { id: id.clone(), name: b["name"].as_str().unwrap_or("").into(), input: b["input"].clone() });
+        let name = b["name"].as_str().unwrap_or("").to_string();
+        emit(Ev::Tool { round: self.round, id: id.clone(), name: name.clone(), input: b["input"].clone() });
         emit(Ev::ToolOut { id: id.clone(), ok, out: out.clone() });
         self.ids.push(id);
+        self.names.push(name);
+        self.sigs.push(None);
         self.results.push(Some((ok, out)));
     }
 
@@ -947,7 +1165,16 @@ impl VerifiedLedger {
     }
 }
 
+pub(crate) mod batch;
+mod intelligence;
+mod recovery;
+mod inspector;
+mod present;
+pub use present::Presentation;
 pub struct Agent {
+    pub interactive: bool,
+    router: intelligence::Router,
+    pins: Vec<String>,
     pub api: Api,
     pub cancel: Arc<AtomicBool>,
     pub auto: Arc<AtomicBool>,
@@ -1065,7 +1292,10 @@ impl Agent {
             log: None,
             tctx: Ctx::new(cwd),
             stats,
-            ping_off: false,
+            ping_off:false,
+            interactive: false,
+            router: Default::default(),
+            pins: vec![],
             models: vec![],
             learned_window: None,
             window_cache: Mutex::new(None),
@@ -1187,7 +1417,10 @@ impl Agent {
             log: None,
             tctx,
             stats,
-            ping_off: true,
+            ping_off:true,
+            interactive: false,
+            router: Default::default(),
+            pins: vec![],
             models: vec![],
             learned_window: None,
             window_cache: Mutex::new(None),
@@ -1440,18 +1673,29 @@ impl Agent {
     }
 
     /// Earlier conversation for display after a resume: (role, text).
-    pub fn history(&self) -> Vec<(&'static str, String)> {
+    /// The conversation for the transcript. Call results come from the saved
+    /// messages themselves (clipped), so nothing is stored twice.
+    pub fn history(&self) -> Vec<Past> {
+        let results: HashMap<&str, (bool, String)> = self
+            .msgs
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| b["type"] == "tool_result")
+            .filter_map(|b| Some((b["tool_use_id"].as_str()?, (b["is_error"] != true, clip(&for_user(&crate::api::result_text(&b["content"])), 4000)))))
+            .collect();
         let mut v = vec![];
         for m in &self.msgs {
             let user = m["role"] == "user";
+            let round = next_round();
             for b in m["content"].as_array().into_iter().flatten() {
                 match b["type"].as_str().unwrap_or("") {
                     // atom's own notes to the model aren't part of the conversation shown.
                     "text" if user && atom_note(b["text"].as_str().unwrap_or("")) => {}
-                    "text" => v.push((if user { "user" } else { "assistant" }, b["text"].as_str().unwrap_or("").to_string())),
+                    "text" => v.push(Past::Said(if user { "user" } else { "assistant" }, b["text"].as_str().unwrap_or("").to_string())),
                     "tool_use" => {
-                        let n = b["name"].as_str().unwrap_or("");
-                        v.push(("tool", format!("{n}({})", tools::summary(n, &b["input"]))));
+                        let id = b["id"].as_str().unwrap_or("");
+                        let (name, input) = (b["name"].as_str().unwrap_or("").to_string(), b["input"].clone());
+                        v.push(Past::Call { round, id: id.into(), name, input, result: results.get(id).cloned() });
                     }
                     _ => {}
                 }
@@ -1477,6 +1721,8 @@ impl Agent {
 
     fn fresh(&mut self) -> Res<()> {
         self.dir = self.unique_session_dir();
+        self.pins.clear();
+        self.router=Default::default();
         fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         config::write_atomic(&self.dir.join("cwd"), self.tctx.cwd.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         self.system = build_system(&self.tctx.cwd, &scratch_dir(&self.dir));
@@ -1644,6 +1890,8 @@ impl Agent {
 
         // Reuse the original system prompt: changing it would invalidate
         // the cache and every replayed thinking block.
+        self.router=Default::default();
+        self.pins=serde_json::from_value(v["pins"].clone()).unwrap_or_default();
         self.system = v["system"].as_str().unwrap_or_default().to_string();
         self.summary = v["summary"].as_str().map(String::from);
         self.origin = Some(v["origin"].take()).filter(|o| o.is_object());
@@ -1792,6 +2040,7 @@ impl Agent {
             }
         }
         let head = json!({
+            "pins":self.pins,
             "system": self.system,
             "summary": self.summary,
             "ctx": self.stats.ctx,
@@ -1891,6 +2140,7 @@ impl Agent {
     }
 
     pub fn turn(&mut self, prompt: String, emit: Emit) {
+        if !self.sub {self.route_turn(&prompt,emit)}
         self.cancel.store(false, Relaxed);
         if !self.sub && self.stats.ctx > self.effective_compact_at() {
             self.prune_before_compact(emit);
@@ -2123,9 +2373,10 @@ impl Agent {
             emit(Ev::Status("waiting for MCP servers…".into()));
         }
         let generation = crate::mcp::wait(if first { Duration::from_secs(15) } else { Duration::ZERO });
-        // The project's custom tools and paired peers are part of the list too.
+        let plugins = crate::plugins::session();
         let generation = generation
             .wrapping_mul(1_000_003)
+            .wrapping_add(plugins.generation.wrapping_mul(1_000_000_007))
             .wrapping_add(tools::custom_generation(&self.tctx.cwd))
             .wrapping_add(crate::cluster::reachable().len() as u64 * 7919)
             .wrapping_add(crate::skills::generation(&self.tctx.cwd) * 104_729);
@@ -2137,8 +2388,10 @@ impl Agent {
         let (defs, note) = crate::mcp::defs(eager);
         let mut t = tools::defs(eager, !self.sub);
         let arr = t.as_array_mut().unwrap();
+        if self.interactive && !self.sub { arr.push(present::definition(eager)); }
         arr.extend(defs);
-        for mut d in tools::custom_defs(&self.tctx.cwd) {
+        // Keep plugin calls direct, including in code mode, for individual previews.
+        for mut d in tools::custom_defs(&self.tctx.cwd).into_iter().chain(plugins.defs()) {
             if eager {
                 d["eager_input_streaming"] = true.into();
             }
@@ -2422,6 +2675,7 @@ impl Agent {
     }
 
     pub fn set_config(&mut self, mut c: Config, emit: Emit) {
+        self.router=Default::default();
         self.pending_model = None;
         self.adaptive_saved = None;
         if self.cli_no_lsp {
@@ -2470,7 +2724,7 @@ impl Agent {
         }
         let id = format!("shell-{}", now_ms());
         let input = json!({"command": cmd});
-        emit(Ev::Tool { id: id.clone(), name: "bash".into(), input: input.clone() });
+        emit(Ev::Tool { round: next_round(), id: id.clone(), name: "bash".into(), input: input.clone() });
         let emit_cell = std::cell::RefCell::new(emit);
         let tail_id = id.clone();
         let tail = |s: String| {
@@ -2480,6 +2734,7 @@ impl Agent {
         let emit = emit_cell.into_inner();
         emit(Ev::ToolOut { id, ok, out: out.clone() });
         if let Some(Effect::Check { command, ok, summary }) = Effect::capture("bash", &input, ok, &out) {
+            if !self.sub {tools::learn_check(&self.tctx.cwd,&command,ok)}
             self.ledger.record_summary(command, ok, summary);
             if !self.sub {
                 emit(Ev::Verified(self.evidence()));
@@ -2491,6 +2746,20 @@ impl Agent {
     }
 
     /// Revert file edits from the last checkpoint (or back through checkpoint `id`).
+    pub fn restore_file(&mut self, id: usize, index: usize, emit: Emit) {
+        match self.tctx.restore_file(id, index, self.msgs.len()) {
+            Ok(path) => {
+                self.ledger.mark_stale();
+                self.push("user", vec![text(format!("[atom: user restored {path} from #{id}. Re-read before editing.]"))]);
+                self.save_or_emit(emit);
+                emit(Ev::Verified(self.evidence()));
+                emit(Ev::Info(format!("restored {path} · /undo to reverse")));
+            }
+            Err(e) => emit(Ev::Error(e)),
+        }
+        emit(Ev::Checkpoints(self.checkpoints()));
+    }
+
     pub fn undo(&mut self, id: Option<usize>, emit: Emit) {
         let res = match id {
             None => self.tctx.undo_last().map(|(label, msg_idx, files)| (format!("checkpoint ({label})"), msg_idx, files)),
@@ -2799,7 +3068,7 @@ impl Agent {
     }
 
     pub fn memory_summary(&self, emit: Emit) {
-        let s = tools::memory_list_text(&self.tctx.cwd);
+        let s = tools::memory_list_text(&self.tctx.cwd)+&tools::patterns(&self.tctx.cwd);
         if s.trim().is_empty() {
             emit(Ev::Info("no saved project memories".into()));
         } else {
@@ -3045,6 +3314,7 @@ impl Agent {
             | Ev::Status(_)
             | Ev::ToolGen(_)
             | Ev::Tool { .. }
+            | Ev::Call { .. }
             | Ev::ToolTail { .. }
             | Ev::ToolOut { .. }
             | Ev::Info(_)
@@ -3080,6 +3350,14 @@ impl Agent {
     // Only replace our own stock preamble. Preserve project instructions,
     // environment, memories, skills and any delegation constraints verbatim.
     fn request_system(&self) -> String {
+        let mut system = self.base_system();
+        if !self.pins.is_empty() {
+            system += &format!("\n\n# Pinned by the user for this session\n{}", self.pins.join("\n"))
+        }
+        system
+    }
+
+    fn base_system(&self) -> String {
         if self.learned_window.is_some_and(|w| w <= 12_000) {
             for routing in [ROUTING_TOOLS, ROUTING_CODE] {
                 if let Some(rest) = self.system.strip_prefix(&SYSTEM.replace(ROUTING_SLOT, routing)) {
@@ -3347,6 +3625,7 @@ impl Agent {
             }
         };
         on(Delta::Retry(String::new()));
+        let started=Instant::now();
         let r = if lean_summary {
             self.api.reset_thread();
             self.api.send(
@@ -3357,6 +3636,7 @@ impl Agent {
             let system = self.request_system();
             self.api.send(&system, &self.tools, &mut self.msgs, &cancel, &mut on)?
         };
+        if !lean_summary {self.router.observe(self.shown_model(),started.elapsed())}
         let u = r.usage;
         self.record_usage(&u, emit);
         Ok(r)
@@ -3478,7 +3758,14 @@ impl Agent {
                 ex.pump(emit, true);
                 return emit(Ev::Error("the model declined this request (refusal)".into()));
             }
-            let calls: Vec<Value> = r.content.iter().filter(|b| b["type"] == "tool_use").cloned().collect();
+            let original: Vec<_> = r.content.iter().filter(|b| b["type"] == "tool_use").cloned().collect();
+            let mut ids = HashSet::new();
+            if original.iter().any(|c| c["id"].as_str().is_none_or(|id| id.is_empty() || !ids.insert(id))) {
+                ex.pump(emit, true);
+                self.api.reset_thread();
+                return emit(Ev::Error("Provider returned missing or duplicate tool IDs. Stopped before applying changes.".into()));
+            }
+            let (calls, groups) = batch::expand(original, &self.tools);
             let reply_text: String = r.content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
             let replied = !r.content.is_empty();
             if !replied && r.stop != "max_tokens" && r.stop != "pause_turn" {
@@ -3505,7 +3792,7 @@ impl Agent {
             }
             match r.stop.as_str() {
                 "max_tokens" if calls.is_empty() => return emit(Ev::Info("stopped: hit max_tokens".into())),
-                "pause_turn" => continue,
+                "pause_turn" if calls.is_empty() => continue,
                 _ if calls.is_empty() => {
                     if let Some(b) = self.steered(emit) {
                         self.push("user", b);
@@ -3616,7 +3903,19 @@ impl Agent {
                 consec_polls = 0;
             }
             let (mut halt, mut denied) = (false, vec![]);
+            if calls.len() > 1 {
+                emit(Ev::Status(format!("{} tools in one request", calls.len())));
+            }
+            // Calls the UI hasn't seen yet (unpacked from a batch, or streamed
+            // without an early notice) are listed now, in the model's order.
             for c in &calls {
+                let id = c["id"].as_str().unwrap_or("");
+                if !ex.started(id) && !ex.shown.contains(id) {
+                    ex.note(c, CallState::Queued(String::new()), emit);
+                }
+            }
+            for c in &calls {
+                if halt || self.cancel.load(Relaxed) { break; }
                 let (id, name) = (c["id"].as_str().unwrap_or(""), c["name"].as_str().unwrap_or(""));
                 if ex.started(id) {
                     continue;
@@ -3628,6 +3927,10 @@ impl Agent {
                 }
                 if ex.allowed_tools.as_ref().is_some_and(|set| !set.contains(name)) {
                     ex.finish(c, false, format!("tool `{name}` is disabled in read-only mode"), emit);
+                    continue;
+                }
+                if let Some(reason) = c["_batch_error"].as_str() {
+                    ex.finish(c, false, format!("{reason}. No calls in this batch ran."), emit);
                     continue;
                 }
                 if consec_polls >= 3 && is_poll_call(c) {
@@ -3662,6 +3965,7 @@ impl Agent {
                     continue;
                 }
                 if tools::needs_ok(name, &c["input"]) && !self.auto.load(Relaxed) {
+                    ex.note(c, CallState::Approval, emit);
                     let (tx, rx) = mpsc::channel();
                     let req = AskReq {
                         summary: format!("{name}: {}", tools::summary(name, &c["input"])),
@@ -3680,24 +3984,30 @@ impl Agent {
                         'y' => {}
                         'a' => self.auto.store(true, Relaxed),
                         _ => {
-                            emit(Ev::Tool { id: id.into(), name: name.into(), input: c["input"].clone() });
-                            emit(Ev::ToolOut { id: id.into(), ok: false, out: "denied".into() });
+                            ex.note(c, CallState::Denied, emit);
                             denied.push(id.to_string());
                             halt = true;
                             continue;
                         }
                     }
                 }
-                let barrier = tools::barrier(name) || name == "ask";
-                if barrier {
-                    ex.pump(emit, true);
-                } else {
-                    ex.settle(c, emit);
+                // A barrier waits for everything before it and holds what follows;
+                // any other call starts as soon as what it touches is free.
+                if !(tools::barrier(name) || name == "ask") {
+                    ex.queue(c, emit);
+                    continue;
+                }
+                if ex.pending > 0 || !ex.waiting.is_empty() {
+                    ex.note(c, CallState::Queued("waiting for running calls to finish".into()), emit);
+                }
+                ex.pump(emit, true);
+                if name == "present" {
+                    let result = self.present(&c["input"], emit);
+                    ex.finish(c, result.is_ok(), result.unwrap_or_else(|e| e), emit);
+                    continue;
                 }
                 ex.spawn(c, emit);
-                if barrier {
-                    ex.pump(emit, true);
-                }
+                ex.pump(emit, true);
             }
             ex.pump(emit, true);
             let mut checkpoint_updated = false;
@@ -3727,6 +4037,9 @@ impl Agent {
                     match event {
                         Effect::Todos => todo_updated = true,
                         Effect::Check { command, ok, summary } => {
+                            self.tctx.checkpoint_check(&command,ok);
+                            if !self.sub {tools::learn_check(&self.tctx.cwd,&command,ok)}
+                            checkpoint_updated=true;
                             edited_since_last_check = false;
                             edited_code_files.clear();
                             last_check_failed = !ok;
@@ -3770,10 +4083,14 @@ impl Agent {
                 let res = match result {
                     Some((false, mut out)) => {
                         consecutive_failures += 1;
-                        let n = fails.entry(format!("{}{}", c["name"], c["input"])).or_default();
+                        let failure = recovery::classify(name, &out);
+                        if let Some(next) = failure.advice(name) {
+                            out += &format!("\n[atom: {}: {next}]", failure.label());
+                        }
+                        let n = fails.entry(recovery::signature(name, &c["input"], failure)).or_default();
                         *n += 1;
                         if *n >= 3 {
-                            out += "\n[atom: this exact call has now failed 3 times. Change approach instead of retrying; if you're blocked, say so.]";
+                            out += &format!("\n[atom: this call has now failed {n} times the same way ({}). Stop repeating it: change approach, or tell the user what blocks you.]", failure.label());
                         }
                         if consecutive_failures >= 4 && consecutive_failures % 4 == 0 {
                             out += "\n[atom: 4 consecutive tool calls have failed. Step back — inspect the actual error and surrounding code instead of patching blindly.]";
@@ -3789,18 +4106,25 @@ impl Agent {
                         }
                         tool_result(id, out, false)
                     }
-                    None if self.sub && denied.iter().any(|d| d == id) => tool_result(
-                        id,
-                        "Not permitted: subagents can only read, search and use job unless the user turns on auto-accept.".into(),
-                        true,
-                    ),
+                    None if self.sub && denied.iter().any(|d| d == id) => {
+                        ex.note(c, CallState::Denied, emit);
+                        tool_result(
+                            id,
+                            "Not permitted: subagents can only read, search and use job unless the user turns on auto-accept.".into(),
+                            true,
+                        )
+                    }
                     None if denied.iter().any(|d| d == id) => {
                         tool_result(id, "The user denied this tool call. Stop and wait for their instructions.".into(), true)
                     }
-                    None => tool_result(id, "not run: the user interrupted the turn".into(), true),
+                    None => {
+                        ex.note(c, if self.cancel.load(Relaxed) { CallState::Cancelled } else { CallState::Skipped }, emit);
+                        tool_result(id, "not run: the user interrupted the turn".into(), true)
+                    }
                 };
                 results.push(res);
             }
+            batch::collect(groups, &calls, &mut results);
             for note in osc_notes {
                 results.push(text(note));
             }
@@ -5752,11 +6076,11 @@ const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these
 - Edit/create/patch -> `edit` (use `edits: [...]` for multiple edits), `write`, `patch` (NEVER `sed -i`, `perl -i`, `cat <<EOF >`, `echo >` - shell writes bypass checkpoints and LSP diagnostics!)
 - Move/copy/delete/mkdir -> `files` (NEVER `mv`/`cp`/`rm`/`mkdir` in `bash`)
 - Definitions, callers/references, types, compiler diagnostics, repo structure -> `symbol` (faster and 50x cheaper than `grep`+`read`!)
-- Calculations, JSON/CSV/data scripts -> `python` (persistent notebook; NEVER `bash` `python3 -c`). One python call can also chain several tools through `atom.read(...)`, `atom.grep(...)`, `atom.parallel({...})` when you only want the summary back
+- Calculations, JSON/CSV/data scripts -> `python` (persistent notebook; NEVER `bash` `python3 -c`).
 - Project invariants and build quirks -> `memory` (persists across sessions)
 - Work that needs root -> `elevate` (asks for the password once per session, then runs as root with no prompts; NEVER `sudo` for system work inside `bash`)
 - `bash` is ONLY for: builds, tests, linters, git, package managers, and running executables. It has no terminal and no stdin (anything that reads input sees end of input); use the `ask` tool to ask the user something.
-- Every response you send resends the whole conversation, so the number of responses is the cost. Make independent calls together in one response: they run in parallel. Read every file you need, run every independent search, and edit different files at once. When the next step depends on the last one (search -> read the hits -> edit -> test), chain them in one `python` call with `atom.*` and print only what you need.
+- Use one response for all independent native calls. For example, emit a read of the manifest, a grep for the relevant symbol and a glob for tests together. Up to eight run concurrently. If limited to one call per response, use the native batch tool. Use a later response for calls needing earlier results. Do not wrap tool calls in Python or shell scripts.
 - Routing is a strict rule, not advice: don't reimplement these tools in bash. Reach for the dedicated tool even when bash would work - it is cheaper, checkpointed, and leaves diagnostics.";
 
 /// Tool routing when code mode is on: everything goes through `python`.
@@ -5840,6 +6164,7 @@ fn build_system(cwd: &Path, scratch: &Path) -> String {
         s += &format!("\n\n# Repository map & build commands\n{map}");
     }
     // 2. Learned project memories from earlier sessions.
+    s += &tools::patterns(cwd);
     let mem = tools::memory_context(cwd, 1800);
     if !mem.is_empty() {
         s += &format!("\n\n# Project memory (learned in earlier sessions)\n{mem}");
@@ -6097,6 +6422,23 @@ mod tests {
         ctx.spill = d;
         ctx.set_lsp(false);
         Agent::ephemeral(cfg, ctx, Arc::new(AtomicBool::new(true)), Arc::default(), None)
+    }
+
+    #[test]
+    fn inspector_pins_and_preserves_tool_pairs() {
+        let (cfg, _) = mock(|_, _| unreachable!());
+        let mut a = agent(cfg, "inspector");
+        a.inspect("pin", "keep this", &mut |_| {});
+        assert!(a.request_system().contains("keep this"));
+        a.msgs = vec![
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"huge"},{"type":"text","text":"stay"}]}),
+        ];
+        a.inspect("drop", "1", &mut |_| {});
+        assert_eq!(a.msgs[0]["content"][0]["tool_use_id"], "a");
+        assert_eq!(a.msgs[0]["content"][1]["text"], "stay");
+        assert!(!a.msgs[0].to_string().contains("huge"));
+        a.inspect("unpin", "1", &mut |_| {});
+        assert!(!a.request_system().contains("keep this"));
     }
 
     #[test]
@@ -6399,6 +6741,36 @@ mod tests {
     }
 
     #[test]
+    fn interactive_presentation_reports_only_success() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg,bodies) = mock(|n,_| match n {
+            1 => (200,sse(json!({"tool_calls":[{"index":0,"id":"view","type":"function",
+                "function":{"name":"present","arguments":"{\"view\":\"preview\",\"target\":\"demo.md\"}"}}]}),"tool_calls")),
+            _ => (200,sse(json!({"content":"done"}),"stop")),
+        });
+        let mut a = parent(cfg,"presentation");
+        let p = a.tctx.cwd.join("demo.md");
+        fs::write(&p,"private preview content").unwrap();
+        assert!(a.present(&json!({"view":"status"}),&mut |_|panic!()).is_err());
+        a.interactive = true;
+        assert!(a.present(&json!({"view":"preview","target":std::env::current_exe().unwrap()}),&mut |_|panic!()).is_err());
+        assert!(a.present(&json!({"view":"undo"}),&mut |_|panic!()).is_err());
+        assert!(tools::needs_ok("present",&json!({"view":"preview","target":"https://example.com"})));
+        assert!(tools::barrier("present"));
+        let mut shown=false;
+        a.run(&mut |ev| if let Ev::Present(Presentation::Preview(path),reply)=ev {
+            assert_eq!(PathBuf::from(path),p.canonicalize().unwrap());
+            shown=true;
+            reply.send(Ok(())).unwrap();
+        });
+        assert!(shown);
+        let b=bodies.lock().unwrap();
+        assert!(b[0]["tools"].as_array().unwrap().iter().any(|d| d["function"]["name"]=="present"));
+        let result=b[1]["messages"].as_array().unwrap().last().unwrap().to_string();
+        assert!(result.contains("View opened") && !result.contains("private preview content"));
+    }
+
+    #[test]
     fn task_report_returns_to_the_parent_over_openai() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (cfg, bodies) = mock(|n, _| match n {
@@ -6441,6 +6813,156 @@ mod tests {
         let last = f[p.len() - 1].to_string();
         assert!(last.contains("explore") && last.contains("[You are a fork of the main agent") && last.contains("check the parser"), "{last}");
         assert!(b[2]["messages"].to_string().contains("fork report"));
+    }
+
+    fn native_call(index: usize, id: &str, name: &str, input: Value) -> Value {
+        json!({"index":index,"id":id,"type":"function","function":{"name":name,"arguments":input.to_string()}})
+    }
+
+    #[test]
+    fn native_batch_preserves_provider_ids_order_and_failures() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => {
+                let grouped = native_call(
+                    0,
+                    "group",
+                    "batch",
+                    json!({"calls":[
+                        {"name":"write","arguments":json!({"path":"fresh.txt","content":"first"}).to_string()},
+                        {"name":"read","arguments":{"path":"missing.txt"}},
+                        {"name":"read","arguments":{"path":"fresh.txt"}}
+                    ]}),
+                );
+                let direct = native_call(1, "atom_batch_1", "read", json!({"path":"fresh.txt"}));
+                (200, sse(json!({"tool_calls":[grouped,direct]}), "tool_calls"))
+            }
+            _ => (200, sse(json!({"content":"done"}), "stop")),
+        });
+        let mut a = parent(cfg, "native-group");
+        let p = a.tctx.cwd.join("fresh.txt");
+        let _ = fs::remove_file(&p);
+        a.tctx.begin_checkpoint("demo", 0);
+        let mut events = vec![];
+        a.run(&mut |ev| {
+            if let Ev::Tool { name, .. } = ev {
+                events.push(name)
+            }
+        });
+        assert_eq!(events, ["write", "read", "read", "read"]);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "first");
+        assert_eq!(a.checkpoints()[0].files, ["fresh.txt"]);
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["parallel_tool_calls"], true);
+        let msgs = bodies[1]["messages"].as_array().unwrap();
+        let m = &msgs[msgs.len() - 3..];
+        assert_eq!(m[0]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(m[1]["tool_call_id"], "group");
+        let result = m[1]["content"].as_str().unwrap();
+        assert!(
+            result.contains("[2 · read · error]") && result.contains("[3 · read · ok]") && result.contains("first"),
+            "{result}"
+        );
+        assert_eq!(m[2]["tool_call_id"], "atom_batch_1");
+        // This direct call reads the same file a second time. Its cache
+        // notice belongs after the actual content in the grouped result.
+        assert!(m[2]["content"].as_str().unwrap().contains("unchanged"), "{}", m[2]);
+    }
+
+    #[test]
+    fn native_batch_respects_individual_approvals_and_denial() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, _) = mock(|_, _| {
+            let calls: Vec<_> =
+                ["one", "two", "three"].iter().map(|p| json!({"name":"write","input":{"path":p,"content":"ok"}})).collect();
+            (200, sse(json!({"tool_calls":[native_call(0,"id","batch",json!({"calls":calls}))]}), "tool_calls"))
+        });
+        let mut a = parent(cfg, "native-approvals");
+        a.auto.store(false, Relaxed);
+        for p in ["one", "two", "three"] {
+            let _ = fs::remove_file(a.tctx.cwd.join(p));
+        }
+        let mut asked = 0;
+        a.run(&mut |ev| {
+            if let Ev::Ask(_, reply) = ev {
+                asked += 1;
+                reply.send(if asked == 1 { 'y' } else { 'n' }).unwrap();
+            }
+        });
+        assert_eq!(asked, 2);
+        assert!(a.tctx.cwd.join("one").exists());
+        assert!(!a.tctx.cwd.join("two").exists() && !a.tctx.cwd.join("three").exists());
+        let last = &a.msgs.last().unwrap()["content"][0];
+        assert_eq!(last["tool_use_id"], "id");
+        assert_eq!(last["is_error"], true);
+        assert!(result_text(&last["content"]).contains("denied"));
+    }
+
+    #[test]
+    fn native_parallel_fetches_overlap_and_retry_without_unsupported_flag() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        // Neither endpoint replies until both requests arrive.
+        let server = thread::spawn(move || {
+            let mut sockets = Vec::new();
+            let start = Instant::now();
+            while sockets.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&mut s);
+                    reader.read_line(&mut line).unwrap();
+                    for header in reader.lines() {
+                        if header.unwrap().is_empty() {
+                            break;
+                        }
+                    }
+                    sockets.push((s, line));
+                } else {
+                    thread::sleep(Duration::from_millis(5))
+                }
+            }
+            let count = sockets.len();
+            for (mut s, line) in sockets {
+                let body = if line.contains("/left") { "LHS" } else { "RHS" };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 3\r\nconnection: close\r\n\r\n{body}"
+                );
+            }
+            count
+        });
+        let (cfg, bodies) = mock(move |n, _| match n {
+            1 => (422, json!({"error":{"message":"unsupported field parallel_tool_calls"}}).to_string()),
+            2 => (
+                200,
+                sse(
+                    json!({"tool_calls":[
+                        native_call(0,"a","fetch",json!({"url":format!("{base}/left")})),
+                        native_call(1,"b","fetch",json!({"url":format!("{base}/right")}))
+                    ]}),
+                    "tool_calls",
+                ),
+            ),
+            _ => (200, sse(json!({"content":"done"}), "stop")),
+        });
+        let mut a = agent(cfg, "native-overlap");
+        a.push("user", vec![text("go".into())]);
+        a.run(&mut |_| {});
+        assert_eq!(server.join().unwrap(), 2);
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0]["parallel_tool_calls"], true);
+        assert!(b[1].get("parallel_tool_calls").is_none() && b[2].get("parallel_tool_calls").is_none());
+        let msgs = b[2]["messages"].as_array().unwrap();
+        for (m, id, value) in [(&msgs[msgs.len() - 2], "a", "LHS"), (&msgs[msgs.len() - 1], "b", "RHS")] {
+            assert_eq!(m["tool_call_id"], id);
+            assert!(m["content"].as_str().unwrap().contains(value), "{m}");
+        }
     }
 
     #[test]
@@ -8823,5 +9345,234 @@ mod tests {
         a.context_mode = "slim".into();
         a.maybe_micro_prune(&mut |_| {});
         assert!(a.stats.saved_tokens > after_epoch, "slim must never wait for a cache epoch");
+    }
+
+    #[test]
+    fn wait_reasons_name_what_blocks_a_call() {
+        let mut ex = Exec::new(Ctx::new(std::env::temp_dir()), Arc::default(), Arc::default(), None, None);
+        let (f, g) = (PathBuf::from("/w/src/parser.rs"), PathBuf::from("/w/src/lexer.rs"));
+        ex.names = vec!["edit".into(), "bash".into(), "grep".into()];
+        ex.uses = vec![(0, Use::Write(f.clone()))];
+        assert_eq!(ex.why(&Use::Read(f.clone()), &[]).as_deref(), Some("waiting for the edit to parser.rs"));
+        assert_eq!(ex.why(&Use::Read(g.clone()), &[]), None);
+        ex.uses = vec![(1, Use::Opaque)];
+        assert_eq!(ex.why(&Use::Write(g.clone()), &[]).as_deref(), Some("waiting for the command to finish"));
+        ex.uses = vec![(2, Use::ReadAll)];
+        assert_eq!(ex.why(&Use::Write(g.clone()), &[]).as_deref(), Some("waiting for the search to finish"));
+        ex.uses.clear();
+        ex.pending = MAX_PARALLEL;
+        assert_eq!(ex.why(&Use::Read(g.clone()), &[]).as_deref(), Some("waiting for a free slot (8 running)"));
+        // A call never overtakes an earlier waiting call on the same file.
+        ex.pending = 0;
+        let ahead = [(json!({"name": "edit"}), Use::Write(f.clone()))];
+        assert_eq!(ex.why(&Use::Read(f), &ahead).as_deref(), Some("waiting for the edit to parser.rs"));
+        assert_eq!(ex.why(&Use::Read(g), &ahead), None);
+    }
+
+    /// Every call of a response is listed once in the model's order and ends
+    /// in exactly one final state; each call gets exactly one paired result.
+    #[test]
+    fn call_states_cover_every_call_in_model_order() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, _) = mock(|n, _| match n {
+            1 => {
+                let mut calls: Vec<Value> =
+                    (0..6).map(|i| native_call(i, &format!("r{i}"), "read", json!({"path": format!("f{i}.txt")}))).collect();
+                calls.push(native_call(6, "w1", "write", json!({"path": "w1.txt", "content": "x"})));
+                calls.push(native_call(7, "w2", "write", json!({"path": "w2.txt", "content": "y"})));
+                (200, sse(json!({"tool_calls": calls}), "tool_calls"))
+            }
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        let mut a = parent(cfg, "call-states");
+        a.auto.store(false, Relaxed);
+        for i in 0..6 {
+            let _ = fs::remove_file(a.tctx.cwd.join(format!("f{i}.txt")));
+            if i != 3 {
+                fs::write(a.tctx.cwd.join(format!("f{i}.txt")), "hi").unwrap();
+            }
+        }
+        let (mut seen, mut finals, mut rounds) = (vec![], vec![], HashSet::new());
+        let mut states: HashMap<String, Vec<CallState>> = HashMap::new();
+        let mut fail = vec![];
+        a.run(&mut |ev| match ev {
+            Ev::Tool { round, id, .. } => {
+                rounds.insert(round);
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            Ev::Call { round, id, state, .. } => {
+                rounds.insert(round);
+                if !seen.contains(&id) {
+                    seen.push(id.clone());
+                }
+                if matches!(state, CallState::Denied | CallState::Skipped | CallState::Cancelled) {
+                    finals.push(id.clone());
+                }
+                states.entry(id).or_default().push(state);
+            }
+            Ev::ToolOut { id, ok, .. } => {
+                if !ok {
+                    fail.push(id.clone());
+                }
+                finals.push(id);
+            }
+            Ev::Ask(_, reply) => reply.send('n').unwrap(),
+            _ => {}
+        });
+        let ids = ["r0", "r1", "r2", "r3", "r4", "r5", "w1", "w2"];
+        assert_eq!(seen, ids);
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(fail, ["r3"]);
+        let mut sorted = finals.clone();
+        sorted.sort();
+        assert_eq!(sorted, ids, "each call ends exactly once: {finals:?}");
+        assert!(states["w1"].contains(&CallState::Approval));
+        assert_eq!(states["w1"].last(), Some(&CallState::Denied));
+        assert_eq!(states["w2"].last(), Some(&CallState::Skipped));
+        let paired: Vec<&str> = a.msgs.last().unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "tool_result")
+            .filter_map(|b| b["tool_use_id"].as_str())
+            .collect();
+        assert_eq!(paired, ids);
+    }
+
+    #[test]
+    fn batch_members_are_listed_in_the_models_order() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, _) = mock(|n, _| match n {
+            1 => {
+                let read = |p: &str| json!({"name": "read", "arguments": json!({"path": p}).to_string()});
+                let calls = [
+                    native_call(0, "a", "read", json!({"path": "a.txt"})),
+                    native_call(1, "group", "batch", json!({"calls": [read("b.txt"), read("c.txt")]})),
+                    native_call(2, "d", "read", json!({"path": "d.txt"})),
+                ];
+                (200, sse(json!({"tool_calls": calls}), "tool_calls"))
+            }
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        let mut a = parent(cfg, "batch-order");
+        for f in ["a", "b", "c", "d"] {
+            fs::write(a.tctx.cwd.join(format!("{f}.txt")), f).unwrap();
+        }
+        let (mut seen, mut parents) = (vec![], vec![]);
+        a.run(&mut |ev| match ev {
+            Ev::Tool { id, .. } if !seen.contains(&id) => seen.push(id),
+            Ev::Call { id, batch, .. } => {
+                parents.push((id.clone(), batch));
+                if !seen.contains(&id) {
+                    seen.push(id);
+                }
+            }
+            _ => {}
+        });
+        assert_eq!(seen, ["a", "atom_batch_1", "atom_batch_2", "d"]);
+        assert!(parents.iter().any(|(id, b)| id == "atom_batch_2" && b.as_deref() == Some("group")), "{parents:?}");
+    }
+
+    fn sched_ctx(name: &str) -> (PathBuf, Ctx) {
+        let dir = std::env::temp_dir().join(format!("atom-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = Ctx::new(dir.clone());
+        ctx.spill = dir.clone();
+        ctx.set_lsp(false);
+        (dir, ctx)
+    }
+
+    #[test]
+    fn a_blocked_call_does_not_hold_up_later_independent_calls() {
+        let (dir, ctx) = sched_ctx("hol");
+        fs::write(dir.join("y.txt"), "why\n").unwrap();
+        let mut ex = Exec::new(ctx, Arc::default(), Arc::new(AtomicBool::new(true)), None, None);
+        let mut notes = vec![];
+        let mut emit = |e: Ev| {
+            if let Ev::Call { id, state: CallState::Queued(why), .. } = e {
+                notes.push((id, why))
+            }
+        };
+        ex.queue(&json!({"id": "hol-b", "name": "bash", "input": {"command": "echo start; sleep 0.3; echo slow"}}), &mut emit);
+        ex.queue(&json!({"id": "hol-w", "name": "write", "input": {"path": "x.txt", "content": "x"}}), &mut emit);
+        ex.queue(&json!({"id": "hol-r", "name": "read", "input": {"path": "y.txt"}}), &mut emit);
+        assert!(ex.started("hol-b") && ex.started("hol-r") && !ex.started("hol-w"));
+        ex.pump(&mut emit, true);
+        assert_eq!(fs::read_to_string(dir.join("x.txt")).unwrap(), "x");
+        assert_eq!(notes, [("hol-w".to_string(), "waiting for the command to finish".to_string())]);
+        assert!(ex.result("hol-r").is_some_and(|(ok, out)| ok && out.contains("why")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identical_searches_in_one_response_run_once() {
+        let (dir, ctx) = sched_ctx("twins");
+        fs::write(dir.join("a.txt"), "needle\n").unwrap();
+        let mut ex = Exec::new(ctx, Arc::default(), Arc::new(AtomicBool::new(true)), None, None);
+        let grep = |id: &str| json!({"id": id, "name": "grep", "input": {"pattern": "needle", "path": "."}});
+        ex.queue(&grep("g1"), &mut |_| {});
+        ex.queue(&grep("g2"), &mut |_| {});
+        assert_eq!(ex.uses.len(), 1, "the second search shares the first");
+        let mut outs = vec![];
+        ex.pump(&mut |e| if let Ev::ToolOut { id, .. } = e { outs.push(id) }, true);
+        outs.sort();
+        assert_eq!(outs, ["g1", "g2"]);
+        let (a, b) = (ex.result("g1").unwrap(), ex.result("g2").unwrap());
+        assert!(a.0 && a.1.contains("needle") && a == b, "{a:?} {b:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Killing Git Bash's child `sleep` on Windows isn't immediate.
+    #[cfg(unix)]
+    #[test]
+    fn one_call_can_be_cancelled_without_stopping_the_turn() {
+        let (dir, ctx) = sched_ctx("cancel-one");
+        fs::write(dir.join("y.txt"), "why\n").unwrap();
+        let turn = Arc::new(AtomicBool::new(false));
+        let mut ex = Exec::new(ctx, turn.clone(), Arc::new(AtomicBool::new(true)), None, None);
+        let t = Instant::now();
+        ex.queue(&json!({"id": "cancel-one-slow", "name": "bash", "input": {"command": "echo start; sleep 5; echo never"}}), &mut |_| {});
+        ex.queue(&json!({"id": "cancel-one-r", "name": "read", "input": {"path": "y.txt"}}), &mut |_| {});
+        thread::sleep(Duration::from_millis(150));
+        assert!(cancel_call("cancel-one-slow"));
+        ex.pump(&mut |_| {}, true);
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        let (ok, out) = ex.result("cancel-one-slow").unwrap();
+        assert!(!ok && out.starts_with("cancelled by the user"), "{out}");
+        assert!(ex.result("cancel-one-r").unwrap().0);
+        assert!(!turn.load(Relaxed) && !cancel_call("cancel-one-slow"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_calls_retry_a_dropped_connection() {
+        use std::io::{Read as _, Write as _};
+        let (dir, ctx) = sched_ctx("retry");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for (n, s) in l.incoming().flatten().enumerate() {
+                let mut s = s;
+                if n == 0 {
+                    drop(s); // first attempt: the connection drops
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let body = "hello after retry";
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut ex = Exec::new(ctx, Arc::default(), Arc::new(AtomicBool::new(true)), None, None);
+        let mut tails = vec![];
+        ex.queue(&json!({"id": "retry-f", "name": "fetch", "input": {"url": format!("http://127.0.0.1:{port}/x")}}), &mut |_| {});
+        ex.pump(&mut |e| if let Ev::ToolTail { text, .. } = e { tails.push(text) }, true);
+        let (ok, out) = ex.result("retry-f").unwrap();
+        assert!(ok && out.contains("hello after retry") && out.contains("[atom: attempt 2"), "{out} {tails:?}");
+        assert!(tails.iter().any(|t| t.contains("retrying (1/2)")), "{tails:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

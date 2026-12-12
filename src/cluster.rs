@@ -169,7 +169,7 @@ fn new_code() -> String {
     b.iter().map(|x| A[*x as usize % A.len()] as char).collect()
 }
 
-fn json_of(r: ureq::Response) -> Value {
+fn json_of(r: crate::http::Response) -> Value {
     r.into_string().ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
@@ -421,7 +421,7 @@ pub fn pair(addr: &str, code: &str) -> Res<()> {
     let body = json!({"name": me, "key": hex(&ours), "proof": hex(&mac(code.as_bytes(), &[b"client", me.as_bytes(), &ours]))});
     let r = match crate::api::shared_http().post(&format!("{url}/pair")).send_string(&body.to_string()) {
         Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => return Err(Some(json_of(r)).and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| "pairing refused".into())),
+        Err(crate::http::Error::Status(_, r)) => return Err(Some(json_of(r)).and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| "pairing refused".into())),
         Err(e) => return Err(format!("{url}: {e}")),
     };
     let v: Value = json_of(r);
@@ -496,7 +496,7 @@ pub fn call(i: &Value, cancel: &AtomicBool) -> Res<String> {
     };
     let v: Value = match r {
         Ok(r) => json_of(r),
-        Err(ureq::Error::Status(c, r)) => return Err(format!("{name} refused ({c}): {}", Some(json_of(r)).and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default())),
+        Err(crate::http::Error::Status(c, r)) => return Err(format!("{name} refused ({c}): {}", Some(json_of(r)).and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default())),
         Err(e) => return Err(format!("{name} unreachable ({url}): {e}")),
     };
     if path == "/info" {
@@ -516,7 +516,7 @@ mod tests {
         let r = crate::api::shared_http().post(&format!("{url}{path}")).set("x-atom-peer", peer).set("x-atom-time", &time).set("x-atom-sig", &sig).send_string(body);
         match r {
             Ok(r) => Ok(json_of(r)),
-            Err(ureq::Error::Status(c, r)) => Err((c, json_of(r)["error"].as_str().unwrap_or("").to_string())),
+            Err(crate::http::Error::Status(c, r)) => Err((c, json_of(r)["error"].as_str().unwrap_or("").to_string())),
             Err(e) => Err((0, e.to_string())),
         }
     }
@@ -533,7 +533,7 @@ mod tests {
             .send_string(body);
         match r {
             Ok(r) => Ok(json_of(r)),
-            Err(ureq::Error::Status(c, r)) => Err((c, json_of(r)["error"].as_str().unwrap_or("").to_string())),
+            Err(crate::http::Error::Status(c, r)) => Err((c, json_of(r)["error"].as_str().unwrap_or("").to_string())),
             Err(e) => Err((0, e.to_string())),
         }
     }
@@ -610,7 +610,7 @@ mod tests {
         let time = (now + 3).to_string();
         let sig = hex(&mac(&secret, &[me.as_bytes(), b"/run", time.as_bytes(), b"{}"]));
         let r = crate::api::shared_http().post(&format!("{url}/run")).set("x-atom-peer", &me).set("x-atom-time", &time).set("x-atom-sig", &sig).send_string(r#"{"tool":"bash","input":{"command":"echo hi"}}"#);
-        assert!(matches!(r, Err(ureq::Error::Status(401, _))));
+        assert!(matches!(r, Err(crate::http::Error::Status(401, _))));
         *DIR.lock().unwrap() = None;
         let _ = fs::remove_dir_all(&dir);
     }

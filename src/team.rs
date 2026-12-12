@@ -344,7 +344,7 @@ fn work(name: String, tid: u64, mut a: Agent, mut next: Option<String>) {
         a.turn(input, &mut |e| match e {
             Ev::TextStart => last.clear(),
             Ev::Text(t) => last.push_str(&t),
-            Ev::Tool { id, name: tool, input } => {
+            Ev::Tool { id, name: tool, input, .. } => {
                 // Clear earlier narration so a stale step-1 message is never reported on later failure.
                 last.clear();
                 pending_tools.insert(id.clone(), tool.clone());

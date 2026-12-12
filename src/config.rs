@@ -1354,7 +1354,7 @@ fn google_post(url: &str, form: &str) -> Res<Value> {
         .set("content-type", "application/x-www-form-urlencoded")
         .send_string(form)
         .map_err(|e| match e {
-            ureq::Error::Status(c, r) => {
+            crate::http::Error::Status(c, r) => {
                 let body = r.into_string().unwrap_or_default();
                 let msg = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["error_description"].as_str().map(String::from)).unwrap_or(body);
                 format!("HTTP {c}: {msg}")
@@ -1516,7 +1516,7 @@ fn load_code_assist(access: &str) -> Res<String> {
         }
         let r = match req.send_string(&body) {
             Ok(r) => r,
-            Err(ureq::Error::Status(c, r)) => {
+            Err(crate::http::Error::Status(c, r)) => {
                 last = format!("HTTP {c}: {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>());
                 continue;
             }

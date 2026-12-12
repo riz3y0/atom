@@ -2,10 +2,12 @@
 //! Each frame is diffed against the previous one; only changed rows are written.
 
 mod panel;
+mod workspace;
+mod preview;
 use panel::Panel;
 use crate::agent::VerifiedLedger;
 use crate::Res;
-use crate::agent::{Agent, AskReq, Cmd, Ev, Stats};
+use crate::agent::{Agent, AskReq, CallState, Cmd, Ev, Past, Stats};
 use crate::config::{self, Auth, Config, data_dir};
 use crate::providers::{self, Provider};
 use crate::tools::{self, CheckpointSummary};
@@ -58,6 +60,17 @@ const BG_DIFF_HUNK: &str = "\x1b[48;2;36;40;51m";
 const BG_CARD_HDR: &str = "\x1b[48;2;37;37;37m";
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// `ATOM_REDUCED_MOTION=1`: running rows show a still mark instead of a spinner.
+fn still() -> bool {
+    static STILL: OnceLock<bool> = OnceLock::new();
+    *STILL.get_or_init(|| std::env::var_os("ATOM_REDUCED_MOTION").is_some_and(|s| s != "0"))
+}
+
+/// The spinner frame for something that started `ms` ago.
+fn spin(ms: u128) -> &'static str {
+    if still() { "⋯" } else { SPIN[(ms / 80) as usize % SPIN.len()] }
+}
 const ORBIT_EMBLEM: [&str; 4] = ["✦", "◈", "✧", "◇"];
 /// Re-send the cache shortly before its 5-minute TTL runs out.
 const PING_EVERY: Duration = Duration::from_secs(240);
@@ -502,7 +515,20 @@ struct Entry {
 }
 
 /// (name, description, takes an argument)
-const COMMANDS: [(&str, &str, bool); 30] = [
+const COMMANDS: [(&str, &str, bool); 44] = [
+    ("tools", "tool calls · status, arguments, output, diffs", false),
+    ("context", "inspect request · system, tools or message number", false),
+    ("pin", "keep a session instruction across compaction", true),
+    ("unpin", "remove a pin by number", true),
+    ("drop", "remove tool output by message number", true),
+    ("preview", "file, web URL or last shell output", true),
+    ("palette", "search actions and sessions · Ctrl+P", false),
+    ("route", "opt in · MODEL MODEL … from fast to strong, or off", true),
+    ("remember", "save a project decision · KEY NOTE", true),
+    ("forget", "delete a project decision · KEY", true),
+    ("workspace", "split view · F4 or PATH", false),
+    ("theme", "select plugin theme or default", true),
+    ("timeline", "Time Machine · F3", false),
     ("status", "inspect session checks, touched files, plan and usage (F2)", false),
     ("help", "keys and commands", false),
     ("clear", "start a new session", false),
@@ -528,6 +554,7 @@ const COMMANDS: [(&str, &str, bool); 30] = [
     ("export", "export this session transcript to markdown [path]", false),
     ("search", "search saved sessions for text", true),
     ("mcp", "MCP servers and their tools", false),
+    ("plugins", "manage plugins · /plugins help", false),
     ("skills", "installed and suggested skills", false),
     ("agents", "the agent team: who is doing what", false),
     ("login", "switch provider or account", false),
@@ -535,9 +562,10 @@ const COMMANDS: [(&str, &str, bool); 30] = [
     ("exit", "quit (resume later with atom -c)", false),
 ];
 
-const KEYS: &str = "F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
+const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
 enum Msg {
+    Preview(Instant, Res<Vec<String>>, Option<mpsc::Sender<Res<()>>>),
     Term(Event),
     Ev(Ev),
     ImagePasted(Result<String, String>),
@@ -548,7 +576,8 @@ enum Msg {
 pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     let auto = Arc::new(AtomicBool::new(yolo));
     let cancel = Arc::new(AtomicBool::new(false));
-    let agent = Agent::new(cfg, resume, auto.clone(), cancel.clone())?;
+    let mut agent = Agent::new(cfg, resume, auto.clone(), cancel.clone())?;
+    agent.interactive = true;
     let opts = Opts {
         model: agent.shown_model(),
         effort: agent.api.cfg.effort.clone(),
@@ -591,13 +620,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     ui.checkpoints = checkpoints;
     ui.evidence = verified;
     ui.has_convo = !history.is_empty();
-    for (role, t) in history {
-        ui.items.push(Item::new(match role {
-            "user" => Kind::User(t),
-            "assistant" => Kind::Text(t),
-            _ => Kind::Note(format!("● {t}")),
-        }));
-    }
+    ui.restore(history);
     ui.session = sid;
     if pick {
         ui.set_input("/resume ");
@@ -638,7 +661,7 @@ pub fn run(cfg: Config, resume: bool, yolo: bool, pick: bool) -> Res<()> {
     Ok(())
 }
 
-fn enter() -> Res<()> {
+pub(crate) fn enter() -> Res<()> {
     terminal::enable_raw_mode().map_err(|e| format!("raw mode: {e}"))?;
     let mut o = std::io::stdout();
     let _ = queue!(o, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture);
@@ -649,7 +672,7 @@ fn enter() -> Res<()> {
     Ok(())
 }
 
-fn leave() {
+pub(crate) fn leave() {
     let mut o = std::io::stdout();
     let _ = queue!(o, PopKeyboardEnhancementFlags);
     let _ = queue!(o, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show);
@@ -682,7 +705,7 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
                     }
                     Err(e) => emit(Ev::Error(e)),
                 },
-                Cmd::Model(m) => a.set_model(m, &mut emit),
+                Cmd::Model(m) => a.select_model(m, &mut emit),
                 Cmd::Effort(e) => a.set_effort(e, &mut emit),
                 Cmd::Fast(f) => a.set_fast(f, &mut emit),
                 Cmd::Config(c) => a.set_config(c, &mut emit),
@@ -692,6 +715,8 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
                 Cmd::Wake => a.wake(&mut emit),
                 Cmd::Ping => a.ping(&mut emit),
                 Cmd::Warm(cache) => a.warm(cache, &mut emit),
+                Cmd::Configure(op, arg) => a.configure(&op, &arg, &mut emit),
+                Cmd::Restore(id, i) => a.restore_file(id, i, &mut emit),
                 Cmd::Undo(id) => a.undo(id, &mut emit),
                 Cmd::Checkpoints => a.list_checkpoints(&mut emit),
                 Cmd::Export(path) => a.export_session(path.as_deref(), &mut emit),
@@ -757,13 +782,91 @@ enum Kind {
         id: String,
         name: String,
         input: Value,
+        /// The model response the call came from.
+        round: u64,
+        /// Provider ID of the `batch` call it was unpacked from.
+        batch: Option<String>,
+        /// Not running: queued, awaiting approval, or never run (then `done` is set too).
+        wait: Option<CallState>,
+        /// Folded into its group's row unless tool output is expanded.
+        grouped: bool,
+        queued: Instant,
         start: Instant,
         dur: Option<Duration>,
         tail: String,
         done: Option<(bool, String)>,
     },
+    /// One row for the calls of a model response with two or more calls.
+    Group { round: u64, start: Instant, stats: GroupStats },
     Note(String),
     Error(String),
+}
+
+/// What a group row shows, recomputed when one of its calls changes.
+#[derive(Clone, Default, PartialEq)]
+struct GroupStats {
+    calls: usize,
+    /// Finished, including failures.
+    done: usize,
+    failed: usize,
+    /// Denied, skipped or cancelled.
+    stopped: usize,
+    /// The first failure, else what the first unfinished call is doing, else the first stop.
+    detail: String,
+    /// Tool names with counts, in call order.
+    kinds: String,
+    /// Run time of the calls added up: over the group's elapsed time, how much they overlapped.
+    busy: Duration,
+    /// When the last call settled.
+    end: Option<Instant>,
+}
+
+fn group_stats<'a>(calls: impl Iterator<Item = &'a Kind>) -> GroupStats {
+    let mut s = GroupStats::default();
+    let (mut failure, mut now, mut stop) = (None, None, None);
+    let mut kinds: Vec<(&str, usize)> = vec![];
+    for k in calls {
+        let Kind::Tool { name, input, wait, done, dur, .. } = k else { continue };
+        s.calls += 1;
+        s.busy += dur.unwrap_or_default();
+        match kinds.iter_mut().find(|(n, _)| n == name) {
+            Some((_, c)) => *c += 1,
+            None => kinds.push((name, 1)),
+        }
+        let label = || format!("{}({})", tool_title(name), tool_arg(name, input));
+        match (wait, done) {
+            (Some(st @ (CallState::Denied | CallState::Skipped | CallState::Cancelled)), _) => {
+                s.stopped += 1;
+                stop.get_or_insert_with(|| format!("{} {}", label(), state_text(st)));
+            }
+            (_, Some((true, _))) => s.done += 1,
+            (_, Some((false, out))) => {
+                s.done += 1;
+                s.failed += 1;
+                failure.get_or_insert_with(|| format!("{}: {}", label(), out.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed")));
+            }
+            (Some(st), None) => {
+                now.get_or_insert_with(|| format!("{} {}", label(), state_text(st)));
+            }
+            (None, None) => {
+                now.get_or_insert_with(|| format!("{} running", label()));
+            }
+        }
+    }
+    s.detail = sanitize_raw(&failure.or(now).or(stop).unwrap_or_default()).replace(['\n', '\r'], " ");
+    s.kinds = sanitize_raw(&kinds.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ")).into_owned();
+    s
+}
+
+fn state_text(st: &CallState) -> &str {
+    match st {
+        CallState::Queued(why) if !why.is_empty() => why,
+        CallState::Queued(_) => "queued",
+        CallState::Approval => "waiting for approval",
+        CallState::Denied => "denied",
+        CallState::Skipped => "skipped",
+        CallState::Cancelled => "cancelled",
+    }
 }
 
 /// Cached finalized paragraphs for O(1)-per-frame streaming markdown rendering.
@@ -802,7 +905,10 @@ impl Item {
     }
 
     fn live(&self) -> bool {
-        matches!(self.kind, Kind::Tool { done: None, .. } | Kind::Think { end: None, .. })
+        matches!(
+            self.kind,
+            Kind::Tool { done: None, .. } | Kind::Think { end: None, .. } | Kind::Group { stats: GroupStats { end: None, .. }, .. }
+        )
     }
 
     fn animating(&self) -> bool {
@@ -901,7 +1007,12 @@ struct Ui {
     checkpoints: Vec<CheckpointSummary>,
     evidence: VerifiedLedger,
     panel: Option<Panel>,
+    theme: String,
+    workspace: Option<String>,
+    preview_at: Option<Instant>,
     reduced_motion: bool,
+    /// Calls the user asked to cancel that haven't stopped yet.
+    stopping: Vec<String>,
     /// Cached workspace file list for `@file` autocomplete.
     files: Vec<String>,
     files_loaded_at: Option<Instant>,
@@ -996,7 +1107,11 @@ impl Ui {
             checkpoints: vec![],
             evidence: VerifiedLedger::default(),
             panel: None,
+            theme: String::new(),
+            workspace: None,
+            preview_at: None,
             reduced_motion: std::env::var_os("ATOM_REDUCED_MOTION").is_some_and(|s| s != "0"),
+            stopping: vec![],
             files: vec![],
             files_loaded_at: None,
             files_loading: false,
@@ -1237,6 +1352,127 @@ impl Ui {
         self.items.iter_mut().rev().find(|it| matches!(&it.kind, Kind::Tool { id: i, .. } if i == id))
     }
 
+    /// Show a call that has started (`state` None) or is not running, keeping
+    /// one row per call in the order the model made them.
+    fn call(&mut self, round: u64, id: String, name: String, input: Value, batch: Option<String>, state: Option<CallState>) {
+        let now = Instant::now();
+        let settled = |st: &CallState| matches!(st, CallState::Denied | CallState::Skipped | CallState::Cancelled);
+        let at = self.items.iter().rposition(|it| matches!(&it.kind, Kind::Tool { id: i, round: r, .. } if *i == id && *r == round));
+        match at {
+            Some(at) => {
+                let it = &mut self.items[at];
+                if let Kind::Tool { wait, start, done, batch: b, .. } = &mut it.kind {
+                    if b.is_none() {
+                        *b = batch;
+                    }
+                    match &state {
+                        None => *start = now,
+                        Some(st) if settled(st) => *done = Some((false, state_text(st).into())),
+                        Some(_) => {}
+                    }
+                    *wait = state;
+                }
+                it.invalidate();
+            }
+            None => {
+                let done = state.as_ref().filter(|st| settled(st)).map(|st| (false, state_text(st).to_string()));
+                self.items.push(Item::new(Kind::Tool {
+                    id,
+                    name,
+                    input,
+                    round,
+                    batch,
+                    wait: state,
+                    grouped: false,
+                    queued: now,
+                    start: now,
+                    dur: None,
+                    tail: String::new(),
+                    done,
+                }));
+            }
+        }
+        self.regroup(round);
+    }
+
+    /// Show a saved conversation: text, and calls grouped as they were made.
+    fn restore(&mut self, history: Vec<Past>) {
+        for p in history {
+            match p {
+                Past::Said(role, t) => self.items.push(Item::new(match role {
+                    "user" => Kind::User(t),
+                    "assistant" => Kind::Text(t),
+                    _ => Kind::Note(format!("● {t}")),
+                })),
+                Past::Call { round, id, name, input, result: None } => self.call(round, id, name, input, None, Some(CallState::Skipped)),
+                Past::Call { round, id, name, input, result: Some(r) } => {
+                    self.items.push(Item::new(Kind::Tool {
+                        id,
+                        name,
+                        input,
+                        round,
+                        batch: None,
+                        wait: None,
+                        grouped: false,
+                        queued: Instant::now(),
+                        start: Instant::now(),
+                        dur: None,
+                        tail: String::new(),
+                        done: Some(r),
+                    }));
+                    self.regroup(round);
+                }
+            }
+        }
+    }
+
+    /// Keep the group row of `round` (two or more calls) in step with its calls.
+    fn regroup(&mut self, round: u64) {
+        let (mut members, mut head) = (vec![], None);
+        for (i, it) in self.items.iter().enumerate().rev() {
+            match &it.kind {
+                Kind::Tool { round: r, .. } if *r == round => members.push(i),
+                Kind::Group { round: r, .. } if *r == round => {
+                    head = Some(i);
+                    break;
+                }
+                Kind::Tool { round: r, .. } | Kind::Group { round: r, .. } if *r < round => break,
+                Kind::User(_) => break,
+                _ => {}
+            }
+        }
+        if members.len() < 2 {
+            return;
+        }
+        members.reverse();
+        let head = head.unwrap_or_else(|| {
+            let first = members[0];
+            let start = match &self.items[first].kind {
+                Kind::Tool { queued, .. } => *queued,
+                _ => Instant::now(),
+            };
+            self.items.insert(first, Item::new(Kind::Group { round, start, stats: GroupStats::default() }));
+            members.iter_mut().for_each(|m| *m += 1);
+            first
+        });
+        for &m in &members {
+            if let Kind::Tool { grouped: g @ false, .. } = &mut self.items[m].kind {
+                *g = true;
+                self.items[m].invalidate();
+            }
+        }
+        let mut stats = group_stats(members.iter().map(|&m| &self.items[m].kind));
+        if let Kind::Group { stats: old, .. } = &mut self.items[head].kind {
+            if stats.done + stats.stopped == stats.calls {
+                stats.end = old.end.or(Some(Instant::now()));
+            }
+            if *old != stats {
+                *old = stats;
+                self.items[head].invalidate();
+            }
+        }
+    }
+
     // ---- timers: spinner, cache keep-alive ----
 
     fn ping_due(&self) -> Option<Instant> {
@@ -1252,6 +1488,7 @@ impl Ui {
                 None => d,
             });
         };
+        if self.workspace.as_ref().is_some_and(|p| !p.is_empty()) {consider(Duration::from_millis(750));}
         // ~60 fps while ANY item is revealing or a popup menu is sliding open.
         if self.panel.is_none() && !self.reduced_motion && (self.items.iter().any(Item::revealing) || self.menu_open_at.is_some()) {
             return Some(Duration::from_millis(16));
@@ -1363,10 +1600,11 @@ impl Ui {
 
     fn handle(&mut self, m: Msg) {
         match m {
+            Msg::Preview(at, result, reply) => self.finish_preview(at, result, reply),
             Msg::Ev(e) => self.on_ev(e),
             Msg::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => self.on_key(k),
             Msg::Term(Event::Paste(s)) if self.panel.is_some() => {
-                if let Some(Panel::History { query, selected }) = &mut self.panel {
+                if let Some(Panel::History { query, selected } | Panel::Palette{query,selected,..}) = &mut self.panel {
                     query.push_str(&sanitize_reply_paste(&s));
                     *selected = 0;
                 }
@@ -1494,19 +1732,15 @@ impl Ui {
                 self.status = format!("writing {n} call");
                 self.last_cache = Instant::now();
             }
-            Ev::Tool { id, name, input } => {
+            Ev::Tool { round, id, name, input } => {
                 self.close_think();
                 self.transient_status = None;
                 self.status = format!("{name} {}", sanitize_raw(&tools::summary(&name, &input)));
-                self.items.push(Item::new(Kind::Tool {
-                    id,
-                    name,
-                    input,
-                    start: Instant::now(),
-                    dur: None,
-                    tail: String::new(),
-                    done: None,
-                }));
+                self.call(round, id, name, input, None, None);
+            }
+            Ev::Call { round, id, name, input, batch, state } => {
+                self.close_think();
+                self.call(round, id, name, input, batch, Some(state));
             }
             Ev::ToolTail { id, text } => {
                 if let Some(Item { kind: Kind::Tool { tail, .. }, .. }) = self.tool(&id) {
@@ -1514,14 +1748,22 @@ impl Ui {
                 }
             }
             Ev::ToolOut { id, ok, out } => {
+                self.notify_plugins("tool_end");
                 let motion_off = self.reduced_motion;
+                self.stopping.retain(|s| *s != id);
+                let mut round = None;
                 if let Some(it) = self.tool(&id) {
-                    if let Kind::Tool { start, dur, done, .. } = &mut it.kind {
+                    if let Kind::Tool { start, dur, done, wait, round: r, .. } = &mut it.kind {
                         *dur = Some(start.elapsed());
                         *done = Some((ok, out));
+                        *wait = None;
+                        round = Some(*r);
                     }
                     it.done_at = (!motion_off).then(Instant::now);
                     it.invalidate();
+                }
+                if let Some(r) = round {
+                    self.regroup(r);
                 }
                 self.status = "thinking".into();
             }
@@ -1566,13 +1808,7 @@ impl Ui {
                     if history.is_empty() {
                         self.boot_at = Instant::now();
                     }
-                    for (role, t) in history {
-                        self.items.push(Item::new(match role {
-                            "user" => Kind::User(t),
-                            "assistant" => Kind::Text(t),
-                            _ => Kind::Note(format!("● {t}")),
-                        }));
-                    }
+                    self.restore(history);
                 }
             }
             Ev::Providers(list) => {
@@ -1589,6 +1825,12 @@ impl Ui {
                 self.pending_model = false;
                 self.note(format!("model → {m}"));
                 self.o.model = m;
+            }
+            Ev::Present(view, reply) => self.present(view, reply),
+            Ev::Inspect(text)=>{
+                if self.ask.is_none() && self.reply.is_none() {
+                    self.panel=Some(Panel::View{title:"Context".into(),rows:preview::plain(&text,preview::columns()),top:0});
+                }
             }
             Ev::Info(s) => {
                 if s == "new session" && self.items.is_empty() {
@@ -1607,7 +1849,23 @@ impl Ui {
                 self.items.push(Item::new(Kind::Error(s)));
             }
             Ev::Done => {
+                self.notify_plugins("turn_end");
                 self.close_think();
+                // Calls still waiting when the turn ends never ran.
+                let st = if self.interrupted { CallState::Cancelled } else { CallState::Skipped };
+                let mut rounds = vec![];
+                for it in &mut self.items {
+                    if let Kind::Tool { wait: wait @ Some(_), done: done @ None, round, .. } = &mut it.kind {
+                        *done = Some((false, state_text(&st).into()));
+                        *wait = Some(st.clone());
+                        rounds.push(*round);
+                        it.invalidate();
+                    }
+                }
+                rounds.dedup();
+                for r in rounds {
+                    self.regroup(r);
+                }
                 self.running = false;
                 self.transient_status = None;
                 self.ask = None;
@@ -1660,6 +1918,12 @@ impl Ui {
 
         if self.input.first() == Some(&'/') {
             let s: String = self.input.iter().collect();
+            if let Some((prefix, query)) = s.split_once(' ').filter(|(p, _)| matches!(*p, "/plugins" | "/mods")) {
+                return crate::plugins::ACTIONS.iter()
+                    .filter(|(op, _, _)| op.starts_with(query))
+                    .map(|(op, desc, arg)| entry(format!("{prefix} {op}{}", if *arg { " " } else { "" }), desc.to_string(), !arg))
+                    .collect();
+            }
             if let Some(q) = s.strip_prefix("/model ").map(str::trim) {
                 if self.models.is_empty() && self.models_loading {
                     return vec![placeholder("loading models…")];
@@ -1772,6 +2036,9 @@ impl Ui {
                 .iter()
                 .filter(|c| c.0.starts_with(q))
                 .map(|&(n, d, arg)| entry(format!("/{n}{}", if arg { " " } else { "" }), d.to_string(), !arg))
+                .chain(crate::plugins::session().commands.iter()
+                    .filter(|(n, _)| n.starts_with(q))
+                    .map(|(n, cmd)| entry(format!("/{n} "), cmd.description.clone(), false)))
                 .collect();
         }
 
@@ -2177,7 +2444,7 @@ impl Ui {
 
     fn toggle_expand_tools(&mut self) {
         self.expand_tools = !self.expand_tools;
-        for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Tool { .. })) {
+        for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Tool { .. } | Kind::Group { .. })) {
             it.invalidate();
         }
         self.show_toast(
@@ -2392,6 +2659,12 @@ impl Ui {
         if let Some(c) = t.strip_prefix('/') {
             return self.command(c);
         }
+        // Accept the documented shell spelling when pasted directly into Atom.
+        if let Some(c) = t.strip_prefix("atom ").filter(|c| {
+            matches!(c.split(' ').next(), Some("plugins" | "mods")) && !c.contains('\n')
+        }) {
+            return self.command(c);
+        }
         if let Some(c) = t.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty()) {
             if self.running {
                 return self.note("busy; press esc to interrupt first");
@@ -2469,7 +2742,14 @@ impl Ui {
         v
     }
 
+    fn notify_plugins(&mut self, event: &str) {
+        if let Some(msgs) = crate::plugins::session().hooks.get(event) {
+            self.show_toast(msgs.join("  ·  "), false)
+        }
+    }
+
     fn start(&mut self, t: String) {
+        self.notify_plugins("turn_start");
         self.turn_chars = 0;
         self.interrupted = false;
         self.items.push(Item::new(Kind::User(t.clone())));
@@ -2493,7 +2773,26 @@ impl Ui {
     fn command(&mut self, c: &str) {
         let (name, arg) = c.split_once(' ').map_or((c, ""), |(a, b)| (a, b.trim()));
         match name {
+            "preview" => self.preview(arg),
+            "palette" => self.panel = Some(self.palette()),
+            "workspace" => {
+                self.workspace = if self.workspace.is_some() && arg.is_empty() { None } else { Some(arg.to_string()) };
+                if self.workspace.is_some() {
+                    self.show_toast("Workspace · needs 84 columns · F4 close", false)
+                }
+            }
+            "theme" => {
+                let reg = crate::plugins::session();
+                if arg == "default" || reg.themes.contains_key(arg) {
+                    self.theme = arg.into();
+                    self.note(format!("Theme · {arg}"))
+                } else {
+                    self.note(format!("Themes · default  {}", reg.themes.keys().cloned().collect::<Vec<_>>().join("  ")))
+                }
+            }
+            "timeline" => self.panel = Some(Panel::Timeline { selected: 0, confirm: false }),
             "status" => self.panel = Some(Panel::Session { top: 0 }),
+            "tools" => self.panel = Some(self.tools_panel()),
             "help" | "?" => {
                 for (n, d, _) in COMMANDS {
                     self.note(format!("/{n:<12} {d}"));
@@ -2509,6 +2808,13 @@ impl Ui {
             "mcp" => {
                 for l in crate::mcp::status() {
                     self.note(l);
+                }
+            }
+            "plugins" | "mods" => {
+                let busy = self.running || crate::agent::background_running();
+                let result = crate::plugins::interactive(arg, busy).unwrap_or_else(|e| format!("plugins: {e}"));
+                for line in result.lines() {
+                    self.note(line);
                 }
             }
             "skills" => {
@@ -2531,6 +2837,7 @@ impl Ui {
                 }
             }
             _ if self.running => self.note("busy; press esc to interrupt first"),
+            "context"|"pin"|"unpin"|"drop"|"route"|"remember"|"forget"=>self.send(Cmd::Configure(name.into(),arg.into())),
             "clear" | "new" => self.send(Cmd::Clear),
             "compact" => {
                 self.begin("compacting");
@@ -2628,7 +2935,14 @@ impl Ui {
                     self.note(l);
                 }
             }
-            _ => self.note(format!("unknown command /{name}; try /help")),
+            _ => {
+                if let Some(cmd) = crate::plugins::session().commands.get(name) {
+                    self.set_input(&cmd.expand(arg));
+                    self.show_toast("Plugin draft · review and press Enter to send", false);
+                } else {
+                    self.note(format!("unknown command /{name}; try /help"));
+                }
+            }
         }
     }
 
@@ -2733,6 +3047,11 @@ impl Ui {
                 *r = strip_ansi(r);
             }
         }
+        if color_enabled() && let Some(theme)=crate::plugins::session().themes.get(&self.theme) {
+            for (key,old) in [("cyan",CYAN),("accent",ACCENT),("muted",PLUM_MUTED)] {
+                if let Some(new)=theme.get(key){for row in &mut rows{*row=row.replace(old,new)}}
+            }
+        }
         let cursor_vis = self.ask.is_none() && self.panel.is_none();
         let cur_state = (cx, cy, cursor_vis);
         if rows == self.prev && self.prev_cursor == Some(cur_state) {
@@ -2779,7 +3098,9 @@ impl Ui {
         let status = self.status_row(w);
         let footer = self.footer(w);
         let body = h.saturating_sub(fixed_chrome + boxed.len());
-        let mut view = self.viewport(w, body);
+        let left=if self.workspace.is_some() && w>=84{w*3/5}else{w};
+        let mut view = self.viewport(left, body);
+        if left<w {self.split_workspace(&mut view,left,w-left-3)}
         let mut overlay = self.menu_rows(w, body);
         if overlay.is_empty() {
             overlay = self.queued_rows(w);
@@ -3049,11 +3370,14 @@ impl Ui {
         let ms = el.as_millis();
         let f = SPIN[(ms / 80) as usize % SPIN.len()];
         let scol = fg_rgb(purple_spectrum((ms as f64) / 1800.0));
-        let live = self.items.iter().filter(|i| i.live()).count();
+        let running: Vec<&Kind> =
+            self.items.iter().map(|i| &i.kind).filter(|k| matches!(k, Kind::Tool { done: None, wait: None, .. })).collect();
         let mut st = if let Some(ts) = &self.transient_status {
             ts.clone()
-        } else if live > 1 {
-            format!("{live} tools running")
+        } else if running.len() > 1 {
+            format!("{} tools running", running.len())
+        } else if let [Kind::Tool { name, input, .. }] = running[..] {
+            format!("{name} {}", sanitize_raw(&tools::summary(name, input)))
         } else {
             self.status.clone()
         };
@@ -3061,7 +3385,7 @@ impl Ui {
         if st == "thinking" {
             st = "Thinking".into();
         }
-        let bash = self.items.iter().any(|i| matches!(&i.kind, Kind::Tool { name, done: None, .. } if name == "bash"));
+        let bash = self.items.iter().any(|i| matches!(&i.kind, Kind::Tool { name, done: None, wait: None, .. } if name == "bash"));
         let keys = match (self.steer.lock().map_or(0, |s| s.len()), bash) {
             (0, true) => "ctrl+b bg · esc stop",
             (0, false) => "esc interrupt",
@@ -3102,7 +3426,7 @@ impl Ui {
         let expand_lbl = if self.expand_tools { "ctrl+e collapse" } else { "ctrl+e expand" };
         let think_lbl = if self.expand { "ctrl+o hide think" } else { "ctrl+o think" };
         let mut extra = String::new();
-        for hint in ["F2 status", "ctrl+r history", expand_lbl, think_lbl, "/undo", "@file"] {
+        for hint in ["ctrl+p commands", "F2 status", "ctrl+r history", expand_lbl, think_lbl, "/undo", "@file"] {
             if vis(&extra) + 3 + vis(hint) <= rem {
                 extra.push_str(" · ");
                 extra.push_str(hint);
@@ -4068,11 +4392,11 @@ fn render(
                         .flat_map(|l| wrap(l, tw.saturating_sub(2)))
                         .collect();
                     let ms = start.elapsed().as_millis();
-                    let f = SPIN[(ms / 80) as usize % SPIN.len()];
+                    let f = spin(ms);
                     let scol = fg_rgb(purple_spectrum((ms as f64) / 2200.0));
                     v.push(String::new());
                     let label = trunc(&format!("Thinking… {secs:.0}s"), w.saturating_sub(5));
-                    let shim = shimmer_text(&label, ms, (164, 128, 224), (248, 236, 255));
+                    let shim = if still() { format!("{LAVENDER}{label}{RST}") } else { shimmer_text(&label, ms, (164, 128, 224), (248, 236, 255)) };
                     let hdr = format!("{ORCHID}✻{RST} {shim} {scol}{f}{RST}");
                     v.push(if vis(&hdr) > w { trunc_styled(&hdr, w) } else { hdr });
                     for r in &rows[rows.len().saturating_sub(4)..] {
@@ -4153,6 +4477,16 @@ fn render(
                     }
                 }
             }
+        }
+        // Folded into the group row.
+        Kind::Tool { grouped: true, .. } if !expand_tools => {}
+        Kind::Tool { name, input, wait: Some(st), .. } => {
+            v.push(String::new());
+            v.push(wait_line(name, input, st, w));
+        }
+        Kind::Group { start, stats, .. } => {
+            v.push(String::new());
+            v.push(group_line(*start, stats, w, expand_tools));
         }
         Kind::Tool { name, input, start, dur, tail, done, .. } => {
             v.push(String::new());
@@ -4947,12 +5281,7 @@ fn tool_lines_ex(
     // Build header with semantic icon, shimmering title while running, 350ms completion glow, inline pill & duration.
     let (icon, icon_col) = tool_badge(name);
     let flash = done_at.is_some_and(|t| t.elapsed() < TOOL_FLASH_DURATION);
-    let mut title_chars: Vec<char> = name.chars().collect();
-    if let Some(c) = title_chars.first_mut() {
-        *c = c.to_ascii_uppercase();
-    }
-    let title_full: String = title_chars.into_iter().collect();
-    let title = trunc(&title_full, w.saturating_sub(12).max(4));
+    let title = trunc(&tool_title(name), w.saturating_sub(12).max(4));
 
     let dur_str = match done {
         None => format!("{}s", start.elapsed().as_secs()),
@@ -4967,31 +5296,7 @@ fn tool_lines_ex(
     let meta_w = vis(&meta);
     let icon_w = vis(icon);
     let prefix_w = 2 + icon_w + 1 + vis(&title) + 2; // "<st> <icon> <title>()"
-    let sum = {
-        let s = tools::summary(name, input);
-        if !s.is_empty() {
-            s
-        } else if name == "symbol" {
-            let act = input["action"].as_str().unwrap_or("");
-            let target = input["query"]
-                .as_str()
-                .or_else(|| input["symbol"].as_str())
-                .or_else(|| input["path"].as_str())
-                .unwrap_or("");
-            format!("{act} {target}").trim().to_string()
-        } else if name == "memory" {
-            let act = input["action"].as_str().unwrap_or("");
-            let target = input["key"]
-                .as_str()
-                .or_else(|| input["topic"].as_str())
-                .or_else(|| input["note"].as_str())
-                .or_else(|| input["content"].as_str())
-                .unwrap_or("");
-            format!("{act} {target}").trim().to_string()
-        } else {
-            s
-        }
-    };
+    let sum = tool_arg(name, input);
     let arg_raw = sanitize_raw(&sum);
     let arg_budget = w.saturating_sub(prefix_w + meta_w);
     let arg = trunc(&arg_raw, arg_budget);
@@ -4999,9 +5304,9 @@ fn tool_lines_ex(
     let head = match done {
         None => {
             let ms = start.elapsed().as_millis();
-            let f = SPIN[(ms / 80) as usize % SPIN.len()];
+            let f = spin(ms);
             let scol = fg_rgb(purple_spectrum((ms as f64) / 2000.0));
-            let shim_title = shimmer_text(&title, ms, (196, 152, 255), (252, 240, 255));
+            let shim_title = if still() { format!("{LAVENDER}{title}{RST}") } else { shimmer_text(&title, ms, (196, 152, 255), (252, 240, 255)) };
             format!("{scol}{f}{RST} {icon_col}{icon}{RST} {BOLD}{shim_title}{PLUM_MUTED}({arg}){RST}{meta}")
         }
         Some((ok, _)) => {
@@ -5028,6 +5333,82 @@ fn tool_lines_ex(
         v.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
     }
     v
+}
+
+fn tool_title(name: &str) -> String {
+    let mut c = name.chars();
+    c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+}
+
+/// The call's argument summary, as shown in `Title(arg)`.
+fn tool_arg(name: &str, input: &Value) -> String {
+    let s = tools::summary(name, input);
+    let (keys, act): (&[&str], _) = match name {
+        _ if !s.is_empty() => return s,
+        "symbol" => (&["query", "symbol", "path"], input["action"].as_str()),
+        "memory" => (&["key", "topic", "note", "content"], input["action"].as_str()),
+        _ => return s,
+    };
+    let target = keys.iter().find_map(|k| input[*k].as_str()).unwrap_or("");
+    format!("{} {target}", act.unwrap_or("")).trim().to_string()
+}
+
+/// A call that is not running: queued (with why), awaiting approval, or never run.
+fn wait_line(name: &str, input: &Value, st: &CallState, w: usize) -> String {
+    let (glyph, col) = match st {
+        CallState::Queued(_) => ("○", PLUM_FAINT),
+        CallState::Approval => ("◐", YELLOW),
+        CallState::Denied => ("⊘", RED),
+        CallState::Skipped | CallState::Cancelled => ("–", PLUM_FAINT),
+    };
+    let (icon, icon_col) = tool_badge(name);
+    let title = trunc(&tool_title(name), w.saturating_sub(12).max(4));
+    let what = state_text(st);
+    let budget = w.saturating_sub(2 + vis(icon) + 1 + vis(&title) + 2 + 2 + vis(what));
+    let arg = trunc(&sanitize_raw(&tool_arg(name, input)), budget);
+    trunc_styled(&format!("{col}{glyph}{RST} {icon_col}{icon}{RST} {PLUM_MUTED}{title}({arg}){RST}  {col}{what}{RST}"), w)
+}
+
+/// One row for a group of calls: progress, elapsed time and the first failure.
+fn group_line(start: Instant, s: &GroupStats, w: usize, expanded: bool) -> String {
+    let elapsed = s.end.unwrap_or_else(Instant::now).duration_since(start);
+    let glyph = match s.end {
+        None => {
+            let ms = start.elapsed().as_millis();
+            format!("{}{}{RST}", fg_rgb(purple_spectrum(ms as f64 / 2000.0)), spin(ms))
+        }
+        Some(_) if s.failed + s.stopped > 0 => format!("{RED}{BOLD}✗{RST}"),
+        Some(_) => format!("{GREEN}{BOLD}✓{RST}"),
+    };
+    let mut meta = vec![];
+    if s.end.is_none() {
+        meta.push(format!("{}/{} done", s.done, s.calls));
+    }
+    if s.end.is_none() || !s.busy.is_zero() {
+        meta.push(fmt_dur(elapsed));
+    }
+    let overlap = s.busy.as_secs_f64() / elapsed.as_secs_f64().max(0.001);
+    if s.end.is_some() && overlap >= 1.3 {
+        meta.push(format!("{overlap:.1}× parallel"));
+    }
+    if s.failed > 0 {
+        meta.push(format!("{RED}{} failed{PLUM_MUTED}", s.failed));
+    }
+    if s.stopped > 0 {
+        meta.push(format!("{} not run", s.stopped));
+    }
+    let detail = match (s.failed > 0, s.detail.is_empty()) {
+        (true, _) => format!(" · {RED}✗ {}{RST}", s.detail),
+        (false, false) => format!(" · {}", s.detail),
+        (false, true) => format!(" · {}", s.kinds),
+    };
+    let hint = if expanded { "" } else { " · ctrl+e" };
+    let row = format!(
+        "{glyph} {BOLD}{LAVENDER}{} calls{RST}{PLUM_MUTED} · {}{detail}{RST}{PLUM_FAINT}{hint}{RST}",
+        s.calls,
+        meta.join(" · ")
+    );
+    trunc_styled(&row, w)
 }
 
 // ---- Rich Markdown & Lightweight Built-In Syntax Highlighting ----
@@ -6584,6 +6965,84 @@ mod tests {
     }
 
     #[test]
+    fn plugin_subcommands_complete_and_dispatch_locally() {
+        let (mut ui, rx) = test_ui();
+        for alias in ["/plugins", "/mods"] {
+            ui.set_input(&format!("{alias} ena"));
+            ui.on_key(key(KeyCode::Tab, KeyModifiers::NONE));
+            assert_eq!(ui.input.iter().collect::<String>(), format!("{alias} enable "));
+            assert!(ui.menu().is_empty());
+        }
+        ui.command("plugins help");
+        assert!(ui.items.iter().any(|it| matches!(&it.kind, Kind::Note(s) if s.contains("/plugins install"))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn presentation_preserves_drafts_and_existing_views() {
+        let (mut ui,_) = test_ui();
+        ui.set_input("draft");
+        let (tx,rx)=mpsc::channel();
+        ui.on_ev(Ev::Present(crate::agent::Presentation::Markdown("# Done".into()),tx.clone()));
+        rx.recv().unwrap().unwrap();
+        assert!(ui.frame(80,24).0.iter().any(|r|r.contains("Done")));
+        ui.on_ev(Ev::Present(crate::agent::Presentation::Timeline,tx));
+        assert!(rx.recv().unwrap().is_err());
+        ui.on_key(key(KeyCode::Esc,KeyModifiers::NONE));
+        assert_eq!(ui.input.iter().collect::<String>(),"draft");
+        let (tx,rx)=mpsc::channel();
+        ui.finish_preview(Instant::now(),Ok(vec!["late".into()]),Some(tx));
+        assert!(rx.recv().unwrap().is_err());
+        assert!(ui.panel.is_none());
+    }
+
+    #[test]
+    fn palette_timeline_and_split_screen() {
+        let (mut ui, rx) = test_ui();
+        ui.set_input("draft");
+        ui.on_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        ui.handle(Msg::Term(Event::Paste("tmln".into())));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(ui.panel, Some(Panel::Timeline { .. })));
+        assert_eq!(ui.input.iter().collect::<String>(), "draft");
+        ui.checkpoints = vec![CheckpointSummary {
+            id: 8,
+            msg_index: 0,
+            label: "edit".into(),
+            timestamp: 1,
+            files: vec!["abc".into()],
+            checks: vec![],
+        }];
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            ui.on_key(key(code, KeyModifiers::NONE))
+        }
+        assert!(rx.try_recv().is_err());
+        // Restoring waits for background work, and tests running in parallel
+        // start background jobs: wait for them, and retry if one slipped in.
+        let t = Instant::now();
+        let restored = loop {
+            while crate::agent::background_running() && t.elapsed() < Duration::from_secs(60) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            ui.panel = Some(Panel::Timeline { selected: 1, confirm: true });
+            ui.on_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+            match rx.try_recv() {
+                Err(_) if t.elapsed() < Duration::from_secs(60) => continue,
+                r => break r,
+            }
+        };
+        assert!(matches!(restored, Ok(Cmd::Restore(8, 0))));
+        ui.on_key(key(KeyCode::F(4), KeyModifiers::NONE));
+        for w in [40, 83, 84, 120] {
+            let rows = ui.frame(w, 24).0;
+            assert!(rows.iter().all(|l| vis(l) <= w));
+            if w >= 84 {
+                assert!(rows.iter().any(|l| l.contains("Waiting for file activity")))
+            }
+        }
+    }
+
+    #[test]
     fn local_panels_preserve_drafts_and_never_execute_history() {
         let (mut ui, rx) = test_ui();
         ui.hist = vec!["!echo hi".into(), "Review 文書".into(), "!echo hi".into()];
@@ -6953,7 +7412,7 @@ See [atom](https://example.com) now.";
         // Forked session preserves live items; /resume does not wipe before Ev::Session arrives.
         ui.items.push(Item::new(Kind::User("keep me".into())));
         let count_before = ui.items.len();
-        ui.on_ev(Ev::Session { id: "fork-1".into(), history: vec![("user", "x".into())], forked: true });
+        ui.on_ev(Ev::Session { id: "fork-1".into(), history: vec![Past::Said("user", "x".into())], forked: true });
         assert_eq!(ui.session, "fork-1");
         assert_eq!(ui.items.len(), count_before, "forked session must preserve live items");
 
@@ -6986,6 +7445,11 @@ See [atom](https://example.com) now.";
             id: "t1".into(),
             name: "mcp__very_long_server_name__very_long_tool_name".into(),
             input: json!({ "path": "src/tui.rs" }),
+            round: 0,
+            batch: None,
+            wait: None,
+            grouped: false,
+            queued: Instant::now(),
             start: Instant::now(),
             dur: Some(Duration::from_millis(125)),
             tail: String::new(),
@@ -7091,7 +7555,7 @@ See [atom](https://example.com) now.";
         assert!(matches!(crx.try_recv(), Ok(Cmd::Clear)));
 
         // Ev::Session followed by Ev::Info("undid ...") must NOT emit a spurious "resumed session" note.
-        ui.on_ev(Ev::Session { id: "s1".into(), history: vec![("user", "prev".into())], forked: false });
+        ui.on_ev(Ev::Session { id: "s1".into(), history: vec![Past::Said("user", "prev".into())], forked: false });
         ui.on_ev(Ev::Info("undid checkpoint (turn 2) · restored 1 file(s): a.rs".into()));
         let notes: Vec<&str> = ui
             .items
@@ -7382,7 +7846,7 @@ See [atom](https://example.com) now.";
         assert_eq!(drx.try_recv().ok(), Some('n'));
 
         // 4. Double-Esc quick rewind opens `/undo ` when idle with empty input and checkpoints.
-        ui.checkpoints = vec![CheckpointSummary {
+        ui.checkpoints = vec![CheckpointSummary { checks:vec![],
             id: 1,
             label: "before refactor".into(),
             msg_index: 2,
@@ -7459,7 +7923,7 @@ See [atom](https://example.com) now.";
         assert_eq!(drx.try_recv().ok(), Some('n'));
 
         // 6. Rewind hint toast clears immediately when non-Esc key cancels the double-Esc window.
-        ui.checkpoints = vec![CheckpointSummary {
+        ui.checkpoints = vec![CheckpointSummary { checks:vec![],
             id: 1,
             label: "cp".into(),
             msg_index: 0,
@@ -7836,5 +8300,135 @@ edited src/tui.rs
             .collect::<Vec<_>>()
             .join("\n");
         assert!(cost1.contains("pruned: ~18k tokens saved"), "expected pruned telemetry in /cost: {cost1}");
+    }
+
+    /// Eight calls finish out of order while the user types: one group row,
+    /// calls kept in the model's order, the failure easy to find.
+    #[test]
+    fn tool_group_collapses_into_one_row_in_call_order() {
+        let (mut ui, _rx) = test_ui();
+        ui.running = true;
+        let ids: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();
+        let input = |i: usize| json!({ "path": format!("src/a/very/deeply/nested/module/path/file_{i}.rs") });
+        for (i, id) in ids.iter().enumerate() {
+            let state = CallState::Queued(String::new());
+            ui.on_ev(Ev::Call { round: 7, id: id.clone(), name: "read".into(), input: input(i), batch: None, state });
+        }
+        let why = CallState::Queued("waiting for the edit to file_7.rs".into());
+        ui.on_ev(Ev::Call { round: 7, id: "c7".into(), name: "read".into(), input: input(7), batch: None, state: why });
+        for i in [5, 0, 2, 6, 1] {
+            ui.on_ev(Ev::Tool { round: 7, id: ids[i].clone(), name: "read".into(), input: input(i) });
+            ui.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+            let out = if i == 2 { "error: no such file" } else { "fn main() {}" };
+            ui.on_ev(Ev::ToolOut { id: ids[i].clone(), ok: i != 2, out: out.into() });
+        }
+        assert_eq!(ui.input.iter().collect::<String>(), "xxxxx");
+        let order: Vec<String> = ui
+            .items
+            .iter()
+            .map(|i| match &i.kind {
+                Kind::Group { .. } => "group".into(),
+                Kind::Tool { id, .. } => id.clone(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(order, ["group", "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"]);
+        for (w, h) in [(20, 10), (40, 14), (80, 24)] {
+            let (rows, _) = ui.frame(w, h);
+            for r in &rows {
+                assert!(vis(r) <= w, "w={w} overflowed: {:?}", strip_ansi(r));
+            }
+            let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
+            assert_eq!(text.matches("calls").count(), 1, "calls fold into one row at w={w}: {text}");
+        }
+        let (rows, _) = ui.frame(120, 24);
+        let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
+        assert!(text.contains("8 calls · 5/8 done") && text.contains("1 failed"), "{text}");
+        assert!(text.contains("file_2.rs): error: no such file"), "first failure shown: {text}");
+
+        // The rest never run: the group settles with every call accounted for.
+        ui.on_ev(Ev::Done);
+        let (rows, _) = ui.frame(120, 24);
+        let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
+        assert!(text.contains("✗ 8 calls") && text.contains("1 failed · 3 not run"), "{text}");
+
+        // Expanded, each call shows its own row with its state.
+        ui.toggle_expand_tools();
+        let (rows, _) = ui.frame(120, 40);
+        let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
+        assert!(text.contains("file_7.rs)  skipped") && text.contains("Read(src"), "{text}");
+        ui.toggle_expand_tools();
+
+        // The tool view opens on the failure and shows its arguments and output.
+        ui.command("tools");
+        assert!(matches!(ui.panel, Some(Panel::Tools { selected: 2, detail: None })));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        let (rows, _) = ui.frame(80, 30);
+        let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
+        for want in ["call 3 of 8", "Arguments", "Output", "error: no such file"] {
+            assert!(text.contains(want), "missing {want}: {text}");
+        }
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(ui.panel, Some(Panel::Tools { detail: None, .. })));
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ui.panel.is_none());
+    }
+
+    #[test]
+    fn resumed_sessions_keep_tool_groups_readable() {
+        let (mut ui, _rx) = test_ui();
+        let call = |id: &str, path: &str, r: Option<(bool, &str)>| Past::Call {
+            round: 40,
+            id: id.into(),
+            name: "read".into(),
+            input: json!({ "path": path }),
+            result: r.map(|(ok, o)| (ok, o.to_string())),
+        };
+        let history = vec![
+            Past::Said("user", "look around".into()),
+            call("a", "src/a.rs", Some((true, "fn a() {}"))),
+            call("b", "src/b.rs", Some((false, "src/b.rs: No such file or directory"))),
+            call("c", "src/c.rs", None),
+            Past::Said("assistant", "b is missing".into()),
+        ];
+        ui.on_ev(Ev::Session { id: "s9".into(), history, forked: false });
+        let kinds: Vec<&str> = ui
+            .items
+            .iter()
+            .map(|i| match &i.kind {
+                Kind::User(_) => "user",
+                Kind::Group { .. } => "group",
+                Kind::Tool { .. } => "tool",
+                Kind::Text(_) => "text",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "group", "tool", "tool", "tool", "text"]);
+        let (rows, _) = ui.frame(100, 20);
+        let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
+        assert!(text.contains("✗ 3 calls · 1 failed · 1 not run · ✗ Read(src/b.rs): src/b.rs: No such file"), "{text}");
+        assert!(!text.contains("0ms"), "no made-up timing for resumed calls: {text}");
+    }
+
+    #[test]
+    fn group_row_reports_how_much_the_calls_overlapped() {
+        let now = Instant::now();
+        let start = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        let stats = GroupStats { calls: 4, done: 4, busy: Duration::from_secs(4), end: Some(now), kinds: "grep 4".into(), ..Default::default() };
+        let row = strip_ansi(&group_line(start, &stats, 120, false));
+        assert!(row.starts_with("✓ 4 calls · 1.0s · 4.0× parallel · grep 4"), "{row}");
+    }
+
+    #[test]
+    fn tool_view_explains_calls_it_cannot_cancel() {
+        let (mut ui, _rx) = test_ui();
+        ui.on_ev(Ev::Tool { round: 1, id: "nope".into(), name: "bash".into(), input: json!({ "command": "make" }) });
+        ui.command("tools");
+        ui.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("can't be cancelled on its own")));
+        assert!(ui.stopping.is_empty());
+        ui.on_ev(Ev::ToolOut { id: "nope".into(), ok: true, out: "ok".into() });
+        ui.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("only a running call")));
     }
 }

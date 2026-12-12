@@ -572,7 +572,7 @@ impl Server {
         }
         let r = match req.send_string(&msg.to_string()) {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => return Err(format!("HTTP {code}: {}", cut(&r.into_string().unwrap_or_default(), 300))),
+            Err(crate::http::Error::Status(code, r)) => return Err(format!("HTTP {code}: {}", cut(&r.into_string().unwrap_or_default(), 300))),
             Err(e) => return Err(e.to_string()),
         };
         if let Some(s) = r.header("mcp-session-id") {

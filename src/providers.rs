@@ -371,11 +371,11 @@ fn answers(base: &str) -> bool {
                 .ok()
                 .is_some_and(|v| v.get("data").is_some() || v.get("models").is_some())
         }
-        Err(ureq::Error::Status(401, r)) => {
+        Err(crate::http::Error::Status(401, r)) => {
             let _ = r.into_string();
             true
         }
-        Ok(r) | Err(ureq::Error::Status(_, r)) => {
+        Ok(r) | Err(crate::http::Error::Status(_, r)) => {
             let _ = r.into_string();
             false
         }
