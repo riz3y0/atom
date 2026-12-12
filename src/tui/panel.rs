@@ -226,6 +226,16 @@ impl Ui {
         });
         match (detail.as_mut(), code) {
             (_, KeyCode::F(2)) | (None, KeyCode::Esc) => return false,
+            (_, KeyCode::Char('c')) => {
+                let out = all.get(*selected).and_then(|k| match k {
+                    Kind::Tool { wait: None, done: Some((_, out)), .. } => Some(out.clone()),
+                    _ => None,
+                });
+                match out {
+                    Some(o) => self.copy(&o, "tool output"),
+                    None => self.show_toast("this call has no output yet", true),
+                }
+            }
             // Stop one call; Esc still interrupts the whole turn.
             (_, KeyCode::Char('x')) => match running {
                 Some((id, label)) if crate::agent::cancel_call(&id) => {
@@ -530,7 +540,7 @@ impl Ui {
                         let top = top.min(body.len().saturating_sub(space + 1));
                         rows.extend(body.into_iter().skip(top).take(space + 1));
                         self.panel = Some(Panel::Tools { selected, detail: Some(top) });
-                        hint = "↑↓ scroll   o open file   x cancel call   Enter/Esc back";
+                        hint = "↑↓ scroll   c copy output   o open file   x cancel call   Enter/Esc back";
                     }
                     None => {
                         let running = all.iter().filter(|k| matches!(k, Kind::Tool { wait: None, done: None, .. })).count();
@@ -559,7 +569,7 @@ impl Ui {
                         let at = list.iter().position(|(_, c)| *c == Some(selected)).unwrap_or(0);
                         let start = at.saturating_sub(space / 2).min(list.len().saturating_sub(space));
                         rows.extend(list.into_iter().skip(start).take(space).map(|(r, _)| r));
-                        hint = "↑↓ select   Enter details   f next failure   x cancel call   o open file   Esc close";
+                        hint = "↑↓ select   Enter details   f next failure   c copy output   x cancel   o open file   Esc close";
                     }
                 }
             }

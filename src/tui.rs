@@ -13,7 +13,7 @@ use crate::providers::{self, Provider};
 use crate::tools::{self, CheckpointSummary};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
@@ -543,7 +543,7 @@ const COMMANDS: [(&str, &str, bool); 44] = [
     ("undo", "revert files and conversation to a checkpoint", true),
     ("rewind", "alias for /undo: rewind to a checkpoint", true),
     ("checkpoints", "list saved file checkpoints", false),
-    ("copy", "copy last reply (or /copy code)", false),
+    ("copy", "copy last reply · code · output · all (or drag over text)", false),
     ("diff", "show workspace git diff summary", false),
     ("review", "adversarial diff review (bugs, edge cases, callers)", false),
     ("map", "show ranked PageRank repo-map & symbols", false),
@@ -562,7 +562,7 @@ const COMMANDS: [(&str, &str, bool); 44] = [
     ("exit", "quit (resume later with atom -c)", false),
 ];
 
-const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
+const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · drag over text to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
 enum Msg {
     Preview(Instant, Res<Vec<String>>, Option<mpsc::Sender<Res<()>>>),
@@ -802,6 +802,44 @@ enum Kind {
     Error(String),
 }
 
+/// A mouse selection: (transcript line, display column) where it started and ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Select {
+    anchor: (usize, usize),
+    head: (usize, usize),
+    dragging: bool,
+}
+
+impl Select {
+    fn span(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+    }
+}
+
+/// Where the transcript was drawn: first screen row, first transcript line, rows and width.
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewMap {
+    top: usize,
+    start: usize,
+    rows: usize,
+    width: usize,
+}
+
+/// Split plain text at display columns: before `from`, `from..to`, and the rest.
+fn split_cols(s: &str, from: usize, to: usize) -> (String, String, String) {
+    let (mut a, mut b, mut c) = (String::new(), String::new(), String::new());
+    let mut col = 0;
+    for ch in s.chars() {
+        match col {
+            n if n < from => a.push(ch),
+            n if n < to => b.push(ch),
+            _ => c.push(ch),
+        }
+        col += ch.width().unwrap_or(0);
+    }
+    (a, b, c)
+}
+
 /// What a group row shows, recomputed when one of its calls changes.
 #[derive(Clone, Default, PartialEq)]
 struct GroupStats {
@@ -1013,6 +1051,10 @@ struct Ui {
     reduced_motion: bool,
     /// Calls the user asked to cancel that haven't stopped yet.
     stopping: Vec<String>,
+    /// Text selected with the mouse in the transcript, and where the
+    /// transcript sits on screen to map the mouse to it.
+    select: Option<Select>,
+    view_map: ViewMap,
     /// Cached workspace file list for `@file` autocomplete.
     files: Vec<String>,
     files_loaded_at: Option<Instant>,
@@ -1112,6 +1154,8 @@ impl Ui {
             preview_at: None,
             reduced_motion: std::env::var_os("ATOM_REDUCED_MOTION").is_some_and(|s| s != "0"),
             stopping: vec![],
+            select: None,
+            view_map: ViewMap::default(),
             files: vec![],
             files_loaded_at: None,
             files_loading: false,
@@ -1637,6 +1681,40 @@ impl Ui {
                 self.panel_key(KeyEvent::new(key, KeyModifiers::NONE));
             }
             Msg::Term(Event::Mouse(m)) => match m.kind {
+                // Drag to select transcript text; it's copied on release.
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let v = self.view_map;
+                    let r = m.row as usize;
+                    self.select = (r >= v.top && r < v.top + v.rows).then(|| {
+                        let p = self.point(m.column, m.row);
+                        Select { anchor: p, head: p, dragging: true }
+                    });
+                }
+                MouseEventKind::Drag(MouseButton::Left) if self.select.is_some_and(|s| s.dragging) => {
+                    let v = self.view_map;
+                    let r = m.row as usize;
+                    // Past the top or bottom edge: scroll so the selection can grow.
+                    if r < v.top {
+                        self.scroll += 1;
+                    } else if r >= v.top + v.rows {
+                        self.scroll = self.scroll.saturating_sub(1);
+                    }
+                    let p = self.point(m.column, m.row);
+                    if let Some(s) = &mut self.select {
+                        s.head = p;
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    if let Some(s) = self.select.filter(|s| s.dragging) {
+                        let text = self.selected_text(s);
+                        if s.anchor == s.head || text.is_empty() {
+                            self.select = None;
+                        } else {
+                            self.select = Some(Select { dragging: false, ..s });
+                            self.copy(&text, "selection");
+                        }
+                    }
+                }
                 MouseEventKind::ScrollUp => {
                     if let Some(ask) = &mut self.ask {
                         ask.scroll = ask.scroll.saturating_sub(3);
@@ -1654,6 +1732,7 @@ impl Ui {
                 _ => {}
             },
             Msg::Term(Event::Resize(..)) => {
+                self.select = None;
                 self.prev.clear();
                 self.prev_cursor = None;
             }
@@ -2023,10 +2102,16 @@ impl Ui {
                     .collect();
             }
             if let Some(q) = s.strip_prefix("/copy ").map(str::trim) {
-                if "code".starts_with(q) {
-                    return vec![entry("/copy code".into(), "copy the last fenced code block".into(), true)];
-                }
-                return vec![];
+                let q = q.to_lowercase();
+                return [
+                    ("code", "copy the last fenced code block"),
+                    ("output", "copy the last tool output"),
+                    ("all", "copy the conversation as text"),
+                ]
+                .iter()
+                .filter(|(n, _)| n.starts_with(&q))
+                .map(|(n, d)| entry(format!("/copy {n}"), d.to_string(), true))
+                .collect();
             }
             if s.contains(char::is_whitespace) {
                 return vec![];
@@ -2077,6 +2162,12 @@ impl Ui {
     fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
+        // With text selected, Ctrl+C copies it (instead of interrupting); any key clears it.
+        let sel = self.select.take();
+        if let Some(sel) = sel.filter(|_| ctrl && k.code == KeyCode::Char('c')) {
+            let text = self.selected_text(sel);
+            return self.copy(&text, "selection");
+        }
 
         // 1. Isolated approval modal.
         if self.ask.is_some() {
@@ -2443,6 +2534,7 @@ impl Ui {
     }
 
     fn toggle_expand_tools(&mut self) {
+        self.select = None;
         self.expand_tools = !self.expand_tools;
         for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Tool { .. } | Kind::Group { .. })) {
             it.invalidate();
@@ -2983,24 +3075,76 @@ impl Ui {
     }
 
     fn copy_last(&mut self, arg: &str) {
-        let last = self.items.iter().rev().find_map(|it| match &it.kind {
+        let reply = self.items.iter().rev().find_map(|it| match &it.kind {
             Kind::Text(t) if !t.trim().is_empty() => Some(t.as_str()),
             _ => None,
         });
-        let Some(reply) = last else {
-            return self.note("nothing to copy yet");
-        };
-        let (text, what) = if arg.eq_ignore_ascii_case("code") {
-            match extract_last_code_block(reply) {
+        let (text, what) = match arg.to_lowercase().as_str() {
+            "" | "reply" => match reply {
+                Some(r) => (r.trim().to_string(), "reply"),
+                None => return self.note("nothing to copy yet"),
+            },
+            "code" => match reply.and_then(extract_last_code_block) {
                 Some(code) => (code, "code block"),
                 None => return self.note("no fenced code block in the last reply"),
+            },
+            "output" => {
+                let out = self.items.iter().rev().find_map(|it| match &it.kind {
+                    Kind::Tool { wait: None, done: Some((_, out)), .. } => Some(out.clone()),
+                    _ => None,
+                });
+                match out {
+                    Some(o) => (o, "tool output"),
+                    None => return self.note("no tool output yet"),
+                }
             }
-        } else {
-            (reply.trim().to_string(), "reply")
+            "all" => {
+                let parts: Vec<String> = self
+                    .items
+                    .iter()
+                    .filter_map(|it| match &it.kind {
+                        Kind::User(t) => Some(format!("> {}", t.trim().replace('\n', "\n> "))),
+                        Kind::Text(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    return self.note("nothing to copy yet");
+                }
+                (parts.join("\n\n"), "conversation")
+            }
+            _ => return self.note("/copy copies the last reply · /copy code · /copy output · /copy all · or drag over text"),
         };
-        let n = text.chars().count();
-        copy_to_clipboard(&text);
-        self.show_toast(format!("copied {n} chars ({what}) to clipboard"), false);
+        self.copy(&text, what);
+    }
+
+    /// Put text on the clipboard and say what was copied.
+    fn copy(&mut self, text: &str, what: &str) {
+        if text.is_empty() {
+            return;
+        }
+        copy_to_clipboard(text);
+        self.show_toast(format!("copied {} chars ({what})", text.chars().count()), false);
+    }
+
+    /// The transcript point under the mouse, kept inside the transcript.
+    fn point(&self, col: u16, row: u16) -> (usize, usize) {
+        let v = self.view_map;
+        let r = (row as usize).saturating_sub(v.top).min(v.rows.saturating_sub(1));
+        (v.start + r, (col as usize).min(v.width.saturating_sub(1)))
+    }
+
+    /// The selected transcript text, as plain text without trailing spaces.
+    fn selected_text(&self, sel: Select) -> String {
+        let ((s, sc), (e, ec)) = sel.span();
+        let lines = self.items.iter().flat_map(|it| it.lines.iter()).enumerate().skip(s).take(e + 1 - s);
+        let picked: Vec<String> = lines
+            .map(|(n, l)| {
+                let (from, to) = (if n == s { sc } else { 0 }, if n == e { ec + 1 } else { usize::MAX });
+                split_cols(&strip_ansi(l), from, to).1.trim_end().to_string()
+            })
+            .collect();
+        picked.join("\n").trim_matches('\n').to_string()
     }
 
     /// Runs the cooked-mode login prompt on the main screen, then swaps the provider.
@@ -3100,6 +3244,18 @@ impl Ui {
         let body = h.saturating_sub(fixed_chrome + boxed.len());
         let left=if self.workspace.is_some() && w>=84{w*3/5}else{w};
         let mut view = self.viewport(left, body);
+        (self.view_map.top, self.view_map.width) = (1 + usize::from(show_rule), left);
+        if let Some(sel) = self.select {
+            let ((s, sc), (e, ec)) = sel.span();
+            for (j, row) in view.iter_mut().enumerate() {
+                let n = self.view_map.start + j;
+                if (s..=e).contains(&n) {
+                    let (from, to) = (if n == s { sc } else { 0 }, if n == e { ec + 1 } else { usize::MAX });
+                    let (a, b, c) = split_cols(&strip_ansi(row), from, to);
+                    *row = format!("{a}\x1b[7m{b}{RST}{c}");
+                }
+            }
+        }
         if left<w {self.split_workspace(&mut view,left,w-left-3)}
         let mut overlay = self.menu_rows(w, body);
         if overlay.is_empty() {
@@ -4065,6 +4221,7 @@ impl Ui {
         self.scroll = self.scroll.min(total.saturating_sub(rows));
         let end = total - self.scroll;
         let start = end.saturating_sub(rows);
+        (self.view_map.start, self.view_map.rows) = (start, rows);
         let mut out = Vec::with_capacity(rows);
         let mut at = 0;
         for it in &self.items {
@@ -4143,7 +4300,19 @@ fn slice_viewport_width(chars: &[char], cur: usize, avail: usize) -> (String, us
     (shown, w_before)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests read what would have been copied; the real clipboard is never touched.
+    static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(test)]
+fn copy_to_clipboard(text: &str) {
+    COPIED.with(|c| *c.borrow_mut() = text.to_string());
+}
+
 /// Copy text to clipboard via OSC 52 + best-effort native clipboard tool.
+#[cfg(not(test))]
 fn copy_to_clipboard(text: &str) {
     // 1. OSC 52 (works over SSH/tmux/modern terminals, capped at ~74KB encoded).
     if std::env::var("TERM").ok().as_deref() != Some("dumb") && text.len() <= 55_000 {
@@ -8430,5 +8599,73 @@ edited src/tui.rs
         ui.on_ev(Ev::ToolOut { id: "nope".into(), ok: true, out: "ok".into() });
         ui.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("only a running call")));
+    }
+
+    fn mouse(ui: &mut Ui, kind: MouseEventKind, column: usize, row: usize) {
+        let m = crossterm::event::MouseEvent { kind, column: column as u16, row: row as u16, modifiers: KeyModifiers::NONE };
+        ui.handle(Msg::Term(Event::Mouse(m)));
+    }
+
+    fn copied() -> String {
+        COPIED.with(|c| c.borrow().clone())
+    }
+
+    #[test]
+    fn dragging_over_the_transcript_selects_and_copies_it() {
+        let (mut ui, _rx) = test_ui();
+        ui.items.push(Item::new(Kind::User("hello world".into())));
+        ui.items.push(Item::new(Kind::Text("first line\nsecond line".into())));
+        let (rows, _) = ui.frame(60, 20);
+        let plain: Vec<String> = rows.iter().map(|r| strip_ansi(r)).collect();
+        let r1 = plain.iter().position(|r| r.contains("first line")).unwrap();
+        let r2 = plain.iter().position(|r| r.contains("second line")).unwrap();
+        // Mouse columns are display columns, not bytes (`●` is one column, three bytes).
+        let c1 = vis(&plain[r1][..plain[r1].find("first").unwrap()]);
+        let c2 = vis(&plain[r2][..plain[r2].find("second").unwrap()]) + "second".len() - 1;
+        mouse(&mut ui, MouseEventKind::Down(MouseButton::Left), c1, r1);
+        mouse(&mut ui, MouseEventKind::Drag(MouseButton::Left), c2, r2);
+        mouse(&mut ui, MouseEventKind::Up(MouseButton::Left), c2, r2);
+        assert_eq!(copied(), "first line\n  second");
+        assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("copied 19 chars (selection)")));
+        // The selection stays highlighted until the next key.
+        let (rows, _) = ui.frame(60, 20);
+        assert!(rows[r1].contains("\x1b[7mfirst line") && rows[r2].contains("\x1b[7m  second"), "{:?}", &rows[r1..=r2]);
+        // Ctrl+C copies the selection instead of interrupting or quitting.
+        COPIED.with(|c| c.borrow_mut().clear());
+        ui.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(copied(), "first line\n  second");
+        assert!(ui.select.is_none() && ui.ctrl_c_at.is_none() && !ui.quit);
+        // A click without a drag selects nothing.
+        mouse(&mut ui, MouseEventKind::Down(MouseButton::Left), c1, r1);
+        mouse(&mut ui, MouseEventKind::Up(MouseButton::Left), c1, r1);
+        assert!(ui.select.is_none());
+    }
+
+    #[test]
+    fn copy_command_takes_a_reply_code_output_or_everything() {
+        let (mut ui, _rx) = test_ui();
+        ui.copy_last("output");
+        assert!(ui.items.last().is_some_and(|i| matches!(&i.kind, Kind::Note(n) if n.contains("no tool output"))));
+        ui.items.push(Item::new(Kind::User("run it\nplease".into())));
+        ui.on_ev(Ev::Tool { round: 1, id: "b".into(), name: "bash".into(), input: json!({ "command": "make" }) });
+        ui.on_ev(Ev::ToolOut { id: "b".into(), ok: true, out: "built 3 targets".into() });
+        ui.items.push(Item::new(Kind::Text("Done:\n```sh\nmake install\n```".into())));
+        for (arg, want) in [
+            ("", "Done:\n```sh\nmake install\n```"),
+            ("code", "make install"),
+            ("output", "built 3 targets"),
+            ("all", "> run it\n> please\n\nDone:\n```sh\nmake install\n```"),
+        ] {
+            ui.copy_last(arg);
+            assert_eq!(copied(), want, "/copy {arg}");
+        }
+        ui.set_input("/copy o");
+        assert_eq!(ui.menu().iter().map(|e| e.label.clone()).collect::<Vec<_>>(), ["/copy output"]);
+        // The tool view copies the selected call's output.
+        COPIED.with(|c| c.borrow_mut().clear());
+        ui.set_input("");
+        ui.command("tools");
+        ui.on_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(copied(), "built 3 targets");
     }
 }
