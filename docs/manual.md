@@ -44,6 +44,7 @@ All providers' models are in one `/model` list: pick a name and atom switches to
 | `ctrl+e` / `alt+e` | expand or collapse tool outputs, diffs and call groups (`ctrl+e` when input is empty, `alt+e` anytime) |
 | `ctrl+o` | expand reasoning |
 | `ctrl+v` | paste a clipboard image |
+| `ctrl+g` or `/enhance [text]` | optional prompt enhancer: your current model rewrites the draft into a task atom can finish in one go (goal, files, what done looks like, how to verify, independent steps), using the project layout, past checks and the last few messages. The rewrite replaces the draft for you to review and send; `ctrl+g` again restores yours, or cancels while it's working |
 | drag over the transcript | select text; it's copied when you release (`ctrl+c` copies it again). Hold Shift while dragging to use your terminal's own selection instead |
 | `/copy` | copy the last reply; `/copy code` its last code block, `/copy output` the last tool output, `/copy all` the conversation. In `/tools`, `c` copies the selected call's output |
 | `ctrl+y` | yank text killed with `ctrl+u`/`k`/`w` or `alt+d` |

@@ -4,6 +4,7 @@
 mod panel;
 mod workspace;
 mod preview;
+mod enhance;
 use panel::Panel;
 use crate::agent::VerifiedLedger;
 use crate::Res;
@@ -515,8 +516,9 @@ struct Entry {
 }
 
 /// (name, description, takes an argument)
-const COMMANDS: [(&str, &str, bool); 44] = [
+const COMMANDS: [(&str, &str, bool); 45] = [
     ("tools", "tool calls · status, arguments, output, diffs", false),
+    ("enhance", "rewrite a prompt so atom can do it in one go · ctrl+g", true),
     ("context", "inspect request · system, tools or message number", false),
     ("pin", "keep a session instruction across compaction", true),
     ("unpin", "remove a pin by number", true),
@@ -562,13 +564,15 @@ const COMMANDS: [(&str, &str, bool); 44] = [
     ("exit", "quit (resume later with atom -c)", false),
 ];
 
-const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · drag over text to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
+const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · ctrl+g enhances your prompt · drag over text to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
 enum Msg {
     Preview(Instant, Res<Vec<String>>, Option<mpsc::Sender<Res<()>>>),
     Term(Event),
     Ev(Ev),
     ImagePasted(Result<String, String>),
+    /// A prompt rewrite for the draft it was asked for.
+    Enhanced(String, Res<String>),
     FilesLoaded(Vec<String>),
     DiscoveryDone,
 }
@@ -1055,6 +1059,11 @@ struct Ui {
     /// transcript sits on screen to map the mouse to it.
     select: Option<Select>,
     view_map: ViewMap,
+    /// The agent's request config, a prompt being enhanced (draft, cancel),
+    /// and the last rewrite (original, rewrite) so it can be undone.
+    live: Option<Config>,
+    enhancing: Option<(String, Arc<AtomicBool>)>,
+    enhanced: Option<(String, String)>,
     /// Cached workspace file list for `@file` autocomplete.
     files: Vec<String>,
     files_loaded_at: Option<Instant>,
@@ -1156,6 +1165,9 @@ impl Ui {
             stopping: vec![],
             select: None,
             view_map: ViewMap::default(),
+            live: None,
+            enhancing: None,
+            enhanced: None,
             files: vec![],
             files_loaded_at: None,
             files_loading: false,
@@ -1749,6 +1761,7 @@ impl Ui {
                 self.splice_input(&format!("{lead}{formatted} "));
             }
             Msg::ImagePasted(Err(e)) => self.note(e),
+            Msg::Enhanced(draft, res) => self.enhanced(draft, res),
             Msg::FilesLoaded(list) => {
                 self.files = list;
                 self.files_loaded_at = Some(Instant::now());
@@ -1873,6 +1886,9 @@ impl Ui {
                 self.o.fast = s.fast;
                 self.o.anthropic = s.anthropic;
                 self.o.slim = s.slim;
+                if let Some(c) = s.cfg {
+                    self.live = Some((*c.0).clone());
+                }
             }
             Ev::Session { id, history, forked } => {
                 self.session = id;
@@ -2249,6 +2265,7 @@ impl Ui {
                 self.prev.clear();
                 self.prev_cursor = None;
             }
+            KeyCode::Char('g') if ctrl && !alt => self.enhance_key(),
             KeyCode::Char('o') if ctrl && !alt => {
                 self.expand = !self.expand;
                 for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Think { .. })) {
@@ -2885,6 +2902,11 @@ impl Ui {
             "timeline" => self.panel = Some(Panel::Timeline { selected: 0, confirm: false }),
             "status" => self.panel = Some(Panel::Session { top: 0 }),
             "tools" => self.panel = Some(self.tools_panel()),
+            "enhance" => {
+                // The rewrite replaces what's in the composer, so the draft goes there first.
+                self.set_input(arg);
+                self.enhance(arg.to_string());
+            }
             "help" | "?" => {
                 for (n, d, _) in COMMANDS {
                     self.note(format!("/{n:<12} {d}"));
@@ -3571,6 +3593,10 @@ impl Ui {
         let rem = w.saturating_sub(lead_w + 1);
         if rem < 4 {
             return format!("  {astyle}{auto}{RST}");
+        }
+        if self.enhancing.is_some() {
+            let msg = trunc("✦ enhancing your prompt… · ctrl+g cancels", rem.saturating_sub(3));
+            return format!("  {astyle}{auto}{RST}{PLUM_FAINT} · {RST}{ORCHID}{msg}{RST}");
         }
         if self.scroll > 0 {
             let sc = format!("↑ {} line{}", self.scroll, if self.scroll == 1 { "" } else { "s" });
@@ -7111,7 +7137,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn test_ui() -> (Ui, mpsc::Receiver<Cmd>) {
+    pub(super) fn test_ui() -> (Ui, mpsc::Receiver<Cmd>) {
         let (ctx, crx) = mpsc::channel::<Cmd>();
         let auto = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -8422,6 +8448,7 @@ edited src/tui.rs
             fast: false,
             anthropic: false,
             slim: true,
+            cfg: None,
         }));
         assert!(ui.o.slim);
         for w in [20, 40, 60, 80, 120] {
@@ -8438,6 +8465,7 @@ edited src/tui.rs
             fast: false,
             anthropic: false,
             slim: false,
+            cfg: None,
         }));
         assert!(!ui.o.slim);
         assert!(!strip_ansi(&ui.header(100)).contains("slim"));

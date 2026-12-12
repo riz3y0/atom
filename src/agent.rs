@@ -125,6 +125,18 @@ pub struct SessionState {
     pub fast: bool,
     pub anthropic: bool,
     pub slim: bool,
+    /// The request config in use, for side requests the UI makes (the prompt enhancer).
+    pub cfg: Option<LiveCfg>,
+}
+
+/// A config that is never printed: it carries credentials.
+#[derive(Clone)]
+pub struct LiveCfg(pub Arc<Config>);
+
+impl std::fmt::Debug for LiveCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveCfg")
+    }
 }
 
 pub enum Cmd {
@@ -1611,6 +1623,7 @@ impl Agent {
             fast: self.api.cfg.fast,
             anthropic: self.anthropic(),
             slim: self.slim_active(),
+            cfg: Some(LiveCfg(Arc::new(self.api.cfg.clone()))),
         }
     }
 
