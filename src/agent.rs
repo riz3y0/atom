@@ -2108,6 +2108,30 @@ impl Agent {
         let _ = f.write_all(s.as_bytes());
     }
 
+    /// Whether the tool rules are due again: never restated, or `gap` tokens
+    /// of conversation since they last were.
+    fn card_due(&self, gap: u64) -> bool {
+        let mut n = 0;
+        for m in self.msgs.iter().rev() {
+            let blocks = m["content"].as_array().into_iter().flatten();
+            if blocks.into_iter().any(|b| b["text"].as_str().is_some_and(|t| t.starts_with(CARD))) {
+                return false;
+            }
+            n += estimate_msg_tokens(m);
+            if n >= gap {
+                return true;
+            }
+        }
+        true
+    }
+
+    /// The tool rules for the end of `blocks`, when they're due.
+    fn card(&self, blocks: &mut Vec<Value>, gap: u64) {
+        if self.card_due(gap) {
+            blocks.push(text(if tools::code_mode() { CARD_CODE } else { CARD_TOOLS }.into()));
+        }
+    }
+
     fn push(&mut self, role: &str, mut blocks: Vec<Value>) {
         if role == "user" && !self.sub {
             // Announce finished background work so the model needn't poll.
@@ -2159,7 +2183,8 @@ impl Agent {
             self.tctx.begin_checkpoint(&label, self.msgs.len());
         }
         self.goal = prompt.chars().take(400).collect();
-        let blocks = self.attach(prompt, emit);
+        let mut blocks = self.attach(prompt, emit);
+        self.card(&mut blocks, 1_500);
         self.push("user", blocks);
         // Persist immediately after pushing user prompt so a mid-turn crash never loses it.
         self.save_or_emit(emit);
@@ -3654,6 +3679,8 @@ impl Agent {
     fn run_inner(&mut self, emit: Emit) {
         // Identical failing calls in this turn, to break retry loops.
         let mut fails: HashMap<String, u32> = HashMap::new();
+        // Calls this turn that did a dedicated tool's job through bash or python.
+        let mut misroutes = 0usize;
         let mut overflowed = false;
         let mut rounds: usize = 0;
         let mut edited_code_files: BTreeSet<String> = BTreeSet::new();
@@ -4080,8 +4107,19 @@ impl Agent {
                         }
                     }
                 }
+                // Say which tool to use at the moment it was bypassed: a rule
+                // in the system prompt alone fades over a long conversation.
+                let route = match tools::misroute(name, &c["input"]).filter(|_| result.is_some()) {
+                    Some(hint) => {
+                        misroutes += 1;
+                        let again = if misroutes >= 3 { format!(" ({misroutes} times this turn: follow the tool routing rules)") } else { String::new() };
+                        format!("\n[atom: {hint}{again}]")
+                    }
+                    None => String::new(),
+                };
                 let res = match result {
                     Some((false, mut out)) => {
+                        out += &route;
                         consecutive_failures += 1;
                         let failure = recovery::classify(name, &out);
                         if let Some(next) = failure.advice(name) {
@@ -4101,6 +4139,7 @@ impl Agent {
                         tool_result(id, out, true)
                     }
                     Some((true, mut out)) => {
+                        out += &route;
                         if pure_poll_round && consec_polls == 2 && idx == last_call_idx {
                             out += "\n[atom: STOP polling subagents/jobs! Background agents and jobs push their results automatically when they finish — even if you end your turn. Either do other productive work right now, or stop calling tools and let them wake you.]";
                         }
@@ -4187,6 +4226,8 @@ impl Agent {
             if !self.sub && ledger_updated {
                 emit(Ev::Verified(self.evidence()));
             }
+            // Long turns pile up context after the rules: restate them now and then.
+            self.card(&mut results, 10_000);
             self.push("user", results);
             if halt || self.cancel.load(Relaxed) {
                 self.interrupted = true;
@@ -4216,8 +4257,13 @@ impl Agent {
                     .compact_status()
                     .map(|s| format!(" {s}"))
                     .unwrap_or_default();
+                let route_tail = if misroutes > 0 && !tools::code_mode() {
+                    " Use the dedicated tools (read, grep, glob, edit, write, files) directly, not bash or python wrappers."
+                } else {
+                    ""
+                };
                 let note = format!(
-                    "[atom: {rounds} tool rounds into this turn. The request you're working on: «{}». Stay on it: don't widen the scope, and stop once it's done.{todo_tail}{ledger_tail}]",
+                    "[atom: {rounds} tool rounds into this turn. The request you're working on: «{}». Stay on it: don't widen the scope, and stop once it's done.{todo_tail}{ledger_tail}{route_tail}]",
                     self.goal
                 );
                 self.push("user", vec![text(note)]);
@@ -6080,8 +6126,15 @@ const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these
 - Project invariants and build quirks -> `memory` (persists across sessions)
 - Work that needs root -> `elevate` (asks for the password once per session, then runs as root with no prompts; NEVER `sudo` for system work inside `bash`)
 - `bash` is ONLY for: builds, tests, linters, git, package managers, and running executables. It has no terminal and no stdin (anything that reads input sees end of input); use the `ask` tool to ask the user something.
-- Use one response for all independent native calls. For example, emit a read of the manifest, a grep for the relevant symbol and a glob for tests together. Up to eight run concurrently. If limited to one call per response, use the native batch tool. Use a later response for calls needing earlier results. Do not wrap tool calls in Python or shell scripts.
+- Use one response for all independent native calls. For example, emit a read of the manifest, a grep for the relevant symbol and a glob for tests together. Up to eight run concurrently. If limited to one call per response, use the native batch tool. Use a later response for calls needing earlier results. Do not wrap tool calls in Python or shell scripts; python's `atom.*` is only for loops over many files or filtering output too large to read.
 - Routing is a strict rule, not advice: don't reimplement these tools in bash. Reach for the dedicated tool even when bash would work - it is cheaper, checkpointed, and leaves diagnostics.";
+
+/// The tool rules again, short, near the end of the conversation. The system
+/// prompt has them in full, but in a long session it sits far from where the
+/// model is working, and models drift toward bash and wrapper scripts.
+const CARD: &str = "[atom: tool rules";
+const CARD_TOOLS: &str = "[atom: tool rules (standing; no reply needed). Read files with `read` (not cat/head/sed -n), search with `grep` (not grep/rg in bash), find files with `glob` (not find/ls), change files with `edit`/`write`/`patch` (not sed -i, echo > or heredocs), move, copy or delete with `files`, navigate code with `symbol`, do root work with `elevate`. `bash` is only for builds, tests, linters, git, package managers and running programs. Call tools directly, independent ones together in one response; `python` is for data work, not for wrapping tool calls.]";
+const CARD_CODE: &str = "[atom: tool rules (standing; no reply needed). Every tool is `atom.*` inside `python`: atom.read, atom.grep, atom.glob, atom.symbol, atom.edit/write/patch, atom.files. `atom.bash` is only for builds, tests, linters, git, package managers and running programs, never cat/grep/find/sed -i/redirects. Put independent calls in one atom.parallel and print only what you need.]";
 
 /// Tool routing when code mode is on: everything goes through `python`.
 const ROUTING_CODE: &str = "# Code mode (how you use the tools)
@@ -6766,7 +6819,7 @@ mod tests {
         assert!(shown);
         let b=bodies.lock().unwrap();
         assert!(b[0]["tools"].as_array().unwrap().iter().any(|d| d["function"]["name"]=="present"));
-        let result=b[1]["messages"].as_array().unwrap().last().unwrap().to_string();
+        let result=b[1]["messages"].as_array().unwrap().iter().rfind(|m| m["role"]=="tool").unwrap().to_string();
         assert!(result.contains("View opened") && !result.contains("private preview content"));
     }
 
@@ -6856,7 +6909,8 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["parallel_tool_calls"], true);
         let msgs = bodies[1]["messages"].as_array().unwrap();
-        let m = &msgs[msgs.len() - 3..];
+        let at = msgs.iter().rposition(|m| m["tool_calls"].is_array()).unwrap();
+        let m = &msgs[at..at + 3];
         assert_eq!(m[0]["tool_calls"].as_array().unwrap().len(), 2);
         assert_eq!(m[1]["tool_call_id"], "group");
         let result = m[1]["content"].as_str().unwrap();
@@ -6958,8 +7012,8 @@ mod tests {
         assert_eq!(b.len(), 3);
         assert_eq!(b[0]["parallel_tool_calls"], true);
         assert!(b[1].get("parallel_tool_calls").is_none() && b[2].get("parallel_tool_calls").is_none());
-        let msgs = b[2]["messages"].as_array().unwrap();
-        for (m, id, value) in [(&msgs[msgs.len() - 2], "a", "LHS"), (&msgs[msgs.len() - 1], "b", "RHS")] {
+        let msgs: Vec<&Value> = b[2]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").collect();
+        for (m, id, value) in [(msgs[msgs.len() - 2], "a", "LHS"), (msgs[msgs.len() - 1], "b", "RHS")] {
             assert_eq!(m["tool_call_id"], id);
             assert!(m["content"].as_str().unwrap().contains(value), "{m}");
         }
@@ -9574,5 +9628,59 @@ mod tests {
         assert!(ok && out.contains("hello after retry") && out.contains("[atom: attempt 2"), "{out} {tails:?}");
         assert!(tails.iter().any(|t| t.contains("retrying (1/2)")), "{tails:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bash call that reimplements a tool still runs; the model, not the
+    /// user, is told which tool to use next time.
+    #[test]
+    fn bypassing_a_tool_tells_the_model_which_one_to_use() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (200, sse(json!({"tool_calls": [native_call(0, "c1", "bash", json!({"command": "cat n.txt"}))]}), "tool_calls")),
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        let mut a = parent(cfg, "misroute");
+        fs::write(a.tctx.cwd.join("n.txt"), "hi\n").unwrap();
+        let mut shown = vec![];
+        a.run(&mut |ev| {
+            if let Ev::ToolOut { out, .. } = ev {
+                shown.push(out)
+            }
+        });
+        assert_eq!(shown, ["hi"]);
+        let b = bodies.lock().unwrap();
+        let sent = b[1]["messages"].to_string();
+        assert!(sent.contains("next time use read(path: \\\"n.txt\\\")"), "{sent}");
+    }
+
+    /// The tool rules ride near the end of the conversation: with each prompt
+    /// (unless they were just restated) and again as a long turn piles up context.
+    #[test]
+    fn tool_rules_stay_near_the_end_of_the_conversation() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (200, sse(json!({"tool_calls": [native_call(0, "r1", "read", json!({"path": "n.txt"}))]}), "tool_calls")),
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        let mut a = agent(cfg, "card");
+        a.sub = false;
+        fs::write(a.tctx.cwd.join("n.txt"), "hi\n").unwrap();
+        let cards = |m: &Value| m.to_string().matches("[atom: tool rules").count();
+        a.turn("look at n.txt".into(), &mut |_| {});
+        let b = bodies.lock().unwrap().clone();
+        let first = b[0]["messages"].as_array().unwrap().last().unwrap();
+        assert!(first["content"].to_string().contains("[atom: tool rules"), "{first}");
+        // A small tool round and a quick follow-up don't repeat them.
+        assert_eq!(cards(&b[1]["messages"]), 1);
+        a.turn("thanks".into(), &mut |_| {});
+        assert_eq!(cards(&bodies.lock().unwrap()[2]["messages"]), 1);
+        assert!(a.history().iter().all(|p| !matches!(p, Past::Said(_, t) if t.contains("tool rules"))));
+        // ~12k tokens of new context later, they're due again.
+        assert!(!a.card_due(10_000));
+        a.msgs.push(json!({"role": "user", "content": [{"type": "text", "text": "word ".repeat(10_000)}]}));
+        assert!(a.card_due(10_000));
+        let mut blocks = vec![];
+        a.card(&mut blocks, 10_000);
+        assert!(blocks[0]["text"].as_str().unwrap().starts_with("[atom: tool rules (standing"));
     }
 }

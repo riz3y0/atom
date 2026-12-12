@@ -637,7 +637,7 @@ fn python_description() -> String {
     let base = "Run Python in a persistent session (variables and imports persist between calls); the value of the last expression is shown, matplotlib figures come back as images. Use one call to chain the 3+ tool calls a task needs and print only the summary you want: intermediate results stay in Python instead of coming back to you. Prefer it to bash for data work, calculations, parsing and quick experiments. Every script runs under a time limit (`timeout`, default 60s, max 600): a script that outlives it is interrupted with a Timeout error and the session survives.";
     let api = "Tools: atom.read(path=, paths=[], offset=, limit=, symbol=), atom.grep(pattern, path=, glob=, context=, max=, files_only=, ignore_case=), atom.glob(pattern, path=), atom.symbol(action=, path=, line=, col=, query=, focus=[]), atom.bash(command, timeout=, background=), atom.elevate(command), atom.write(path, content), atom.edit(path, old_string, new_string, replace_all=, edits=[]), atom.patch(diff), atom.files(op=, path=, to=, recursive=), atom.job(id=, kill=), atom.todo(items=[{text, status}]), atom.memory(action=, key=, note=), atom.fetch(url, method=, headers=, body=, raw=), atom.search(query, count=), atom.call(name, **args) for anything else (custom `my_*` and MCP tools: `atom.my_tool(...)`).\nParallel: r = atom.parallel({'live': ('grep', {'pattern': 'fn x', 'path': 'src'}), 'main': ('read', {'path': 'src/main.rs', 'limit': 80})}) runs them at once on threads and returns {key: output}; a failed call prints its error to stderr and maps to None. Filter in Python instead of printing raw output.\nA script that only reads (atom.read/grep/glob/symbol/job/todo/memory/tools/help and printing) runs with no approval prompt; any script that can change something asks once, and that approval covers every call inside it. `atom.tools()` lists every tool with its schema, `atom.help(name)` returns one.";
     if !code_mode() {
-        let chain = "Every tool is also a method on `atom` in this session. When steps depend on each other (grep, then read what matched, then edit it, then run the tests), do the whole chain in ONE python call and print only the result: each separate call resends the entire conversation, so a chain of 6 calls costs 6 times the context and a script costs it once. Independent single steps: call the tools directly, several in one response.";
+        let chain = "For reading, searching, editing and commands, call the tools directly (several in one response when they're independent); don't wrap them in python. Every tool is also a method on `atom` here, for bulk work only: a loop over many files, or filtering output too large to read. Then print only the result.";
         return format!("{chain}\n{api}\n{base}");
     }
     let code = "Code mode is ON: this is how you use atom's tools. Every tool is a method on `atom` in this session, so one call chains many tool calls and only what you `print` comes back to you - that is what keeps the context (and the bill) small.";
@@ -1972,6 +1972,99 @@ fn parse_sleep_secs(args: &[&str]) -> Option<f64> {
 
 /// Detect a bare foreground polling `sleep <secs >= 1>` (standalone or leading command,
 /// not inside an `until`/`while` readiness loop).
+/// When a call does a dedicated tool's job, the call to make instead. The
+/// call still runs: the note is there so one shortcut doesn't become a habit.
+pub fn misroute(name: &str, i: &Value) -> Option<String> {
+    if code_mode() {
+        return None;
+    }
+    match name {
+        "bash" => shell_misroute(i["command"].as_str()?),
+        "python" => python_misroute(i["code"].as_str()?),
+        _ => None,
+    }
+}
+
+/// A hint only when every command in the line has a dedicated tool: a pipe
+/// into `wc`, a build or a git command is real shell work.
+fn shell_misroute(cmd: &str) -> Option<String> {
+    let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let mut hint = None;
+    for seg in split_shell_segments(cmd) {
+        let at = strip_cmd_wrappers(&seg);
+        let Some(first) = seg.get(at) else { continue };
+        let args: Vec<&str> = seg[at + 1..].iter().map(String::as_str).collect();
+        let operands: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-') && !a.starts_with('>') && !a.starts_with('<')).collect();
+        let flag = |f: &str| args.iter().any(|a| *a == f || (a.starts_with('-') && !a.starts_with("--") && f.len() == 2 && a.contains(&f[1..])));
+        // Writing a file, not just silencing output.
+        let writes = args.iter().enumerate().any(|(k, a)| {
+            let target = a.trim_start_matches(['>', '&']);
+            a.starts_with('>') && !a.starts_with(">&") && target != "/dev/null" && (!target.is_empty() || args.get(k + 1).is_some_and(|t| *t != "/dev/null"))
+        });
+        let file = operands.last().map(|f| q(f)).unwrap_or_else(|| "\"…\"".into());
+        // `sudo` is stripped as a prefix, like `env` or `time`.
+        let sudo = seg[..=at].iter().any(|t| base_cmd_name(t) == "sudo");
+        let h = match base_cmd_name(first) {
+            _ if sudo => "elevate instead of sudo in bash".into(),
+            "cd" | "true" | ":" => continue,
+            "cat" | "echo" | "printf" | "tee" if writes || base_cmd_name(first) == "tee" => {
+                "write (new file) or edit (change), not a shell redirect: shell writes skip checkpoints and diagnostics".to_string()
+            }
+            "cat" | "nl" | "less" | "more" | "bat" | "head" if operands.is_empty() => continue,
+            "cat" | "nl" | "less" | "more" | "bat" => format!("read(path: {file}) instead of {}", base_cmd_name(first)),
+            "head" => format!("read(path: {file}, limit: N) instead of head"),
+            "sed" | "perl" if flag("-i") => "edit (old_string -> new_string, or edits: [...]) instead of in-place sed/perl".into(),
+            "sed" if flag("-n") => format!("read(path: {file}, offset: N, limit: N) instead of sed -n"),
+            "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" if !operands.is_empty() => "the grep tool (pattern, path, glob, context) instead of shell grep".into(),
+            "find" | "fd" if !args.iter().any(|a| matches!(*a, "-exec" | "-execdir" | "-delete" | "-newer" | "-mtime" | "-mmin" | "-size" | "-perm" | "-user")) => {
+                "glob(pattern: \"**/*.ext\") instead of find".into()
+            }
+            "ls" | "tree" if !args.iter().any(|a| a.starts_with('-') && a.contains('l')) => {
+                format!("read(path: {}) or glob instead of {}", operands.first().map_or("\".\"".into(), |d| q(d)), base_cmd_name(first))
+            }
+            n @ ("mv" | "cp" | "rm" | "mkdir") => {
+                let op = match n { "mv" => "move", "cp" => "copy", "rm" => "delete", _ => "mkdir" };
+                format!("files(op: \"{op}\", …) instead of {n}: it is checkpointed and can be undone")
+            }
+            "python" | "python3" if args.first() == Some(&"-c") => "the python tool instead of python -c in bash".into(),
+            _ => return None,
+        };
+        hint.get_or_insert(h);
+        // A heredoc's body follows on the next lines: it isn't more commands.
+        if args.iter().any(|a| a.starts_with("<<")) {
+            break;
+        }
+    }
+    hint.map(|h| format!("next time use {h}."))
+}
+
+/// A script that only wraps one or two tool calls, or runs independent ones
+/// side by side, is slower and harder to follow than calling the tools.
+fn python_misroute(code: &str) -> Option<String> {
+    if code.contains("for ") || code.contains("while ") {
+        return None;
+    }
+    if code.contains("atom.parallel(") {
+        return Some("next time make independent calls directly, together in one response: they run in parallel without python.".into());
+    }
+    let mut names: Vec<&str> = code
+        .match_indices("atom.")
+        .filter_map(|(at, _)| {
+            let rest = &code[at + 5..];
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+            rest[end..].starts_with('(').then(|| &rest[..end])
+        })
+        .collect();
+    names.dedup();
+    let direct = ["read", "grep", "glob", "symbol", "edit", "write", "patch", "files", "bash", "fetch", "search"];
+    match names[..] {
+        [n] | [n, _] if names.iter().all(|m| direct.contains(m)) => Some(format!(
+            "next time call {n} directly: python's atom.* is for loops over many files or filtering output too large to read."
+        )),
+        _ => None,
+    }
+}
+
 fn is_bare_sleep_poll(cmd: &str) -> bool {
     let segs = split_shell_segments(cmd);
     let Some(first) = segs.first() else {
@@ -6016,6 +6109,34 @@ mod tests {
         assert!(seen.iter().any(|t| t.starts_with("→ atom.bash(echo one; sleep 0.5; echo two)")), "{seen:?}");
         assert!(seen.iter().any(|t| t.contains("one")), "{seen:?}");
         assert_eq!(summary("python", &json!({"code": "\n\n  x = 1\nprint(x)"})), "x = 1");
+    }
+
+    #[test]
+    fn misroutes_name_the_tool_to_use() {
+        let hint = |c: &str| shell_misroute(c).unwrap_or_default();
+        assert!(hint("cat src/x.rs").contains("read(path: \"src/x.rs\")"), "{}", hint("cat src/x.rs"));
+        assert!(hint("head -n 20 a.rs").contains("read(path: \"a.rs\", limit: N)"));
+        assert!(hint("sed -n '10,20p' a.rs").contains("offset: N"));
+        assert!(hint("grep -rn foo src").contains("grep tool"));
+        assert!(hint("rg foo src | head -5").contains("grep tool"));
+        assert!(hint("find . -name '*.rs'").contains("glob"));
+        assert!(hint("cd src && ls").contains("read(path: \".\")"));
+        assert!(hint("echo hi > a.txt").contains("write (new file)"));
+        assert!(hint("cat <<'EOF' > notes.md\nhello\nworld\nEOF").contains("write (new file)"));
+        assert!(hint("sed -i 's/a/b/' x.rs").contains("edit"));
+        assert!(hint("rm -rf build").contains("files(op: \"delete\""));
+        assert!(hint("python3 -c 'print(1)'").contains("python tool"));
+        assert!(hint("sudo pacman -Syu").contains("elevate"));
+        // Real shell work gets no note.
+        for ok in ["ls -la", "echo hi", "cargo test 2>&1 | tail -20", "cat a.txt | wc -l", "git status", "cargo build > /dev/null", "find . -name x -delete", "git diff && cat x", "python3 script.py"] {
+            assert_eq!(shell_misroute(ok), None, "{ok}");
+        }
+        assert!(python_misroute("print(atom.read(path='a.rs'))").unwrap().contains("call read directly"));
+        assert!(python_misroute("r = atom.grep('x', path='src')\nprint(r)").unwrap().contains("call grep directly"));
+        assert!(python_misroute("atom.parallel({'a': ('read', {'path': 'x'})})").unwrap().contains("in one response"));
+        for ok in ["for f in fs:\n    atom.read(path=f)", "import json\nprint(json.dumps({'a': 1}))", "a = atom.read(path='a')\nb = atom.grep('b')\nc = atom.edit(path='a', old_string='x', new_string='y')"] {
+            assert_eq!(python_misroute(ok), None, "{ok}");
+        }
     }
 
     /// on means one `python` tool; without python3 it can't be turned on.
