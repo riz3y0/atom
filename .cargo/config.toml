@@ -2,3 +2,8 @@
 # is found next to clang on both a desktop distro and the CI runners.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "linker=clang", "-C", "link-arg=-fuse-ld=lld"]
+
+# Release Linux binaries are static musl so they run on any distro; some musl
+# targets (riscv64) link dynamically unless asked.
+[target.'cfg(target_env = "musl")']
+rustflags = ["-C", "target-feature=+crt-static"]

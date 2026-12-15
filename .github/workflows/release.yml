@@ -51,7 +51,7 @@ jobs:
             [atom-macos-arm64]='Mach-O 64-bit .*arm64'
             [atom-macos-x86_64]='Mach-O 64-bit .*x86_64'
             [atom-windows-x86_64.exe]='PE32\+ .* x86-64'
-            [atom-windows-arm64.exe]='PE32\+ .* Aarch64'
+            [atom-windows-arm64.exe]='PE32\+ .* (Aarch64|ARM64)'
             [atom-freebsd-x86_64]='ELF 64-bit .* x86-64, .*FreeBSD'
           )
           files=(atom-linux-x86_64 atom-linux-arm64 atom-linux-armv7 atom-linux-riscv64 atom-android-arm64
