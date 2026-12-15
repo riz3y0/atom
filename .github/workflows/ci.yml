@@ -108,7 +108,8 @@ jobs:
           usesh: true
           cpu: 4
           mem: 8192
-          prepare: pkg install -y curl git
+          # Atom runs shell commands through bash, which FreeBSD lacks by default.
+          prepare: pkg install -y bash curl git
           run: |
             set -e
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
