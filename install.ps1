@@ -7,7 +7,12 @@
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $version = '0.2.18'
     $base = "https://github.com/riz3y0/atom/releases/download/v$version"
-    $asset = 'atom-windows-x86_64.exe'
+    # x64 PowerShell emulated on ARM64 sees AMD64 in its own environment; the
+    # machine-wide value in the registry names the native architecture.
+    $arch = @($env:PROCESSOR_ARCHITEW6432, $env:PROCESSOR_ARCHITECTURE,
+        (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -ErrorAction SilentlyContinue).PROCESSOR_ARCHITECTURE)
+    try { $arch += [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch {}
+    $asset = if ($arch -contains 'ARM64') { 'atom-windows-arm64.exe' } else { 'atom-windows-x86_64.exe' }
     if (-not [Environment]::Is64BitOperatingSystem) { throw 'Atom needs 64-bit Windows.' }
     $dir = if ($env:ATOM_INSTALL_DIR) { $env:ATOM_INSTALL_DIR } else { Join-Path $HOME '.local\bin' }
     if (-not [IO.Path]::IsPathRooted($dir)) { throw 'ATOM_INSTALL_DIR must be an absolute path.' }

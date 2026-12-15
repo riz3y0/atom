@@ -4,19 +4,21 @@ Atom helps you understand a codebase, make changes, and run tests from your term
 
 ## Install
 
-**Linux x64 · macOS Apple silicon**
+**Linux · macOS · FreeBSD · Android (Termux)**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.2.18/install.sh | sh
 ```
 
-**Windows x64 · PowerShell**
+**Windows x64 · ARM64 · PowerShell**
 
 ```powershell
 irm https://raw.githubusercontent.com/riz3y0/atom/v0.2.18/install.ps1 | iex
 ```
 
-Both installers put Atom in `~/.local/bin`. If your terminal can’t find `atom`, add that folder to your PATH.
+Both installers put Atom in `~/.local/bin` (in Termux, `$PREFIX/bin`). If your terminal can’t find `atom`, add that folder to your PATH.
+
+Prebuilt for Linux x64, ARM64, ARMv7 and RISC-V (static, any distro), macOS Apple silicon and Intel, Windows x64 and ARM64, FreeBSD x64, and Android ARM64 in Termux. Elsewhere, build from source with `cargo install --locked --path .`.
 
 ## Models
 

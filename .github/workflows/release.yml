@@ -41,19 +41,32 @@ jobs:
         run: |
           set -euo pipefail
           gh run download "$RUN_ID" --dir artifacts
-          files=(atom-linux-x86_64 atom-macos-arm64 atom-windows-x86_64.exe)
+          # Each binary and what `file` must say about it: Linux builds are static.
+          declare -A kinds=(
+            [atom-linux-x86_64]='ELF 64-bit .* x86-64, .* static'
+            [atom-linux-arm64]='ELF 64-bit .* ARM aarch64, .* static'
+            [atom-linux-armv7]='ELF 32-bit .* ARM, EABI5 .* static'
+            [atom-linux-riscv64]='ELF 64-bit .* RISC-V, .* static'
+            [atom-android-arm64]='ELF 64-bit .* ARM aarch64, .*/system/bin/linker64'
+            [atom-macos-arm64]='Mach-O 64-bit .*arm64'
+            [atom-macos-x86_64]='Mach-O 64-bit .*x86_64'
+            [atom-windows-x86_64.exe]='PE32\+ .* x86-64'
+            [atom-windows-arm64.exe]='PE32\+ .* Aarch64'
+            [atom-freebsd-x86_64]='ELF 64-bit .* x86-64, .*FreeBSD'
+          )
+          files=(atom-linux-x86_64 atom-linux-arm64 atom-linux-armv7 atom-linux-riscv64 atom-android-arm64
+            atom-macos-arm64 atom-macos-x86_64 atom-windows-x86_64.exe atom-windows-arm64.exe atom-freebsd-x86_64)
+          [ "${#files[@]}" = "${#kinds[@]}" ]
           for file in "${files[@]}"; do
             cp "artifacts/$file/$file" "$file"
             test -s "$file"
+            file -b "$file" | grep -E "${kinds[$file]}"
           done
-          file atom-linux-x86_64 | grep 'ELF 64-bit'
-          file atom-macos-arm64 | grep 'Mach-O 64-bit'
-          file atom-windows-x86_64.exe | grep 'PE32+'
           sha256sum "${files[@]}" > SHA256SUMS
           for script in install.sh install.ps1; do
             gh api "repos/$GH_REPO/contents/$script?ref=$SOURCE" -H 'Accept: application/vnd.github.raw+json' > "$script"
             grep -F "${TAG#v}" "$script"
           done
           gh release create "$TAG" --target "$SOURCE" --title "Atom $TAG" \
-            --notes "A terminal coding agent for Linux, Apple silicon and Windows. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
+            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux). Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). Unsigned binaries with SHA-256 checksums." \
             "${files[@]}" SHA256SUMS install.sh install.ps1

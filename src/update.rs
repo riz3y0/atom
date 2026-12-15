@@ -166,14 +166,31 @@ impl Drop for Guard {
 }
 
 fn asset() -> Res<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("atom-linux-x86_64"),
-        ("macos", "aarch64") => Ok("atom-macos-arm64"),
-        ("windows", "x86_64") => Ok("atom-windows-x86_64.exe"),
-        (os, arch) => Err(format!(
-            "no prebuilt atom for {os}-{arch}; build from source with cargo install --locked --path ."
-        )),
-    }
+    asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The release asset `install.sh` and `install.ps1` pick for a platform. Linux
+/// builds are static musl; Android (Termux) has its own, because static musl
+/// can't resolve DNS there. A 32-bit ARM build is ARMv7 hard-float; on older
+/// cores `check_runs` rejects it before anything is replaced.
+fn asset_for(os: &str, arch: &str) -> Res<&'static str> {
+    Ok(match (os, arch) {
+        ("linux", "x86_64") => "atom-linux-x86_64",
+        ("linux", "aarch64") => "atom-linux-arm64",
+        ("linux", "arm") => "atom-linux-armv7",
+        ("linux", "riscv64") => "atom-linux-riscv64",
+        ("android", "aarch64") => "atom-android-arm64",
+        ("macos", "aarch64") => "atom-macos-arm64",
+        ("macos", "x86_64") => "atom-macos-x86_64",
+        ("windows", "x86_64") => "atom-windows-x86_64.exe",
+        ("windows", "aarch64") => "atom-windows-arm64.exe",
+        ("freebsd", "x86_64") => "atom-freebsd-x86_64",
+        (os, arch) => {
+            return Err(format!(
+                "no prebuilt atom for {os}-{arch}; build from source with cargo install --locked --path ."
+            ));
+        }
+    })
 }
 
 fn tag_version(tag: &str) -> &str {
@@ -289,6 +306,32 @@ mod tests {
     fn sha256_matches_a_known_vector() {
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn maps_each_platform_to_its_release_asset() {
+        let cases = [
+            ("linux", "x86_64", "atom-linux-x86_64"),
+            ("linux", "aarch64", "atom-linux-arm64"),
+            ("linux", "arm", "atom-linux-armv7"),
+            ("linux", "riscv64", "atom-linux-riscv64"),
+            ("android", "aarch64", "atom-android-arm64"),
+            ("macos", "aarch64", "atom-macos-arm64"),
+            ("macos", "x86_64", "atom-macos-x86_64"),
+            ("windows", "x86_64", "atom-windows-x86_64.exe"),
+            ("windows", "aarch64", "atom-windows-arm64.exe"),
+            ("freebsd", "x86_64", "atom-freebsd-x86_64"),
+        ];
+        let release = include_str!("../.github/workflows/release.yml");
+        let install = [include_str!("../install.sh"), include_str!("../install.ps1")].concat();
+        for (os, arch, want) in cases {
+            assert_eq!(asset_for(os, arch).unwrap(), want);
+            assert!(release.contains(want), "release.yml does not publish {want}");
+            assert!(install.contains(want), "no installer picks {want}");
+        }
+        for (os, arch) in [("linux", "x86"), ("android", "x86_64"), ("macos", "powerpc"), ("netbsd", "x86_64")] {
+            assert!(asset_for(os, arch).unwrap_err().contains("build from source"));
+        }
     }
 
     #[test]
