@@ -66,6 +66,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: '"C:\Program Files\Git\bin" >> $env:GITHUB_PATH'
+      - name: TEMP installer arch (pwsh)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errs = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errs); if ($errs) { throw ($errs | Out-String) }
+          $lines = (Get-Content install.ps1 | Where-Object { $_ -match '^\s+(\$arch =|\(Get-ItemProperty|try \{ \$arch|\$asset = if)' }) -join "`n"
+          Write-Host $lines; Invoke-Expression $lines; Write-Host "arch=$($arch -join ',') asset=$asset"
+      - name: TEMP installer arch (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $lines = (Get-Content install.ps1 | Where-Object { $_ -match '^\s+(\$arch =|\(Get-ItemProperty|try \{ \$arch|\$asset = if)' }) -join "`n"
+          Invoke-Expression $lines; Write-Host "arch=$($arch -join ',') asset=$asset"
       - name: Use musl-gcc for ring
         if: endsWith(matrix.target, '-linux-musl') && !matrix.cross
         run: |
