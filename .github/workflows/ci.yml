@@ -33,7 +33,7 @@ jobs:
           - os: ubuntu-latest
             target: aarch64-linux-android
             name: atom-android-arm64
-            test: false
+            build-only: true
           - os: macos-latest
             target: aarch64-apple-darwin
             name: atom-macos-arm64
@@ -101,7 +101,7 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin'
         run: /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
       - run: $BUILD build --release --locked --target "$RUST_TARGET"
-      - if: matrix.test != false
+      - if: '!matrix.build-only'
         run: $BUILD test --release --locked --target "$RUST_TARGET"
       - run: mv "target/$RUST_TARGET/release/atom${{ runner.os == 'Windows' && '.exe' || '' }}" "${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
