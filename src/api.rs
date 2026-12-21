@@ -694,6 +694,37 @@ impl Api {
         false
     }
 
+    fn disable_chat_options(&mut self, error: &str) -> bool {
+        let mut changed = self.disable_parallel_hint(error);
+        let Some(message) = error.strip_prefix("HTTP 400: ") else { return changed };
+        let message = message.rsplit_once(" (").map_or(message, |(msg, _host)| msg);
+        let low = message.to_ascii_lowercase();
+        // Combine only an explicit list of known options. Free-form errors
+        // can also name supported alternatives, so retry those one at a time.
+        let explicit_list = match low.split_once(':') {
+            Some(("unsupported parameters" | "unknown parameters" | "unsupported fields", names)) => names.split(',').all(|name| {
+                matches!(name.trim().trim_matches(['\'', '"', '`']), "parallel_tool_calls" | "stream_options" | "reasoning_effort")
+            }),
+            _ => false,
+        };
+        if (!changed || explicit_list)
+            && !self.no_stream_options
+            && (low.contains("stream_options") || low.contains("include_usage"))
+        {
+            self.no_stream_options = true;
+            changed = true;
+        }
+        if (!changed || explicit_list)
+            && self.cfg.effort.is_some()
+            && self.no_reasoning_model.as_deref() != Some(self.cfg.model.as_str())
+            && low.contains("reasoning")
+        {
+            self.no_reasoning_model = Some(self.cfg.model.clone());
+            changed = true;
+        }
+        changed
+    }
+
     fn send_openai_chat(
         &mut self,
         system: &str,
@@ -709,27 +740,7 @@ impl Api {
             let body = self.openai_body(system, tools, msgs);
             match run_stream(&self.http, url.clone(), h.clone(), body, Protocol::OpenAiChat, cancel, on) {
                 Ok(r) => return Ok(r),
-                Err(e) if self.disable_parallel_hint(&e) => {
-                    last_err = e;
-                    continue;
-                }
-                Err(e) if e.starts_with("HTTP 400") => {
-                    let low = e.to_ascii_lowercase();
-                    if !self.no_stream_options && (low.contains("stream_options") || low.contains("include_usage")) {
-                        self.no_stream_options = true;
-                        last_err = e;
-                        continue;
-                    }
-                    if self.cfg.effort.is_some()
-                        && self.no_reasoning_model.as_deref() != Some(self.cfg.model.as_str())
-                        && (low.contains("reasoning_effort") || low.contains("reasoning"))
-                    {
-                        self.no_reasoning_model = Some(self.cfg.model.clone());
-                        last_err = e;
-                        continue;
-                    }
-                    return Err(e);
-                }
+                Err(e) if self.disable_chat_options(&e) => last_err = e,
                 Err(e) => return Err(e),
             }
         }

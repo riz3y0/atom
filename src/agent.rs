@@ -7388,6 +7388,34 @@ mod tests {
     }
 
     #[test]
+    fn chat_retries_explicitly_rejected_options_together() {
+        for (error, rejected) in [
+            ("Unsupported parameters: 'stream_options', 'parallel_tool_calls'", &["stream_options", "parallel_tool_calls"][..]),
+            ("Unknown parameters: stream_options, reasoning_effort", &["stream_options", "reasoning_effort"]),
+            ("Unsupported parameters: parallel_tool_calls. Supported alternatives: stream_options, reasoning_effort", &["parallel_tool_calls"]),
+        ] {
+            let (mut cfg, bodies) = mock(move |_, body| {
+                if rejected.iter().any(|key| body.get(key).is_some()) {
+                    (400, json!({"error":{"message":error}}).to_string())
+                } else {
+                    (200, sse(json!({"content":"done"}), "stop"))
+                }
+            });
+            cfg.effort = Some("high".into());
+            let mut msgs = [json!({"role":"user","content":[text("hi".into())]})];
+            let reply = Api::new(cfg).send("sys", &tools::defs(false, true), &mut msgs, &Arc::default(), &mut |_| {}).unwrap();
+            assert_eq!(reply.content[0]["text"], "done");
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2, "{error}");
+            let mut expected = bodies[0].clone();
+            for key in rejected {
+                assert!(expected.as_object_mut().unwrap().remove(*key).is_some());
+            }
+            assert_eq!(bodies[1], expected);
+        }
+    }
+
+    #[test]
     fn native_parallel_fetches_overlap_and_retry_without_unsupported_flag() {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
