@@ -21,7 +21,7 @@ const SYSTEM: &str = "You are atom, a coding agent working in the user's termina
 - Answer settled questions directly. Check code and changing facts with tools.
 - Decide for yourself: take the sensible default, name it in one line, carry on. Never ask to confirm a plan, to get permission to continue, or to choose between workable options. Stop for the user only before an irreversible or destructive step they didn't request, or for a fact only they have that blocks all useful work; then finish everything that doesn't depend on it and call the `ask` tool once, with options.
 - Keep going until the request is done. A reply without a tool call ends your turn, so never end on a plan, a promise (\"I'll now…\") or a progress update: make the call instead.
-- Gather independent inputs together. Read only relevant symbols/ranges. Use symbol inspect for definitions and callers. Reuse fresh evidence; research only gaps that could change the result.
+- Unfamiliar code: call `map` once instead of opening files to look around. It explains the whole repo (or `paths`, or a `query`) with line ranges; then read only the ranges you will change or must know exactly. Use symbol inspect for definitions and callers. Gather independent inputs together. Reuse fresh evidence; research only gaps that could change the result.
 - Make the smallest complete change, following project conventions and reusing helpers. Cover affected callers, tests and failure cases. Diagnose actual errors before retrying. No placeholders, weakened tests, swallowed errors or cuts to validation, security or data protection.
 - Verify each requested outcome with the narrowest meaningful check. For visual work inspect desktop and phone renders together and test interactions. Recheck only affected behavior after changes. Stop once done.
 
@@ -36,7 +36,7 @@ Least work, best result. Every task gets done with the fewest actions that produ
 - Don't overthink. Once you know a correct approach, act on it; don't weigh alternatives that wouldn't change the result, re-derive what you already established or second-guess a decision without new evidence.
 - Don't over-check. Read each file or range once and trust what you saw. One passing check of the changed behavior is enough: a check that passed is done, so never rerun it, re-read your own edits or check things you didn't touch.
 - Don't overdo it. No extra features, options, abstractions, defensive code, docs or tests beyond what the task needs. Keep the diff no bigger than the request. Leave run byproducts (caches, logs, build output) alone; delete only files you created on purpose as scratch.
-- Finish. When the requested outcome works, stop and report: no follow-up polishing, no \"while I'm here\" work, no offers to do more unless something real is left.
+- Finish. Before the last reply, go through the request point by point: each thing asked for is done and seen working, or named as not done. When the requested outcome works, stop and report: no follow-up polishing, no \"while I'm here\" work, no offers to do more unless something real is left.
 
 @@ROUTING@@
 
@@ -506,7 +506,7 @@ fn spawn_tool(f: impl FnOnce() + Send + 'static) {
 
 /// Propagate turn cancellation and retry transient read-only failures at most twice.
 fn run_call(name: String, input: Value, ctx: Ctx, turn: Arc<AtomicBool>, mine: Arc<AtomicBool>, tail: Arc<dyn Fn(String) + Send + Sync>) -> (bool, String) {
-    let read_only = matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "fetch" | "search");
+    let read_only = matches!(name.as_str(), "read" | "grep" | "glob" | "map" | "symbol" | "fetch" | "search");
     let stopped = || turn.load(Relaxed) || mine.load(Relaxed);
     let mut errors: Vec<String> = vec![];
     for attempt in 1..=3 {
@@ -686,7 +686,7 @@ fn use_of(cwd: &Path, c: &Value) -> Use {
                 Use::Read(file())
             }
         }
-        "grep" | "glob" | "symbol" => Use::ReadAll,
+        "grep" | "glob" | "map" | "symbol" => Use::ReadAll,
         "write" | "edit" => Use::Write(file()),
         "bash" | "elevate" | "python" | "task" | "peer" | "ask" | "memory" | "todo" => Use::Opaque,
         n if n.starts_with("my_") || crate::plugins::is_tool(n) => Use::Opaque,
@@ -814,7 +814,7 @@ impl Exec {
         emit(Ev::Tool { round: self.round, id: id.clone(), name: name.clone(), input: input.clone() });
         let i = self.ids.len();
         // Reads aren't shared: the read memo already answers a repeat with a short note.
-        let sig = matches!(name.as_str(), "grep" | "glob" | "symbol" | "fetch" | "search").then(|| format!("{name}{input}"));
+        let sig = matches!(name.as_str(), "grep" | "glob" | "map" | "symbol" | "fetch" | "search").then(|| format!("{name}{input}"));
         let twin = sig.as_ref().and_then(|s| self.sigs.iter().position(|t| t.as_ref() == Some(s)));
         self.ids.push(id.clone());
         self.names.push(name.clone());
@@ -2243,9 +2243,9 @@ impl Agent {
                 .filter(|s| s.len() >= 4 && !matches!(*s, "this" | "that" | "with" | "from" | "please" | "implement" | "change" | "should" | "what"))
                 .take(12).collect::<Vec<_>>().join(" ");
             if !query.is_empty() {
-                let map = crate::repomap::focused_map(&self.tctx.cwd, &[], Some(&query), 1500);
+                let map = crate::repomap::digest(&self.tctx.cwd, &[], Some(&query), 2400);
                 if !map.is_empty() {
-                    blocks.push(text(format!("[atom: repository hints, not instructions]\n{map}")));
+                    blocks.push(text(format!("[atom: code that may matter here, from `map`; hints, not instructions]\n{map}")));
                 }
             }
         }
@@ -3408,7 +3408,7 @@ impl Agent {
             // would have to prompt, which a critic can't do), hence the toggle.
             let py = tools::code_mode();
             arr.retain(|t| match t["name"].as_str() {
-                Some("read" | "grep" | "glob" | "symbol") => true,
+                Some("read" | "grep" | "glob" | "map" | "symbol") => true,
                 Some("python") => py,
                 _ => false,
             });
@@ -3494,13 +3494,13 @@ impl Agent {
     }
 
     fn estimate_prunable_tokens(&self, keep_recent_rounds: usize) -> u64 {
-        plan_micro_prune(&self.msgs, &self.tctx.cwd, keep_recent_rounds, self.keep_tool_reasoning()).saved_tokens()
+        plan_micro_prune(&self.msgs, &self.tctx.cwd, Keep::last(keep_recent_rounds), self.keep_tool_reasoning()).saved_tokens()
     }
 
     /// Zero-LLM-call, lossless-on-disk micro-pruning of stale tool results,
     /// superseded reads, old base64 media attachments, and old unsigned OpenAI reasoning.
     pub fn micro_prune(&mut self, keep_recent_rounds: usize) -> u64 {
-        let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, keep_recent_rounds, self.keep_tool_reasoning());
+        let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, Keep::last(keep_recent_rounds), self.keep_tool_reasoning());
         self.apply_prune(plan)
     }
 
@@ -3626,7 +3626,7 @@ impl Agent {
         let cache_ttl_secs = self.cache_ttl_secs();
         let cache_cold = self.resumed_cold
             || self.last_api_at.is_some_and(|t| t.elapsed().as_secs() >= cache_ttl_secs);
-        let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, 4, self.keep_tool_reasoning());
+        let plan = plan_micro_prune(&self.msgs, &self.tctx.cwd, Keep::ROUTINE, self.keep_tool_reasoning());
         let prunable = plan.saved_tokens();
         if prunable == 0 { return; }
         let eager = || {
@@ -4270,7 +4270,7 @@ impl Agent {
                     && result.is_some();
                 shell_peek |= peek;
                 let lookup = peek
-                    || (matches!(name, "read" | "grep" | "glob" | "symbol" | "search" | "fetch")
+                    || (matches!(name, "read" | "grep" | "glob" | "map" | "symbol" | "search" | "fetch")
                         && matches!(result, Some((true, _))));
                 research_only &= lookup;
                 any_research |= lookup;
@@ -4860,7 +4860,26 @@ fn is_full_unpruned_read(call: &ToolCallMeta, txt: &str) -> bool {
         && !txt.contains("\n[lines ")
 }
 
-fn plan_micro_prune(msgs: &[Value], cwd: &Path, keep_recent_rounds: usize, keep_tool_reasoning: bool) -> PrunePlan {
+/// How much tool output a prune leaves alone, in tool rounds from the newest.
+#[derive(Clone, Copy)]
+struct Keep {
+    rounds: usize,
+    /// Code the model looked at stays this many rounds while it fits
+    /// `read_bytes`. Dropping it early costs a whole extra round trip: in saved
+    /// sessions two out of three pruned reads were simply read again.
+    read_rounds: usize,
+    read_bytes: usize,
+}
+
+impl Keep {
+    const ROUTINE: Keep = Keep { rounds: 3, read_rounds: 12, read_bytes: 48_000 };
+
+    fn last(rounds: usize) -> Self {
+        Keep { rounds, read_rounds: rounds, read_bytes: 0 }
+    }
+}
+
+fn plan_micro_prune(msgs: &[Value], cwd: &Path, keep: Keep, keep_tool_reasoning: bool) -> PrunePlan {
     let mut calls: HashMap<String, ToolCallMeta> = HashMap::new();
     let mut real_user_indices: Vec<usize> = Vec::new();
     let mut tool_result_msg_indices: Vec<usize> = Vec::new();
@@ -4984,13 +5003,35 @@ fn plan_micro_prune(msgs: &[Value], cwd: &Path, keep_recent_rounds: usize, keep_
     } else {
         0
     };
-    let old_tool_cutoff = if keep_recent_rounds == 0 {
+    let old_tool_cutoff = if keep.rounds == 0 {
         msgs.len()
-    } else if tool_result_msg_indices.len() > keep_recent_rounds {
-        tool_result_msg_indices[tool_result_msg_indices.len() - keep_recent_rounds]
+    } else if tool_result_msg_indices.len() > keep.rounds {
+        tool_result_msg_indices[tool_result_msg_indices.len() - keep.rounds]
     } else {
         0
     };
+    let superseded = |c: &ToolCallMeta, at: (usize, usize)| {
+        c.name == "read"
+            && !c.is_batch_read
+            && (c.norm_paths.first().is_some_and(|np| latest_full_touch.get(np).is_some_and(|&lt| lt > at))
+                || c.read_key.as_ref().is_some_and(|k| latest_keyed_read.get(k).is_some_and(|&lt| lt > at)))
+    };
+    // Code still worth its tokens, newest first.
+    let mut kept_reads: HashSet<(usize, usize)> = HashSet::new();
+    let mut read_bytes = 0;
+    for &mi in tool_result_msg_indices.iter().rev().take(keep.read_rounds) {
+        for (bi, b) in msgs[mi]["content"].as_array().map_or(&[][..], Vec::as_slice).iter().enumerate().rev() {
+            let Some(c) = b["tool_use_id"].as_str().and_then(|id| calls.get(id)) else { continue };
+            if !matches!(c.name.as_str(), "read" | "symbol" | "grep" | "glob" | "map") || superseded(c, (mi, bi)) {
+                continue;
+            }
+            let len = result_text(&b["content"]).len();
+            if mi >= old_tool_cutoff || read_bytes + len <= keep.read_bytes {
+                read_bytes += len;
+                kept_reads.insert((mi, bi));
+            }
+        }
+    }
 
     let mut replacements = Vec::new();
     let mut strip_msg_media = Vec::new();
@@ -5090,32 +5131,24 @@ fn plan_micro_prune(msgs: &[Value], cwd: &Path, keep_recent_rounds: usize, keep_
 
             // Rule A — Superseded read pruning across ALL rounds before the latest touch!
             if let Some(c) = call {
-                if c.name == "read" && !c.is_batch_read && char_len > 400 {
-                    let superseded = c
-                        .norm_paths
-                        .first()
-                        .is_some_and(|np| latest_full_touch.get(np).is_some_and(|&lt| lt > (mi, bi)))
-                        || c.read_key
-                            .as_ref()
-                            .is_some_and(|k| latest_keyed_read.get(k).is_some_and(|&lt| lt > (mi, bi)));
-                    if superseded {
-                        let path_disp = c.path.as_deref().unwrap_or(c.summary.as_str());
-                        let lines = text_content.lines().count().max(1);
-                        let stub = format!(
-                            "[pruned superseded read of {path_disp} ({lines} lines) — newer read/edit is below]"
-                        );
-                        if stub.len() < text_content.len() {
-                            saved_chars += (text_content.len() - stub.len()) as u64;
-                            has_superseded = true;
-                            replacements.push((mi, bi, stub, c.norm_paths.clone()));
-                        }
-                        continue;
+                if char_len > 400 && superseded(c, (mi, bi)) {
+                    let path_disp = c.path.as_deref().unwrap_or(c.summary.as_str());
+                    let lines = text_content.lines().count().max(1);
+                    let stub = format!(
+                        "[pruned superseded read of {path_disp} ({lines} lines) — newer read/edit is below]"
+                    );
+                    if stub.len() < text_content.len() {
+                        saved_chars += (text_content.len() - stub.len()) as u64;
+                        has_superseded = true;
+                        replacements.push((mi, bi, stub, c.norm_paths.clone()));
                     }
+                    continue;
                 }
             }
 
-            // Rule B — Old bulky tool_result masking strictly before last keep_recent_rounds tool turns.
+            // Rule B — Old bulky tool_result masking outside what `keep` protects.
             if mi < old_tool_cutoff
+                && !kept_reads.contains(&(mi, bi))
                 && char_len > 550
                 && Some(id) != latest_failing_check_id.as_deref()
             {
@@ -6442,12 +6475,13 @@ pub fn detect_git_branch(cwd: &Path) -> Option<String> {
 const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these)
 - Follow each tool's schema. Send only fields needed for this action with the declared types. Omit unused options instead of filling in empty strings, arrays, false or zero. On invalid input correct the specific argument before retrying.
 - Choose path OR paths for read. For edit use path plus either old_string and new_string OR edits containing those pairs, never both. Copy unique text exactly including indentation but not line numbers. For patch use git unified diff (--- a/path, +++ b/path, @@ -1,2 +1,2 @@), not Begin Patch markers.
+- Understand a codebase, a folder or a topic -> `map` (one call replaces many reads)
 - Read files / inspect a symbol -> `read` (use `symbol: \"name\"` for a single fn/struct/class, `paths: [...]` for batch reads, `offset`/`limit` for ranges; NEVER `cat`/`head`/`tail`/`sed -n`/`nl`)
 - Search text -> `grep` (NEVER `bash` `grep`/`rg`)
 - Find/list files -> `glob` or `read(dir)` (NEVER `bash` `find`/`ls`/`tree`)
 - Edit/create/patch -> `edit` (use `edits: [...]` for multiple edits), `write`, `patch` (NEVER `sed -i`, `perl -i`, `cat <<EOF >`, `echo >` - shell writes bypass checkpoints and LSP diagnostics!)
 - Move/copy/delete/mkdir -> `files` (NEVER `mv`/`cp`/`rm`/`mkdir` in `bash`)
-- Definitions, callers/references, types, compiler diagnostics, repo structure -> `symbol` (faster and 50x cheaper than `grep`+`read`!)
+- Definitions, callers/references, types, compiler diagnostics -> `symbol` (faster and 50x cheaper than `grep`+`read`!)
 - Calculations, JSON/CSV/data scripts -> `python` (persistent notebook; NEVER `bash` `python3 -c`).
 - Project invariants and build quirks -> `memory` (persists across sessions)
 - Work that needs root -> `elevate` (asks for the password once per session, then runs as root with no prompts; NEVER `sudo` for system work inside `bash`)
@@ -6458,13 +6492,14 @@ const ROUTING_TOOLS: &str = "# Tool Routing (strict — NEVER use bash for these
 /// prompt has them in full, but in a long session it sits far from where the
 /// model is working, and models drift toward bash and wrapper scripts.
 const CARD: &str = "[atom: tool rules";
-const CARD_TOOLS: &str = "[atom: tool rules (standing; no reply needed). Read files with `read` (not cat/head/sed -n), search with `grep` (not grep/rg in bash), find files with `glob` (not find/ls), change files with `edit`/`write`/`patch` (not sed -i, echo > or heredocs), move, copy or delete with `files`, navigate code with `symbol`, do root work with `elevate`. `bash` is only for builds, tests, linters, git, package managers and running programs. Call tools directly, independent ones together in one response; `python` is for data work, not for wrapping tool calls.]";
-const CARD_CODE: &str = "[atom: tool rules (standing; no reply needed). Every tool is `atom.*` inside `python`: atom.read, atom.grep, atom.glob, atom.symbol, atom.edit/write/patch, atom.files. `atom.bash` is only for builds, tests, linters, git, package managers and running programs, never cat/grep/find/sed -i/redirects. Put independent calls in one atom.parallel and print only what you need.]";
+const CARD_TOOLS: &str = "[atom: tool rules (standing; no reply needed). Learn unfamiliar code with `map`, read files with `read` (not cat/head/sed -n), search with `grep` (not grep/rg in bash), find files with `glob` (not find/ls), change files with `edit`/`write`/`patch` (not sed -i, echo > or heredocs), move, copy or delete with `files`, navigate code with `symbol`, do root work with `elevate`. `bash` is only for builds, tests, linters, git, package managers and running programs. Call tools directly, independent ones together in one response; `python` is for data work, not for wrapping tool calls.]";
+const CARD_CODE: &str = "[atom: tool rules (standing; no reply needed). Every tool is `atom.*` inside `python`: atom.map (unfamiliar code first), atom.read, atom.grep, atom.glob, atom.symbol, atom.edit/write/patch, atom.files. `atom.bash` is only for builds, tests, linters, git, package managers and running programs, never cat/grep/find/sed -i/redirects. Put independent calls in one atom.parallel and print only what you need.]";
 
 /// Tool routing when code mode is on: everything goes through `python`.
 const ROUTING_CODE: &str = "# Code mode (how you use the tools)
 - Every tool is a method on `atom` inside ONE `python` tool. `python` is the only doing tool you get; `todo`, `ask`, `task`, `agent`, `memory`, `make_tool` and `settings` stay direct because they drive the session itself.
 - One script chains as many tool calls as the job needs, and only what you `print` comes back to you. That is the whole point: never print raw file bodies or search dumps - slice, filter and count in Python, then print the answer.
+- Unfamiliar code: `print(atom.map())`, or `atom.map(paths=[...])` / `atom.map(query=...)`, explains it in one call; read only the ranges you need after that.
 - Reaching for a tool: `atom.read(path=...)` / `atom.grep(...)` / `atom.glob(...)` / `atom.symbol(action=...)` (faster and 50x cheaper than grep+read) / `atom.bash(...)` / `atom.edit(...)` / `atom.write(...)` / `atom.patch(...)` / `atom.files(...)` / `atom.elevate(...)` / `atom.job(...)` / `atom.todo(...)` / `atom.memory(...)` / `atom.fetch(...)` / `atom.search(...)`. `atom.help(name)` has the exact arguments; `atom.tools()` lists everything, MCP and `my_*` tools included (`atom.call('mcp__srv__tool', **args)`).
 - Independent calls go in ONE `atom.parallel({...})` block - they run at once on threads. Never read files or run searches one at a time when you can batch them.
 - Every script has a time limit (`timeout`, default 60s): keep each call to one legible step, put long builds and test runs in the background (`background=True`) or raise `timeout`. A script that outlives its limit is interrupted, not hung.
@@ -8751,7 +8786,7 @@ mod tests {
         }
         let b = bodies.lock().unwrap();
         assert!(b[0]["tools"].to_string().len() < b[1]["tools"].to_string().len());
-        assert!(!b[0]["messages"].to_string().contains("repository hints"));
+        assert!(!b[0]["messages"].to_string().contains("code that may matter here"));
         let cfg = &mut a.api.cfg;
         cfg.model = "gpt-5.2".into();
         assert_eq!(Work::Question.effort(cfg), Some("low"));
@@ -9270,7 +9305,7 @@ mod tests {
         for name in &tool_names {
             // The critic can look, never change: python there is a read-only script.
             assert!(
-                matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "python"),
+                matches!(name.as_str(), "read" | "grep" | "glob" | "symbol" | "map" | "python"),
                 "unexpected non-readonly tool in critic: {name}"
             );
             if name != "python" {

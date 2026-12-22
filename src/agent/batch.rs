@@ -3,7 +3,7 @@
 use super::*;
 
 const MEMBERS: &[&str] = &[
-    "read", "grep", "glob", "symbol", "edit", "write", "patch", "files", "bash", "fetch", "search",
+    "read", "grep", "glob", "map", "symbol", "edit", "write", "patch", "files", "bash", "fetch", "search",
 ];
 const LIMIT: usize = 8;
 pub(crate) fn definition() -> Value {

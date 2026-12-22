@@ -2,9 +2,11 @@ use super::*;
 use crate::Res;
 use std::io::Read;
 
+/// Columns inside a panel's frame.
 pub(super) fn columns() -> usize {
     terminal::size()
         .map_or(80, |s| usize::from(s.0))
+        .saturating_sub(2)
         .clamp(20, 240)
 }
 pub(super) fn plain(s: &str, w: usize) -> Vec<String> {
@@ -134,7 +136,7 @@ impl Ui {
             top: 0,
         });
         let path = arg.to_string();
-        let h = self.last_h.saturating_sub(3).clamp(3, 80);
+        let h = self.last_h.saturating_sub(4).clamp(3, 80);
         std::thread::spawn(move || {
             let lines = load(&path, w, h);
             let _ = tx.send(Msg::Preview(at, lines, reply));

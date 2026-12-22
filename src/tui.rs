@@ -1,10 +1,13 @@
 //! Full-screen TUI: header, scrollable transcript, input box, footer.
-//! Each frame is diffed against the previous one; only changed rows are written.
+//! Each frame is diffed against the previous one; only changed cells are written.
 
 mod panel;
 mod workspace;
 mod preview;
 mod enhance;
+mod glow;
+mod lottery;
+use glow::{Ink, dim, glow, hot, mini_atom};
 use panel::Panel;
 use crate::agent::VerifiedLedger;
 use crate::Res;
@@ -39,7 +42,8 @@ const ITALIC: &str = "\x1b[3m";
 const UNDER: &str = "\x1b[4m";
 const STRIKE: &str = "\x1b[9m";
 
-// Graphite surfaces with cool highlights and semantic status colors.
+// Quiet greys and semantic status colors. ACCENT, VIOLET and their backgrounds stand for
+// the model's glow and are filled in when a frame is drawn (see `glow::tints`).
 const RED: &str = "\x1b[38;2;231;165;165m";
 const GREEN: &str = "\x1b[38;2;182;203;169m";
 const YELLOW: &str = "\x1b[38;2;223;204;159m";
@@ -51,8 +55,8 @@ const VIOLET: &str = "\x1b[38;2;179;199;223m";
 const ORCHID: &str = "\x1b[38;2;202;186;221m";
 const LAVENDER: &str = "\x1b[38;2;242;242;242m";
 const PINK_GLOW: &str = "\x1b[38;2;223;154;175m";
-const PLUM_MUTED: &str = "\x1b[38;2;192;192;192m";
-const PLUM_FAINT: &str = "\x1b[38;2;155;155;155m";
+const PLUM_MUTED: &str = "\x1b[38;2;154;158;172m";
+const PLUM_FAINT: &str = "\x1b[38;2;112;116;130m";
 const BG_VELVET: &str = "\x1b[48;2;24;24;24m";
 const BG_SELECT: &str = "\x1b[48;2;61;61;61m";
 const BG_DIFF_ADD: &str = "\x1b[48;2;28;48;40m";
@@ -81,7 +85,11 @@ const ASK_ENTER_GUARD: Duration = Duration::from_millis(300);
 const TOAST_DURATION: Duration = Duration::from_millis(2200);
 const ESC_REWIND_WINDOW: Duration = Duration::from_millis(900);
 const TOOL_FLASH_DURATION: Duration = Duration::from_millis(350);
+/// The welcome atom spins this long, slowing to rest over the last seconds.
+const WELCOME_SECS: u64 = 8;
 const MENU_SLIDE_DURATION: Duration = Duration::from_millis(110);
+/// How long the row a menu selection left takes to fade.
+const MENU_TRAIL: Duration = Duration::from_millis(160);
 
 fn ease_out_cubic(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
@@ -93,25 +101,21 @@ fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-fn purple_spectrum(t: f64) -> (u8, u8, u8) {
-    const STOPS: [(u8, u8, u8); 5] = [
-        (146, 160, 185),
-        (179, 199, 223),
-        (202, 186, 221),
-        (226, 226, 226),
-        (172, 208, 203),
-    ];
-    let p = t.rem_euclid(1.0) * STOPS.len() as f64;
-    let i = (p.floor() as usize) % STOPS.len();
-    let j = (i + 1) % STOPS.len();
-    lerp_rgb(STOPS[i], STOPS[j], p - p.floor())
+/// A seamless loop of colours around the model's glow.
+fn spectrum(t: f64) -> (u8, u8, u8) {
+    let g = glow();
+    let stops = [dim(0.2), g, hot(0.4), hot(0.8), lerp_rgb(g, (g.2, g.0, g.1), 0.35)];
+    let p = t.rem_euclid(1.0) * stops.len() as f64;
+    let i = (p.floor() as usize) % stops.len();
+    let j = (i + 1) % stops.len();
+    lerp_rgb(stops[i], stops[j], p - p.floor())
 }
 
 fn fg_rgb(rgb: (u8, u8, u8)) -> String {
     format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2)
 }
 
-/// Smoothly color each non-space character across `purple_spectrum`.
+/// Smoothly color each non-space character across the glow's `spectrum`.
 fn gradient_text(text: &str, phase: f64, span: f64) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
@@ -125,7 +129,7 @@ fn gradient_text(text: &str, phase: f64, span: f64) -> String {
             out.push(' ');
             continue;
         }
-        let rgb = purple_spectrum(phase + (i as f64 / denom) * span);
+        let rgb = spectrum(phase + (i as f64 / denom) * span);
         if last_rgb != Some(rgb) {
             out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
             last_rgb = Some(rgb);
@@ -169,81 +173,19 @@ fn shimmer_text(text: &str, elapsed_ms: u128, base: (u8, u8, u8), peak: (u8, u8,
     out
 }
 
-/// Full-width hairline `─` in a smooth purple fade, with an animated travelling energy pulse when `pulse` is true.
-fn gradient_rule(w: usize, phase: f64, pulse: bool) -> String {
-    if w == 0 {
-        return String::new();
-    }
-    let denom = w.saturating_sub(1).max(1) as f64;
-    let pulse_pos = phase.rem_euclid(1.0);
-    let mut out = String::with_capacity(w * 18 + 4);
-    let mut last_rgb: Option<(u8, u8, u8)> = None;
+/// Full-width hairline that fades out towards both ends.
+fn gradient_rule(w: usize) -> String {
+    let mut ink = Ink::default();
     for i in 0..w {
-        let x = i as f64 / denom;
-        let arch = (x * std::f64::consts::PI).sin().powf(0.65);
-        let base = lerp_rgb((71, 71, 71), (136, 146, 160), arch);
-        let rgb = if pulse {
-            let mut dist = (x - pulse_pos).abs();
-            if dist > 0.5 {
-                dist = 1.0 - dist;
-            }
-            let wave = (-(dist / 0.085).powi(2)).exp();
-            let halo = (-(dist / 0.22).powi(2)).exp() * 0.50;
-            let c1 = lerp_rgb(base, (192, 122, 255), halo);
-            lerp_rgb(c1, (248, 224, 255), wave)
-        } else {
-            base
-        };
-        if last_rgb != Some(rgb) {
-            out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
-            last_rgb = Some(rgb);
-        }
-        out.push('─');
+        let arch = (i as f64 / w.saturating_sub(1).max(1) as f64 * std::f64::consts::PI).sin();
+        ink.put('─', lerp_rgb((52, 55, 68), dim(0.35), (arch * 12.0).round() / 12.0), false);
     }
-    out.push_str(RST);
-    out
-}
-
-/// Square top border `┌───┐` with a travelling neon-orchid light pulse while running.
-fn pulse_border_top(w: usize, phase: f64) -> String {
-    if w < 2 {
-        return "─".repeat(w);
-    }
-    let inner = w - 2;
-    let pulse_pos = phase.rem_euclid(1.0);
-    let denom = w.saturating_sub(1).max(1) as f64;
-    let mut out = String::with_capacity(w * 18 + 8);
-    let mut last_rgb: Option<(u8, u8, u8)> = None;
-    for i in 0..w {
-        let ch = if i == 0 {
-            '┌'
-        } else if i == inner + 1 {
-            '┐'
-        } else {
-            '─'
-        };
-        let x = i as f64 / denom;
-        let mut dist = (x - pulse_pos).abs();
-        if dist > 0.5 {
-            dist = 1.0 - dist;
-        }
-        let wave = (-(dist / 0.08).powi(2)).exp();
-        let halo = (-(dist / 0.20).powi(2)).exp() * 0.55;
-        let c1 = lerp_rgb((98, 98, 98), (172, 208, 203), halo);
-        let rgb = lerp_rgb(c1, (216, 227, 233), wave);
-        if last_rgb != Some(rgb) {
-            out.push_str(&format!("\x1b[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2));
-            last_rgb = Some(rgb);
-        }
-        out.push(ch);
-    }
-    out.push_str(RST);
-    out
+    ink.done()
 }
 
 /// Real-time 3D-projected Rutherford/Bohr Atom rendered onto a high-resolution Unicode Braille grid
-/// with depth-buffered purple-violet shading, 3 tilted precessing orbits, 3 orbiting electrons with
-/// 14-step fading comet trails, pulsing quantum nucleus, and smooth `boot_p` (0.0 -> 1.0) orbital ignition.
+/// lit by the model's glow: 3 tilted precessing orbits, 3 electrons with fading comet trails,
+/// a pulsing nucleus that sends out photons, and smooth `boot_p` (0.0 -> 1.0) orbital ignition.
 fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<String> {
     if cols == 0 || rows == 0 {
         return vec![];
@@ -349,11 +291,11 @@ fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<
                 let shimmer = 0.5 + 0.5 * (theta * 2.0 - t_secs * 1.4 + (k as f64) * 1.3).sin();
                 let rgb = if z >= 0.0 {
                     let front_t = (z / 0.95).clamp(0.0, 1.0);
-                    let base = lerp_rgb((152, 92, 246), (218, 152, 255), front_t);
-                    lerp_rgb(base, (238, 198, 255), shimmer * 0.28)
+                    let base = lerp_rgb(dim(0.35), glow(), front_t);
+                    lerp_rgb(base, hot(0.6), shimmer * 0.35)
                 } else {
                     let back_t = ((-z) / 0.95).clamp(0.0, 1.0);
-                    lerp_rgb((128, 82, 212), (76, 50, 144), back_t)
+                    lerp_rgb(dim(0.5), dim(0.76), back_t)
                 };
                 plot_dot(&mut grid, sx.round() as isize, sy.round() as isize, z, rgb, 1);
             }
@@ -364,11 +306,11 @@ fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<
     let mx = cols / 2;
     let my = rows / 2;
     let pulse = 0.5 + 0.5 * (t_secs * 2.9).sin();
-    let nuc_core_rgb = lerp_rgb((224, 184, 255), (255, 242, 255), pulse);
-    let nuc_aura_rgb = lerp_rgb((176, 108, 255), (244, 114, 182), pulse);
+    let nuc_core_rgb = lerp_rgb(hot(0.6), glow::WHITE, pulse);
+    let nuc_aura_rgb = lerp_rgb(glow(), hot(0.4), pulse);
 
     if boot_p < 0.08 {
-        set_overlay(&mut grid, mx, my, '·', 0.05, (186, 134, 255), 4, false);
+        set_overlay(&mut grid, mx, my, '·', 0.05, hot(0.3), 4, false);
     } else if boot_p < 0.22 {
         set_overlay(&mut grid, mx, my, '✦', 0.05, nuc_core_rgb, 4, true);
     } else {
@@ -378,7 +320,7 @@ fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<
             let ang = (a as f64) * pi * 0.25 + t_secs * 0.9;
             let hx = (cx_p + ang.cos() * halo_r * 1.3).round() as isize;
             let hy = (cy_p + ang.sin() * halo_r).round() as isize;
-            plot_dot(&mut grid, hx, hy, 0.02, lerp_rgb((156, 98, 255), (236, 156, 255), pulse), 3);
+            plot_dot(&mut grid, hx, hy, 0.02, lerp_rgb(dim(0.2), hot(0.35), pulse), 3);
         }
         let aura_ch = if pulse > 0.55 { '✦' } else { '◈' };
         if cols >= 20 && mx >= 1 && mx + 1 < cols {
@@ -388,34 +330,45 @@ fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<
         set_overlay(&mut grid, mx, my, '◉', 0.08, nuc_core_rgb, 4, true);
     }
 
-    // 3. Draw 3 luminous orbiting electrons with 14-step fading comet phosphor trails.
+    // Photons leave the nucleus and fade on the way out.
+    if boot_p >= 1.0 {
+        for i in 0..14 {
+            let age = (t_secs * 0.38 + i as f64 * 0.6180).fract();
+            let angle = i as f64 * 2.399_963 + (t_secs * 0.38 + i as f64 * 0.6180).floor() * 1.7;
+            let (x, y) = (cx_p + angle.cos() * rx * age * 1.25, cy_p + angle.sin() * ry * age * 1.05);
+            plot_dot(&mut grid, x.round() as isize, y.round() as isize, -5.0, lerp_rgb(hot(0.3), glow::NIGHT, 0.25 + age * 0.7), 0);
+        }
+    }
+
+    // 3. Draw 3 luminous orbiting electrons with fading comet trails.
     let elec_raw = (boot_p - 0.45) / 0.50;
     if elec_raw > 0.0 {
         let ep = ease_out_cubic(elec_raw);
-        let trail_steps = ((14.0 * ep).round() as usize).max(1);
+        const TRAIL: f64 = 24.0;
+        let trail_steps = ((TRAIL * ep).round() as usize).max(1);
         for k in 0..3 {
             let head_theta = t_secs * speeds[k] + offsets[k];
             for step in (1..=trail_steps).rev() {
-                let frac = (step as f64) / 14.0; // 0 = near head, 1 = tail end
-                let theta = head_theta - (step as f64) * 0.082;
+                let frac = (step as f64) / TRAIL; // 0 = near head, 1 = tail end
+                let theta = head_theta - (step as f64) * 0.055;
                 let (sx, sy, z) = project(k, theta, 1.0);
                 let mut rgb = if frac < 0.25 {
-                    lerp_rgb((252, 206, 238), (244, 114, 182), frac / 0.25)
+                    lerp_rgb(glow::WHITE, hot(0.5), frac / 0.25)
                 } else if frac < 0.60 {
-                    lerp_rgb((244, 114, 182), (210, 138, 255), (frac - 0.25) / 0.35)
+                    lerp_rgb(hot(0.5), glow(), (frac - 0.25) / 0.35)
                 } else {
-                    lerp_rgb((156, 98, 255), (86, 56, 178), (frac - 0.60) / 0.40)
+                    lerp_rgb(glow(), dim(0.5), (frac - 0.60) / 0.40)
                 };
                 if z < -0.15 {
-                    rgb = lerp_rgb(rgb, (76, 50, 144), 0.35);
+                    rgb = lerp_rgb(rgb, dim(0.76), 0.35);
                 }
                 let fade = ep * (1.0 - frac * 0.45);
-                rgb = lerp_rgb((76, 50, 144), rgb, fade);
+                rgb = lerp_rgb(dim(0.76), rgb, fade);
                 let rx_p = sx.round() as isize;
                 let ry_p = sy.round() as isize;
                 plot_dot(&mut grid, rx_p, ry_p, z + 0.02, rgb, 2);
                 if step <= 4 {
-                    plot_dot(&mut grid, rx_p + 1, ry_p, z + 0.01, lerp_rgb(rgb, (210, 138, 255), 0.35), 2);
+                    plot_dot(&mut grid, rx_p + 1, ry_p, z + 0.01, lerp_rgb(rgb, glow(), 0.35), 2);
                 }
             }
             // Crisp electron head glyph.
@@ -423,11 +376,11 @@ fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<
             let ex = (sx.round() as isize).clamp(0, (cols * 2 - 1) as isize) as usize / 2;
             let ey = (sy.round() as isize).clamp(0, (rows * 4 - 1) as isize) as usize / 4;
             let (ch, rgb, bold) = if z >= 0.15 {
-                ('◉', lerp_rgb((244, 114, 182), (255, 236, 252), 0.45 + 0.35 * ep), true)
+                ('◉', lerp_rgb(hot(0.5), glow::WHITE, 0.5 + 0.5 * ep), true)
             } else if z >= -0.25 {
-                ('●', lerp_rgb((210, 138, 255), (244, 114, 182), 0.65), true)
+                ('●', hot(0.35), true)
             } else {
-                ('◦', (168, 122, 232), false)
+                ('◦', dim(0.3), false)
             };
             // Keep nucleus dominant unless the electron passes strictly in front of it.
             let prio = if ex == mx && ey == my && z <= 0.20 { 3 } else { 5 };
@@ -515,55 +468,70 @@ struct Entry {
     placeholder: bool,
 }
 
-/// (name, description, takes an argument)
-const COMMANDS: [(&str, &str, bool); 46] = [
-    ("tools", "tool calls · status, arguments, output, diffs", false),
-    ("enhance", "rewrite a prompt so atom can do it in one go · ctrl+g", true),
-    ("context", "inspect request · system, tools or message number", false),
-    ("pin", "keep a session instruction across compaction", true),
-    ("unpin", "remove a pin by number", true),
-    ("drop", "remove tool output by message number", true),
-    ("preview", "file, web URL or last shell output", true),
-    ("palette", "search actions and sessions · Ctrl+P", false),
-    ("route", "opt in · MODEL MODEL … from fast to strong, or off", true),
-    ("remember", "save a project decision · KEY NOTE", true),
-    ("forget", "delete a project decision · KEY", true),
-    ("workspace", "split view · F4 or PATH", false),
-    ("theme", "select plugin theme or default", true),
-    ("timeline", "Time Machine · F3", false),
-    ("status", "inspect session checks, touched files, plan and usage (F2)", false),
+/// (name, description, takes an argument), in the order the menu shows them.
+const COMMANDS: [(&str, &str, bool); 47] = [
+    ("model", "show or set the model", true),
+    ("resume", "switch to a saved session of this directory", true),
+    ("undo", "revert files and conversation to a checkpoint", true),
+    ("lottery", "slot machine that picks a random model", false),
+    ("effort", "low, medium, high, xhigh, max, or default", true),
+    ("review", "adversarial diff review (bugs, edge cases, callers)", false),
+    ("diff", "show workspace git diff summary", false),
+    ("copy", "copy last reply · code · output · all (or drag over text)", false),
     ("goal", "keep working on TEXT across turns until it's really done · clear", true),
+    ("enhance", "rewrite a prompt so atom can do it in one go · ctrl+g", true),
     ("help", "keys and commands", false),
     ("clear", "start a new session", false),
+    ("context", "inspect request · system, tools or message number", false),
     ("compact", "summarize the conversation to free context", false),
     ("prune", "instantly drop stale old tool outputs (0 API cost)", false),
     ("slim", "context diet mode: auto (cache-aware, default), on (always prune), off (append-only)", true),
-    ("model", "show or set the model", true),
-    ("effort", "low, medium, high, xhigh, max, or default", true),
-    ("fast", "toggle fast output mode (supported models, premium price)", false),
-    ("resume", "switch to a saved session of this directory", true),
-    ("fork", "branch this session into a new one", false),
-    ("undo", "revert files and conversation to a checkpoint", true),
-    ("rewind", "alias for /undo: rewind to a checkpoint", true),
+    ("pin", "keep a session instruction across compaction", true),
+    ("unpin", "remove a pin by number", true),
+    ("drop", "remove tool output by message number", true),
+    ("cost", "show token usage, cache savings, and estimated cost", false),
+    ("status", "inspect session checks, touched files, plan and usage (F2)", false),
+    ("timeline", "Time Machine · F3", false),
     ("checkpoints", "list saved file checkpoints", false),
-    ("copy", "copy last reply · code · output · all (or drag over text)", false),
-    ("diff", "show workspace git diff summary", false),
-    ("review", "adversarial diff review (bugs, edge cases, callers)", false),
+    ("rewind", "alias for /undo: rewind to a checkpoint", true),
+    ("fork", "branch this session into a new one", false),
+    ("search", "search saved sessions for text", true),
+    ("export", "export this session transcript to markdown [path]", false),
+    ("tools", "tool calls · status, arguments, output, diffs", false),
+    ("workspace", "split view · F4 or PATH", false),
+    ("preview", "file, web URL or last shell output", true),
     ("map", "show ranked PageRank repo-map & symbols", false),
     ("lsp", "show active LSP servers and diagnostics", false),
     ("memory", "show learned project memories for this repo", false),
+    ("remember", "save a project decision · KEY NOTE", true),
+    ("forget", "delete a project decision · KEY", true),
     ("jobs", "list background shell jobs", false),
-    ("cost", "show token usage, cache savings, and estimated cost", false),
-    ("export", "export this session transcript to markdown [path]", false),
-    ("search", "search saved sessions for text", true),
+    ("agents", "the agent team: who is doing what", false),
+    ("palette", "search actions and sessions · Ctrl+P", false),
+    ("fast", "toggle fast output mode (supported models, premium price)", false),
+    ("route", "opt in · MODEL MODEL … from fast to strong, or off", true),
+    ("theme", "select plugin theme or default", true),
     ("mcp", "MCP servers and their tools", false),
     ("plugins", "manage plugins · /plugins help", false),
     ("skills", "installed and suggested skills", false),
-    ("agents", "the agent team: who is doing what", false),
     ("login", "switch provider or account", false),
     ("providers", "providers found on this machine, with model counts", false),
     ("exit", "quit (resume later with atom -c)", false),
 ];
+
+/// Where each group of `COMMANDS` starts.
+const GROUPS: [(&str, &str); 5] = [("model", "everyday"), ("context", "context"), ("status", "session"), ("tools", "project"), ("palette", "setup")];
+
+fn command_group(name: &str) -> &'static str {
+    let mut group = "";
+    for (n, _, _) in COMMANDS {
+        group = GROUPS.iter().find(|g| g.0 == n).map_or(group, |g| g.1);
+        if n == name {
+            return group;
+        }
+    }
+    ""
+}
 
 const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · ctrl+g enhances your prompt · drag over text to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
@@ -959,7 +927,7 @@ struct GroupStats {
 fn task_label(it: &Item) -> Option<&str> {
     let Kind::Tool { name, input, .. } = &it.kind else { return None };
     Some(match name.as_str() {
-        "read" | "grep" | "glob" | "symbol" => "Explore code",
+        "read" | "grep" | "glob" | "map" | "symbol" => "Explore code",
         "edit" | "write" | "patch" | "files" => "Update files",
         "search" | "fetch" => "Research online",
         "bash" | "elevate" => {
@@ -1175,6 +1143,11 @@ struct Ui {
     workspace: Option<String>,
     preview_at: Option<Instant>,
     reduced_motion: bool,
+    /// The light being faded from, the one shown now for the model, and since when.
+    light: (glow::Rgb, glow::Rgb, Option<Instant>),
+    /// When the last turn ended: a ripple runs along the context rail.
+    done_at: Option<Instant>,
+    prev_w: usize,
     /// Calls the user asked to cancel that haven't stopped yet.
     stopping: Vec<String>,
     /// Text selected with the mouse in the transcript, and where the
@@ -1210,6 +1183,8 @@ struct Ui {
     /// Popup menu slide-open transition timer & active menu category.
     menu_open_at: Option<Instant>,
     menu_kind: u8,
+    /// Selected row and row count last drawn, and the row the selection just left.
+    menu_trail: (usize, usize, Option<(usize, Instant)>),
     last_cache: Instant,
     last_conn: Instant,
     pings: u64,
@@ -1235,6 +1210,7 @@ impl Ui {
         let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
         let home = config::home().display().to_string();
         let cwd = cwd.strip_prefix(&home).map_or(cwd.clone(), |r| format!("~{r}"));
+        let light = glow::model_glow(&o.model);
         Ui {
             cmd,
             cfg: None,
@@ -1295,6 +1271,9 @@ impl Ui {
             workspace: None,
             preview_at: None,
             reduced_motion: std::env::var_os("ATOM_REDUCED_MOTION").is_some_and(|s| s != "0"),
+            light: (light, light, None),
+            done_at: None,
+            prev_w: 0,
             stopping: vec![],
             select: None,
             view_map: ViewMap::default(),
@@ -1317,6 +1296,7 @@ impl Ui {
             esc_rewind_at: None,
             menu_open_at: None,
             menu_kind: 0,
+            menu_trail: (0, 0, None),
             last_cache: Instant::now(),
             last_conn: Instant::now(),
             pings: 0,
@@ -1694,23 +1674,33 @@ impl Ui {
             });
         };
         if self.workspace.as_ref().is_some_and(|p| !p.is_empty()) {consider(Duration::from_millis(750));}
-        // ~60 fps while ANY item is revealing or a popup menu is sliding open.
-        if self.panel.is_none() && !self.reduced_motion && (self.items.iter().any(Item::revealing) || self.menu_open_at.is_some()) {
+        let fading = self.light.2.is_some_and(|t| t.elapsed() < glow::FADE) || self.done_at.is_some_and(|t| t.elapsed() < glow::RIPPLE);
+        let spinning = matches!(&self.panel, Some(Panel::Lottery(l)) if l.moving());
+        let igniting = self.panel.is_none() && self.items.is_empty();
+        let opening = igniting && self.boot_at.elapsed().as_secs() < WELCOME_SECS;
+        // ~60 fps while something moves: revealed text, a menu, the light, the atom, the reels.
+        if !self.reduced_motion
+            && (spinning || opening || fading || (self.panel.is_none() && (self.items.iter().any(Item::revealing) || self.menu_open_at.is_some() || self.menu_trail.2.is_some())))
+        {
             // The Windows console parses output far slower than Unix terminals:
             // 60 full frames a second while text streams starved key handling.
             return Some(Duration::from_millis(if cfg!(windows) { 33 } else { 16 }));
         }
-        // ~25 fps on the welcome screen (real-time 3D ASCII atom!) or during brief 350ms tool completion flash.
-        if self.panel.is_none() && !self.reduced_motion && ((self.items.is_empty() && self.boot_at.elapsed().as_secs() < 5) || self.items.iter().any(Item::animating)) {
+        // The welcome atom never stops; ~30 fps keeps it cheap once it has formed.
+        if igniting && !self.reduced_motion {
+            consider(Duration::from_millis(if cfg!(windows) { 60 } else { 33 }));
+        }
+        // ~25 fps during the brief flash of a finished tool.
+        if self.panel.is_none() && !self.reduced_motion && self.items.iter().any(Item::animating) {
             consider(Duration::from_millis(40));
         }
-        // ~16 fps while running, shimmering, or showing a pulsing danger modal.
+        // ~30 fps while running, shimmering, or showing a pulsing danger modal.
         if self.running
             || self.transient_status.is_some()
             || self.items.iter().any(Item::live)
             || self.ask.as_ref().is_some_and(|a| a.req.danger.is_some())
         {
-            consider(Duration::from_millis(if self.reduced_motion || self.panel.is_some() { 500 } else { 60 }));
+            consider(Duration::from_millis(if self.reduced_motion || self.panel.is_some() { 500 } else if cfg!(windows) { 60 } else { 33 }));
         }
         if let Some(t) = self.ctrl_c_at {
             if let Some(rem) = CTRL_C_WINDOW.checked_sub(t.elapsed()) {
@@ -2124,6 +2114,7 @@ impl Ui {
                 self.items.push(Item::new(Kind::Error(s)));
             }
             Ev::Done => {
+                self.done_at = Some(Instant::now());
                 self.notify_plugins("turn_end");
                 self.close_think();
                 // Calls still waiting when the turn ends never ran.
@@ -2313,15 +2304,26 @@ impl Ui {
             if s.contains(char::is_whitespace) {
                 return vec![];
             }
-            let q = &s[1..];
-            return COMMANDS
+            // Names that start with the query, then names containing it, then descriptions.
+            let q = s[1..].to_lowercase();
+            let rank = |n: &str, d: &str| {
+                let n = n.to_lowercase();
+                if n.starts_with(&q) {
+                    Some(0)
+                } else if n.contains(&q) {
+                    Some(1)
+                } else {
+                    (q.chars().count() > 1 && d.to_lowercase().contains(&q)).then_some(2)
+                }
+            };
+            let mut hits: Vec<(u8, Entry)> = COMMANDS
                 .iter()
-                .filter(|c| c.0.starts_with(q))
-                .map(|&(n, d, arg)| entry(format!("/{n}{}", if arg { " " } else { "" }), d.to_string(), !arg))
+                .filter_map(|&(n, d, arg)| Some((rank(n, d)?, entry(format!("/{n}{}", if arg { " " } else { "" }), d.to_string(), !arg))))
                 .chain(crate::plugins::session().commands.iter()
-                    .filter(|(n, _)| n.starts_with(q))
-                    .map(|(n, cmd)| entry(format!("/{n} "), cmd.description.clone(), false)))
+                    .filter_map(|(n, cmd)| Some((rank(n, &cmd.description)?, entry(format!("/{n} "), cmd.description.clone(), false)))))
                 .collect();
+            hits.sort_by_key(|h| h.0);
+            return hits.into_iter().map(|h| h.1).collect();
         }
 
         // `@file` fuzzy path autocomplete.
@@ -3343,6 +3345,11 @@ impl Ui {
             }
             "model" if arg.is_empty() => self.note(format!("model: {} · type /model and a space to pick", self.o.model)),
             "model" => self.send(Cmd::Model(arg.into())),
+            "lottery" => match lottery::Lottery::new(&self.models, &self.o.model, self.reduced_motion) {
+                Some(l) => self.panel = Some(Panel::Lottery(l)),
+                None if self.models_loading => self.note("still listing models; try /lottery again in a moment"),
+                None => self.note("no other models to draw from; add a provider with /login"),
+            },
             "effort" => match arg {
                 "low" | "medium" | "high" | "xhigh" | "max" => {
                     self.o.effort = Some(arg.into());
@@ -3552,6 +3559,12 @@ impl Ui {
                 if let Some(new)=theme.get(key){for row in &mut rows{*row=row.replace(old,new)}}
             }
         }
+        if color_enabled() {
+            let tints = glow::tints();
+            for r in &mut rows {
+                *r = glow::tint(r, &tints);
+            }
+        }
         let cursor_vis = self.ask.is_none() && self.panel.is_none();
         let cur_state = (cx, cy, cursor_vis);
         if rows == self.prev && self.prev_cursor == Some(cur_state) {
@@ -3560,20 +3573,16 @@ impl Ui {
 
         let mut o: Vec<u8> = Vec::with_capacity(16 << 10);
         let _ = queue!(o, BeginSynchronizedUpdate, cursor::Hide);
-        if self.prev.len() != rows.len() {
+        if self.prev.len() != rows.len() || self.prev_w != w {
             self.prev.clear();
+            self.prev_w = w;
             let _ = queue!(o, Clear(ClearType::All));
         }
         for (i, r) in rows.iter().enumerate() {
             if self.prev.get(i) == Some(r) {
                 continue;
             }
-            let _ = queue!(o, cursor::MoveTo(0, i as u16));
-            o.extend_from_slice(r.as_bytes());
-            // A full-width row leaves the cursor on its last cell; clearing would erase it.
-            if vis(r) < w {
-                let _ = queue!(o, Clear(ClearType::UntilNewLine));
-            }
+            glow::paint_row(&mut o, i as u16, self.prev.get(i).map(String::as_str), r, w);
         }
         if cursor_vis {
             let _ = queue!(o, cursor::MoveTo(cx, cy), cursor::Show);
@@ -3586,7 +3595,20 @@ impl Ui {
         self.prev_cursor = Some(cur_state);
     }
 
+    /// The model's light, faded over from the last model's.
+    fn light_up(&mut self) {
+        let want = glow::model_glow(&self.o.model);
+        let t = self.light.2.map_or(1.0, |t| t.elapsed().as_secs_f64() / glow::FADE.as_secs_f64());
+        let now = lerp_rgb(self.light.0, self.light.1, ease_out_cubic(t));
+        if want != self.light.1 {
+            self.light = if self.reduced_motion { (want, want, None) } else { (now, want, Some(Instant::now())) };
+            return glow::set_glow(self.light.0);
+        }
+        glow::set_glow(now);
+    }
+
     fn frame(&mut self, w: usize, h: usize) -> (Vec<String>, (u16, u16)) {
+        self.light_up();
         if self.panel.is_some() {
             return (self.panel_rows(w, h), (0, 0));
         }
@@ -3594,12 +3616,15 @@ impl Ui {
         let todo = if h >= 8 { self.todo_bar(w) } else { None };
         let fixed_chrome = 3 + usize::from(show_rule) + usize::from(todo.is_some());
         let max_box_h = h.saturating_sub(fixed_chrome).max(3);
-        let (boxed, cr, cc) = self.input_box(w, max_box_h);
+        let (mut boxed, cr, cc) = self.input_box(w, max_box_h);
         let status = self.status_row(w);
         let footer = self.footer(w);
         let body = h.saturating_sub(fixed_chrome + boxed.len());
         let left=if self.workspace.is_some() && w>=84{w*3/5}else{w};
-        let mut view = self.viewport(left, body);
+        let menu = self.menu_rows(w, body);
+        // The welcome atom fits itself above an open menu; a transcript stays put behind it.
+        let above = body.saturating_sub(menu.len());
+        let mut view = self.viewport(left, if self.items.is_empty() { above } else { body });
         (self.view_map.top, self.view_map.width) = (1 + usize::from(show_rule), left);
         if let Some(sel) = self.select {
             let ((s, sc), (e, ec)) = sel.span();
@@ -3613,10 +3638,11 @@ impl Ui {
             }
         }
         if left<w {self.split_workspace(&mut view,left,w-left-3)}
-        let mut overlay = self.menu_rows(w, body);
-        if overlay.is_empty() {
-            overlay = self.queued_rows(w);
+        if !menu.is_empty() {
+            view.truncate(above);
+            self.click_rows.truncate(above);
         }
+        let overlay = if menu.is_empty() { self.queued_rows(w) } else { vec![] };
         let k = overlay.len().min(view.len());
         let start = view.len() - k;
         self.click_rows.truncate(start);
@@ -3626,13 +3652,19 @@ impl Ui {
         let mut rows = Vec::with_capacity(h);
         rows.push(self.header(w));
         if show_rule {
-            rows.push(format!("{PLUM_FAINT}{}{RST}", "─".repeat(w)));
+            let used = self.stats.ctx as f64 / self.stats.limit.max(1) as f64;
+            let ripple = self.done_at.filter(|_| !self.reduced_motion).map(|t| t.elapsed().as_secs_f64() / glow::RIPPLE.as_secs_f64());
+            rows.push(glow::context_rail(w, used, ripple.filter(|p| *p < 1.0)));
         }
         rows.extend(view);
         if let Some(tb) = todo {
             rows.push(tb);
         }
         rows.push(status);
+        if menu.first().is_some_and(|r| r.contains('╭')) {
+            boxed[0] = boxed[0].replacen('╭', "├", 1).replacen('╮', "┤", 1);
+        }
+        rows.extend(menu);
         let top = rows.len();
         rows.extend(boxed);
         rows.push(footer);
@@ -3645,12 +3677,12 @@ impl Ui {
         let (emblem, grad_phase) = if self.running && !self.reduced_motion {
             let ms = self.started.elapsed().as_millis();
             let g = ORBIT_EMBLEM[(ms / 160) as usize % ORBIT_EMBLEM.len()];
-            let col = fg_rgb(purple_spectrum((ms as f64) / 1800.0));
+            let col = fg_rgb(spectrum((ms as f64) / 1800.0));
             (format!("{col}{g}{RST}"), (ms as f64) / 2600.0)
         } else if self.items.is_empty() {
             let t = self.boot_time();
             let g = ORBIT_EMBLEM[((t * 3.0) as usize) % ORBIT_EMBLEM.len()];
-            let col = fg_rgb(purple_spectrum(t * 0.22));
+            let col = fg_rgb(spectrum(t * 0.22));
             (format!("{col}{g}{RST}"), t * 0.18)
         } else {
             (format!("{ACCENT}✦{RST}"), 0.08)
@@ -3674,16 +3706,14 @@ impl Ui {
         }
         if s.limit > 0 {
             let pct = (s.ctx as f64 / s.limit as f64).clamp(0.0, 1.0);
-            let filled = ((pct * 5.0).round() as usize).min(5);
-            let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(5 - filled));
             let gcol = if pct >= 0.80 {
                 RED
             } else if pct >= 0.60 {
                 YELLOW
             } else {
-                VIOLET
+                PLUM_MUTED
             };
-            right_parts.push(format!("{gcol}{bar}{RST} {PLUM_MUTED}{}/{}{RST}", k(s.ctx), k(s.limit)));
+            right_parts.push(format!("{gcol}{}/{}{RST}", k(s.ctx), k(s.limit)));
         }
         if s.hit > 0 || s.cached > 0 {
             let ccol = if s.hit >= 70 { GREEN } else { PLUM_MUTED };
@@ -3694,8 +3724,8 @@ impl Ui {
             right_parts.push(format!("{LAVENDER}{c}{RST}"));
         }
 
-        // Protect minimum left space for brand + model name.
-        let min_left = (brand_w + 2 + vis(&self.o.model).min(18)).min(w);
+        // Protect minimum left space for the brand and folder.
+        let min_left = (brand_w + 2 + vis(&self.cwd).min(14)).min(w);
         let right_budget = w.saturating_sub(min_left + 2);
         let mut right = String::new();
         for part in &right_parts {
@@ -3713,27 +3743,10 @@ impl Ui {
         }
         let right_w = vis(&right);
 
-        // Left middle: model + effort/fast + cwd + git branch.
+        // Left middle: cwd + git branch (the composer names the model).
         let mid_budget = w.saturating_sub(brand_w + right_w + 1);
         let mut mid = String::new();
         let mut used = 0usize;
-        let model_clean = sanitize_raw(&self.o.model);
-        let model_disp = trunc(&model_clean, mid_budget.saturating_sub(2));
-        if !model_disp.is_empty() {
-            used += 2 + vis(&model_disp);
-            mid.push_str(&format!("  {BOLD}{LAVENDER}{model_disp}{RST}"));
-        }
-        if let Some(e) = &self.o.effort {
-            let tag = format!(" · {e}");
-            if used + vis(&tag) <= mid_budget {
-                used += vis(&tag);
-                mid.push_str(&format!("{VIOLET}{tag}{RST}"));
-            }
-        }
-        if self.o.fast && used + 3 <= mid_budget {
-            used += 3;
-            mid.push_str(&format!(" {YELLOW}⚡{RST}"));
-        }
         let branch_str = self
             .git_branch
             .as_deref()
@@ -3787,7 +3800,7 @@ impl Ui {
         let mut bar = String::new();
         for i in 0..bar_w {
             if i < filled {
-                let rgb = lerp_rgb((156, 98, 255), (110, 231, 183), i as f64 / (bar_w.saturating_sub(1).max(1) as f64));
+                let rgb = lerp_rgb(dim(0.4), hot(0.2), i as f64 / (bar_w.saturating_sub(1).max(1) as f64));
                 bar.push_str(&format!("{}━", fg_rgb(rgb)));
             } else if i == filled && done < total {
                 bar.push_str(&format!("{ORCHID}╸"));
@@ -3798,7 +3811,7 @@ impl Ui {
         bar.push_str(RST);
 
         let pulse_col = if self.running {
-            fg_rgb(purple_spectrum(self.started.elapsed().as_secs_f64() * 0.5))
+            fg_rgb(spectrum(self.started.elapsed().as_secs_f64() * 0.5))
         } else {
             ACCENT.to_string()
         };
@@ -3858,11 +3871,8 @@ impl Ui {
             }
             if let Some(ts) = &self.transient_status {
                 let ms = self.started.elapsed().as_millis();
-                let f = SPIN[(ms / 80) as usize % SPIN.len()];
-                let scol = fg_rgb(purple_spectrum((ms as f64) / 2000.0));
-                let line = trunc(&format!("{ts}{bg}"), w.saturating_sub(4));
-                let shim = shimmer_text(&line, ms, (164, 130, 230), (248, 236, 255));
-                return format!(" {scol}{f}{RST} {shim}");
+                let line = trunc(&format!("{ts}{bg}"), w.saturating_sub(6));
+                return format!(" {} {}", mini_atom(ms), shimmer_text(&line, ms, dim(0.15), glow::WHITE));
             }
             let mut parts = vec![];
             if !self.queue.is_empty() {
@@ -3878,11 +3888,9 @@ impl Ui {
             };
         }
 
-        // 3. Running: animated purple-spectrum orbital spinner + Claude Code-style sweeping shimmer!
+        // 3. Running: a small atom and a light sweeping over what's going on.
         let el = self.started.elapsed();
         let ms = el.as_millis();
-        let f = SPIN[(ms / 80) as usize % SPIN.len()];
-        let scol = fg_rgb(purple_spectrum((ms as f64) / 1800.0));
         let running: Vec<&Kind> =
             self.items.iter().map(|i| &i.kind).filter(|k| matches!(k, Kind::Tool { done: None, wait: None, .. })).collect();
         let mut st = if let Some(ts) = &self.transient_status {
@@ -3910,10 +3918,10 @@ impl Ui {
         };
         let suffix_full = format!("{}s{toks}{bg} · {keys}", el.as_secs());
         let suffix = trunc(&suffix_full, w.saturating_sub(14));
-        let st_budget = w.saturating_sub(6 + vis(&suffix));
+        let st_budget = w.saturating_sub(8 + vis(&suffix));
         let st_disp = format!("{}…", trunc(&sanitize_raw(&st), st_budget));
-        let shim = shimmer_text(&st_disp, ms, (168, 126, 242), (252, 242, 255));
-        let out = format!(" {scol}{f}{RST} {shim} {PLUM_MUTED}{suffix}{RST}");
+        let shim = shimmer_text(&st_disp, ms, dim(0.15), glow::WHITE);
+        let out = format!(" {} {shim} {PLUM_MUTED}{suffix}{RST}", mini_atom(ms));
         if vis(&out) > w { trunc_styled(&out, w) } else { out }
     }
 
@@ -3952,63 +3960,63 @@ impl Ui {
         format!("  {astyle}{auto}{RST}{PLUM_FAINT}{extra}{RST}")
     }
 
+    /// What the open menu is filtered by, for highlighting it in the rows.
+    fn menu_query(&self) -> String {
+        if self.input.first() == Some(&'/') {
+            let s: String = self.input[1..].iter().collect();
+            return s.split_once(' ').map_or(s.as_str(), |(_, q)| q.trim()).to_ascii_lowercase();
+        }
+        at_token(&self.input, self.cur).map_or(String::new(), |(_, _, q)| q.to_ascii_lowercase())
+    }
+
+    /// The popup above the composer, framed so that the composer's top edge closes it.
     fn menu_rows(&mut self, w: usize, max_h: usize) -> Vec<String> {
         self.sync_menu_anim();
         let m = self.menu();
         if m.is_empty() || max_h == 0 {
             self.menu_scroll = 0;
             self.menu_open_at = None;
+            self.menu_trail = (0, 0, None);
             return vec![];
         }
         let sel = self.sel.min(m.len() - 1);
-        let has_top_budget = max_h >= 4;
-        let show_hdr = has_top_budget && w >= 18;
-        let chrome = usize::from(show_hdr) + usize::from(has_top_budget);
-        let max_vis = 10usize.min(max_h.saturating_sub(chrome).max(1));
+        let framed = max_h >= 4 && w >= 18;
+        let most = if max_h < 20 { 8 } else { 10 };
+        let target = most.min(max_h - usize::from(framed)).min(m.len());
 
-        // Smooth 110ms ease-out slide-open transition when popup first opens.
-        let target_vis = max_vis.min(m.len());
-        let slide_vis = if target_vis > 1 {
-            if let Some(t) = self.menu_open_at {
-                let p = (t.elapsed().as_secs_f64() / MENU_SLIDE_DURATION.as_secs_f64()).clamp(0.0, 1.0);
-                if p < 1.0 {
-                    ((ease_out_cubic(p) * target_vis as f64).ceil() as usize).clamp(1, target_vis)
-                } else {
-                    self.menu_open_at = None;
-                    target_vis
-                }
-            } else {
-                target_vis
+        // Slides open with an ease-out.
+        let opening = self.menu_open_at.map(|t| t.elapsed().as_secs_f64() / MENU_SLIDE_DURATION.as_secs_f64());
+        let shown = match opening.filter(|p| *p < 1.0 && target > 1) {
+            Some(p) => ((ease_out_cubic(p) * target as f64).ceil() as usize).clamp(1, target),
+            None => {
+                self.menu_open_at = None;
+                target
             }
-        } else {
-            self.menu_open_at = None;
-            target_vis
         };
-
-        // Sticky scroll window (no jitter on every Up/Down press).
-        if m.len() <= slide_vis {
-            self.menu_scroll = 0;
-        } else {
-            if sel < self.menu_scroll {
-                self.menu_scroll = sel;
-            } else if sel >= self.menu_scroll + slide_vis {
-                self.menu_scroll = sel + 1 - slide_vis;
-            }
-            self.menu_scroll = self.menu_scroll.min(m.len() - slide_vis);
-        }
-
+        // The list moves only when the selection would leave it.
+        self.menu_scroll = self.menu_scroll.clamp((sel + 1).saturating_sub(shown), sel).min(m.len() - shown);
         let first = self.menu_scroll;
-        let end = (first + slide_vis).min(m.len());
-        let lw = m[first..end]
-            .iter()
-            .map(|e| vis(e.label.trim_end()))
-            .max()
-            .unwrap_or(0)
-            .min(38);
 
-        let mut rows = Vec::new();
-        if show_hdr {
-            let title = match self.menu_kind {
+        // The row the selection left fades behind it.
+        let (last, len, trail) = self.menu_trail;
+        let moved = last != sel && len == m.len() && !self.reduced_motion;
+        let trail = if moved { Some((last, Instant::now())) } else { trail.filter(|t| len == m.len() && t.1.elapsed() < MENU_TRAIL) };
+        self.menu_trail = (sel, m.len(), trail);
+
+        let kind = self.menu_kind;
+        // Pickers drop the command from their rows: `/model ` is already in the composer.
+        let name = |e: &Entry| {
+            let l = e.label.trim_end();
+            let bare = if matches!(kind, 2..=6 | 8) && !e.placeholder { l.split_once(' ').map_or(l, |(_, r)| r) } else { l };
+            bare.to_string()
+        };
+        let cap = if kind == 7 { w.saturating_sub(8) } else { (w / 2).min(40) }.max(8);
+        let lw = m.iter().map(|e| vis(&name(e))).max().unwrap_or(0).min(cap);
+        let query = self.menu_query();
+        let inner = if framed { w - 2 } else { w };
+        let mut rows = Vec::with_capacity(shown + 1);
+        if framed {
+            let title = match kind {
                 2 => "models",
                 3 => "sessions",
                 4 => "checkpoints",
@@ -4018,60 +4026,28 @@ impl Ui {
                 8 => "context mode",
                 _ => "commands",
             };
-            let count_tag = if m.len() > 1 && !m[0].placeholder {
-                format!(" {} ", m.len())
+            let count = if m[0].placeholder { String::new() } else { format!("{}/{}", sel + 1, m.len()) };
+            rows.push(glow::frame_top(w, &format!("{ACCENT}{BOLD}{title}"), &count));
+        }
+        for (i, e) in m.iter().enumerate().skip(first).take(shown) {
+            let label = name(e);
+            let row = if e.placeholder {
+                format!("   {PLUM_MUTED}{label}{RST}")
             } else {
-                String::new()
+                let tone = if kind == 2 { fg_rgb(glow::model_glow(&label)) } else { LAVENDER.to_string() };
+                // Unfiltered commands name their group where it starts.
+                let group = |e: &Entry| command_group(e.label.trim_end().trim_start_matches('/'));
+                let starts = kind == 1 && query.is_empty() && (i == first || group(&m[i - 1]) != group(e));
+                let tag = if starts { group(e) } else { "" };
+                glow::pick_row(&label, &sanitize_raw(&e.desc), tag, lw, inner, i == sel, &query, &tone)
             };
-            let pill = format!("{BG_CARD_HDR}{ORCHID} {title} {RST}");
-            let pill_w = title.len() + 2;
-            let right_w = count_tag.len();
-            let left_rule = "───";
-            let rem = w.saturating_sub(1 + vis(left_rule) + 1 + pill_w + 1 + right_w + 1);
-            let hdr = format!(
-                " {PLUM_FAINT}{left_rule} {RST}{pill}{PLUM_FAINT} {}{PLUM_MUTED}{count_tag}{RST}",
-                "─".repeat(rem)
-            );
-            rows.push(if vis(&hdr) > w { trunc_styled(&hdr, w) } else { hdr });
-        }
-        if first > 0 && has_top_budget && rows.len() + slide_vis < max_h {
-            rows.push(format!(" {PLUM_MUTED}  ↑ {first} more{RST}"));
-        }
-        for (i, e) in m.iter().enumerate().skip(first).take(slide_vis) {
-            if e.placeholder {
-                let msg = trunc(&e.label, w.saturating_sub(4));
-                rows.push(format!(" {PLUM_MUTED}  {msg}{RST}"));
-                continue;
-            }
-            let lbl = trunc(e.label.trim_end(), lw);
-            let lbl_pad = " ".repeat(lw.saturating_sub(vis(&lbl)));
-            let desc_budget = w.saturating_sub(6 + lw);
-            let desc = trunc(&sanitize_raw(&e.desc), desc_budget);
-            let row_w = w.saturating_sub(1);
-            if i == sel {
-                let body = if desc.is_empty() {
-                    format!("{BG_SELECT}{ORCHID}{BOLD} ❯ {RST}{BG_SELECT}{LAVENDER}{BOLD}{lbl}{RST}{BG_SELECT}")
-                } else {
-                    format!(
-                        "{BG_SELECT}{ORCHID}{BOLD} ❯ {RST}{BG_SELECT}{LAVENDER}{BOLD}{lbl}{lbl_pad}  {RST}{BG_SELECT}{PLUM_MUTED}{desc}{RST}{BG_SELECT}"
-                    )
-                };
-                let used = 3 + vis(&lbl) + if desc.is_empty() { 0 } else { lbl_pad.len() + 2 + vis(&desc) };
-                let pad = " ".repeat(row_w.saturating_sub(used));
-                let full = format!("{body}{pad}{RST}");
-                rows.push(if vis(&full) > w { trunc_styled(&full, w) } else { full });
-            } else {
-                let full = if desc.is_empty() {
-                    format!("   {LAVENDER}{lbl}{RST}")
-                } else {
-                    format!("   {LAVENDER}{lbl}{lbl_pad}  {PLUM_MUTED}{desc}{RST}")
-                };
-                rows.push(if vis(&full) > w { trunc_styled(&full, w) } else { full });
-            }
-        }
-        let below = m.len().saturating_sub(end);
-        if below > 0 && has_top_budget && rows.len() < max_h {
-            rows.push(format!(" {PLUM_MUTED}  ↓ {below} more{RST}"));
+            let bg = match trail {
+                _ if i == sel && !e.placeholder => BG_SELECT.to_string(),
+                Some((from, at)) if from == i => glow::trail(at.elapsed().as_secs_f64() / MENU_TRAIL.as_secs_f64()),
+                _ => String::new(),
+            };
+            let row = glow::bar(&bg, &row, inner);
+            rows.push(if framed { glow::frame_row(&row, w, glow::thumb(i - first, shown, first, m.len())) } else { row });
         }
         rows
     }
@@ -4095,7 +4071,6 @@ impl Ui {
         } else {
             PLUM_MUTED
         };
-        let rule = "─".repeat(w.saturating_sub(2));
         let row = |styled: String, width: usize| {
             let (styled, width) = if width > inner {
                 let s = trunc_styled(&styled, inner);
@@ -4106,12 +4081,7 @@ impl Ui {
             };
             format!("{border}│{RST} {styled}{} {border}│{RST}", " ".repeat(inner.saturating_sub(width)))
         };
-        let top_border = if is_normal && self.running && !self.reduced_motion {
-            pulse_border_top(w, self.started.elapsed().as_secs_f64() * 0.48)
-        } else {
-            format!("{border}┌{rule}┐{RST}")
-        };
-        let mut rows = vec![top_border];
+        let mut rows: Vec<String> = vec![];
         let caret;
 
         if let Some(ask) = &mut self.ask {
@@ -4126,7 +4096,7 @@ impl Ui {
             let choice_count = if dangerous { 2 } else { 3 };
             let summary = sanitize_raw(&ask.req.summary);
             // Wrap the request under "allow" (≤6 rows) leaving room for the choices.
-            let q_cap = max_h.saturating_sub(rows.len() + choice_count + 2).clamp(1, 6);
+            let q_cap = max_h.saturating_sub(rows.len() + choice_count + 3).clamp(1, 6);
             let qs = wrap_capped(&summary, inner.saturating_sub(7), q_cap);
             for (i, q) in qs.iter().enumerate() {
                 let lead = if i == 0 { format!("{BOLD}{LAVENDER}allow{RST}") } else { "     ".into() };
@@ -4134,14 +4104,14 @@ impl Ui {
                 rows.push(row(format!("{lead} {q}{end}"), 6 + vis(q) + end.len()));
             }
 
-            let use_selector = max_h >= rows.len() + choice_count + 1;
+            let use_selector = max_h >= rows.len() + choice_count + 2;
 
             if let Some(prev) = &ask.req.preview {
                 let clean_prev = sanitize_raw(prev);
                 let prev_owned: Vec<String> = clean_prev.lines().map(str::to_string).collect();
                 if !prev_owned.is_empty() {
                     let tail_rows = if use_selector { choice_count + 1 } else { 2 };
-                    let chrome_used = rows.len() + 1 + tail_rows; // + divider + choices/keys + bottom border
+                    let chrome_used = rows.len() + 2 + tail_rows; // + borders, divider and choices/keys
                     let max_vis = 14usize.min(max_h.saturating_sub(chrome_used));
                     if max_vis > 0 {
                         let is_diff = prev_owned
@@ -4225,7 +4195,7 @@ impl Ui {
 
             // Optional interactive choice list when `options` is non-empty.
             if !rp.options.is_empty() {
-                let max_opts = 6usize.min(max_h.saturating_sub(rows.len() + 3));
+                let max_opts = 6usize.min(max_h.saturating_sub(rows.len() + 4));
                 if max_opts > 0 {
                     let sel = rp.sel.min(rp.options.len() - 1);
                     let first = sel.saturating_sub(max_opts - 1);
@@ -4247,7 +4217,7 @@ impl Ui {
                 }
             }
 
-            let input_row_idx = rows.len();
+            let input_row_idx = rows.len() + 1;
             // Passwords show as dots; replies never reach history or the model.
             let low = p_clean.to_lowercase();
             let secret = ["password", "passphrase", "passwort", "pin:", "token:", "secret:"]
@@ -4298,12 +4268,24 @@ impl Ui {
             }
             caret = (1 + cr - first, 4 + cc);
         }
-        rows.push(format!("{border}└{rule}┘{RST}"));
+        let label = if self.ask.is_some() {
+            format!("{border}{BOLD}permission{RST}")
+        } else if self.reply.is_some() {
+            format!("{border}{BOLD}question{RST}")
+        } else {
+            let mut tail = self.o.effort.as_ref().map(|e| format!(" · {e}")).unwrap_or_default();
+            tail += if self.o.fast { " · fast" } else { "" };
+            let name = trunc(&sanitize_raw(&self.o.model), w.saturating_sub(10 + vis(&tail)).max(1));
+            format!("{ACCENT}◉{RST} {BOLD}{LAVENDER}{name}{RST}{PLUM_MUTED}{tail}{RST}")
+        };
+        let orbiting = (is_normal && self.running && !self.reduced_motion).then(|| self.started.elapsed().as_secs_f64());
+        glow::close_box(&mut rows, w, border, &label, orbiting);
         (rows, caret.0, caret.1)
     }
 
+    /// Seconds on the welcome atom's clock; reduced motion holds it at one moment.
     fn boot_time(&self) -> f64 {
-        if self.reduced_motion { 5.0 } else { self.boot_at.elapsed().as_secs_f64().min(5.0) }
+        if self.reduced_motion { 6.5 } else { self.boot_at.elapsed().as_secs_f64() }
     }
 
     fn welcome_rows(&self, w: usize, rows: usize) -> Vec<String> {
@@ -4341,7 +4323,7 @@ impl Ui {
         // Ultra-compact fallback when vertical space is very tight.
         if rows < 6 || w < 20 {
             let f = SPIN[((t_secs * 12.0) as usize) % SPIN.len()];
-            let scol = fg_rgb(purple_spectrum(t_secs * 0.3));
+            let scol = fg_rgb(spectrum(t_secs * 0.3));
             let brand = format!("{BOLD}{}", gradient_text("atom", t_secs * 0.25, 0.35));
             let l1 = format!("{scol}{f}{RST} {brand} {PLUM_MUTED}v{ver}{RST}");
             let mut block = vec![center(l1.clone(), vis(&l1))];
@@ -4360,9 +4342,11 @@ impl Ui {
         }
 
         // Responsive 3D ASCII/Braille Atom dimensions.
-        let (atom_cols, atom_rows) = if w >= 54 && rows >= 22 {
+        let (atom_cols, atom_rows) = if w >= 72 && rows >= 27 {
+            (62usize, 18usize)
+        } else if w >= 54 && rows >= 21 {
             (44usize, 13usize)
-        } else if w >= 36 && rows >= 16 {
+        } else if w >= 36 && rows >= 15 {
             (30usize, 10usize)
         } else if w >= 24 && rows >= 11 {
             (22usize, 7usize)
@@ -4377,170 +4361,34 @@ impl Ui {
             block.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
         }
 
-        // Stylized animated gradient `A T O M` wordmark when vertical room permits.
-        let card_rows_est = 5usize;
-        if w >= 22 && rows >= atom_rows + 2 + card_rows_est {
-            const WORDMARK: [&str; 2] = [
-                "▄▀█ ▀█▀ █▀█ █▀▄▀█",
-                "█▀█  █  █▄█ █ ▀ █",
-            ];
-            for (ri, wm) in WORDMARK.iter().enumerate() {
-                let styled = format!("{BOLD}{}", gradient_text(wm, t_secs * 0.22 + (ri as f64) * 0.08, 0.42));
-                block.push(center(styled, 17));
+        // The wordmark, with a light passing over it.
+        if w >= 22 && rows >= atom_rows + 6 {
+            for (i, line) in ["▄▀█ ▀█▀ █▀█ █▀▄▀█", "█▀█  █  █▄█ █ ▀ █"].into_iter().enumerate() {
+                let sweep = (t_secs * 700.0) as u128 + 160 - i as u128 * 60;
+                block.push(center(shimmer_text(line, sweep, lerp_rgb(glow::NIGHT, glow(), boot_p), glow::WHITE), 17));
             }
-            if rows >= atom_rows + 3 + card_rows_est {
-                block.push(String::new());
-            }
+            block.push(String::new());
         }
 
-        // Workspace welcome card (or compact 2-line footer when rows < atom_rows + 4).
-        let rem_rows = rows.saturating_sub(block.len());
-        let card_w = w.saturating_sub(4).min(78);
-        if rem_rows >= 4 && card_w >= 24 {
-            let inner = card_w - 4;
-            let card_pad = " ".repeat(w.saturating_sub(card_w) / 2);
-
-            // Top border with subtle title pill `✦ atom vX.Y.Z`.
-            let title_plain = format!(" ✦ atom v{ver} ");
-            let pill_w = vis(&title_plain);
-            let title_pill = format!("{BG_CARD_HDR}{ORCHID} ✦ {BOLD}{LAVENDER}atom {PLUM_MUTED}v{ver} {RST}");
-            let top_line = if pill_w + 4 <= card_w {
-                let right_dashes = card_w.saturating_sub(2 + pill_w + 1);
-                format!(
-                    "{card_pad}{VIOLET}┌─{RST}{title_pill}{PLUM_MUTED}{}{VIOLET}┐{RST}",
-                    "─".repeat(right_dashes)
-                )
-            } else {
-                format!("{card_pad}{VIOLET}┌{}┐{RST}", "─".repeat(card_w - 2))
-            };
-            block.push(if vis(&top_line) > w { trunc_styled(&top_line, w) } else { top_line });
-
-            // Staggered boot cascade glow for card lines.
-            let row_tint = |idx: usize| -> &'static str {
-                let threshold = 0.25 + (idx as f64) * 0.16;
-                if boot_p >= threshold { LAVENDER } else { PLUM_MUTED }
-            };
-
-            let card_row = |content: String| -> String {
-                let vw = vis(&content);
-                let (c, vw) = if vw > inner {
-                    let t = trunc_styled(&content, inner);
-                    let w2 = vis(&t);
-                    (t, w2)
-                } else {
-                    (content, vw)
-                };
-                let full = format!(
-                    "{card_pad}{PLUM_MUTED}│{RST} {c}{} {PLUM_MUTED}│{RST}",
-                    " ".repeat(inner.saturating_sub(vw))
-                );
-                if vis(&full) > w { trunc_styled(&full, w) } else { full }
-            };
-
-            let lsp_servers = crate::lsp::active_servers();
-            let lsp_note = if lsp_servers.is_empty() {
-                String::new()
-            } else {
-                format!(" · {CYAN}⌘ {}{RST}", trunc(&lsp_servers[0], 14))
-            };
-            let sess_styled = if self.models_loading {
-                let sp = SPIN[((t_secs * 12.0) as usize) % SPIN.len()];
-                format!("{ORCHID}{sp}{RST} {PLUM_MUTED}discovering models…{RST}")
-            } else if self.stats.limit > 0 {
-                format!("{GREEN}●{RST} {PLUM_MUTED}{} ctx{RST}{lsp_note}", k(self.stats.limit))
-            } else {
-                format!("{GREEN}●{RST} {PLUM_MUTED}new session{RST}{lsp_note}")
-            };
-
-            let body_slots = rem_rows.saturating_sub(2).min(3);
-            if card_w >= 64 && body_slots >= 3 {
-                // 2-column layout!
-                let left_w = inner / 2 - 1;
-                let right_w = inner.saturating_sub(left_w + 3);
-                let pad_col = |s: String, col_w: usize| -> String {
-                    let vw = vis(&s);
-                    if vw > col_w {
-                        trunc_styled(&s, col_w)
-                    } else {
-                        format!("{s}{}", " ".repeat(col_w - vw))
-                    }
-                };
-
-                // Row 0: Model | /, @file, !cmd
-                let m_disp = trunc(&model_full, left_w.saturating_sub(10));
-                let l0 = format!("{PLUM_MUTED}Model     {RST}{BOLD}{}{m_disp}{RST}", row_tint(0));
-                let r0 = format!(
-                    "{ORCHID}/{RST} {PLUM_MUTED}cmds{RST}  {ORCHID}@file{RST} {PLUM_MUTED}paths{RST}  {ORCHID}!cmd{RST} {PLUM_MUTED}shell{RST}"
-                );
-                block.push(card_row(format!(
-                    "{} {PLUM_FAINT}│{RST} {}",
-                    pad_col(l0, left_w),
-                    pad_col(r0, right_w)
-                )));
-
-                // Row 1: Workspace | /review, /map
-                let bw = branch_str.as_ref().map_or(0, |b| vis(b));
-                let cwd_avail = left_w.saturating_sub(10 + bw).max(4);
-                let cwd_disp = trunc(&self.cwd, cwd_avail);
-                let l1 = if let Some(b) = &branch_str {
-                    let b_disp = trunc(b, left_w.saturating_sub(10 + vis(&cwd_disp)));
-                    format!("{PLUM_MUTED}Workspace {RST}{}{cwd_disp}{RST}{CYAN}{b_disp}{RST}", row_tint(1))
-                } else {
-                    format!("{PLUM_MUTED}Workspace {RST}{}{cwd_disp}{RST}", row_tint(1))
-                };
-                let r1 = format!("{ORCHID}/review{RST} {PLUM_MUTED}diff{RST}  {ORCHID}/map{RST} {PLUM_MUTED}symbols{RST}");
-                block.push(card_row(format!(
-                    "{} {PLUM_FAINT}│{RST} {}",
-                    pad_col(l1, left_w),
-                    pad_col(r1, right_w)
-                )));
-
-                // Row 2: Session | shift+tab, /undo
-                let l2 = format!("{PLUM_MUTED}Session   {RST}{sess_styled}");
-                let r2 = format!("{ORCHID}F2{RST} {PLUM_MUTED}status{RST}  {ORCHID}ctrl+r{RST} {PLUM_MUTED}history{RST}");
-                block.push(card_row(format!(
-                    "{} {PLUM_FAINT}│{RST} {}",
-                    pad_col(l2, left_w),
-                    pad_col(r2, right_w)
-                )));
-            } else {
-                // Stacked 1-column layout.
-                let m_disp = trunc(&model_full, inner.saturating_sub(6));
-                block.push(card_row(format!("{PLUM_MUTED}Model {RST}{BOLD}{}{m_disp}{RST}", row_tint(0))));
-                if body_slots >= 2 {
-                    let loc = match &branch_str {
-                        Some(b) => format!("{}{b}", self.cwd),
-                        None => self.cwd.clone(),
-                    };
-                    let loc_disp = trunc(&loc, inner.saturating_sub(6));
-                    block.push(card_row(format!("{PLUM_MUTED}Dir   {RST}{}{loc_disp}{RST}", row_tint(1))));
-                }
-                if body_slots >= 3 {
-                    let tips = trunc("/review · /map · @file · /undo", inner);
-                    block.push(card_row(format!("{PLUM_MUTED}{tips}{RST}")));
-                }
-            }
-
-            // Bottom gradient border.
-            let bot = format!(
-                "{card_pad}{VIOLET}└{RST}{}{VIOLET}┘{RST}",
-                gradient_rule(card_w - 2, t_secs * 0.14, false)
-            );
-            block.push(if vis(&bot) > w { trunc_styled(&bot, w) } else { bot });
-        } else {
-            // Compact footer beneath mini/compact atom when height is tight.
-            if rem_rows >= 2 {
-                let brand = format!("{BOLD}{}", gradient_text("atom", t_secs * 0.25, 0.35));
-                let m = trunc(&model_full, w.saturating_sub(14 + ver.len()));
-                let l1 = format!("{ORCHID}✦{RST} {brand} {PLUM_MUTED}v{ver} · {m}{RST}");
-                block.push(center(l1.clone(), vis(&l1)));
-            }
-            if rem_rows >= 3 {
-                let tips = trunc("/review · /map · @file · /undo", w.saturating_sub(2));
-                let l2 = format!("{PLUM_MUTED}{tips}{RST}");
-                block.push(center(l2.clone(), vis(&l2)));
-            }
+        // Where atom is running and what to try, resolving out of noise as it starts.
+        let info = |text: &str, late: f64| glow::decode(text, (t_secs / 0.7 - late).clamp(0.0, 1.0));
+        let model = trunc(&model_full, w.saturating_sub(12 + ver.len()));
+        let mut place = format!("{}{}", self.cwd, branch_str.unwrap_or_default());
+        if self.models_loading {
+            place += " · finding models…";
+        } else if self.stats.limit > 0 {
+            place += &format!(" · {} context", k(self.stats.limit));
         }
+        let place = trunc(&place, w.saturating_sub(2));
+        let tips = ["/review", "/map", "/lottery", "@file", "!cmd"];
+        let lines = [
+            format!("{BOLD}{LAVENDER}atom{RST} {PLUM_MUTED}v{ver} ·{RST} {ACCENT}{BOLD}{}{RST}", info(&model, 0.2)),
+            format!("{PLUM_MUTED}{}{RST}", info(&place, 0.5)),
+            String::new(),
+            format!("{PLUM_FAINT}{}{RST}", info(&trunc(&tips.join("   "), w.saturating_sub(2)), 0.8)),
+        ];
+        let room = rows.saturating_sub(block.len());
+        block.extend(lines.into_iter().take(if room == 3 { 2 } else { room }).map(|l| center(l.clone(), vis(&l))));
 
         let top = rows.saturating_sub(block.len()) / 2;
         for (i, l) in block.into_iter().enumerate() {
@@ -4969,12 +4817,10 @@ fn render(
                         .flat_map(|l| wrap(l, tw.saturating_sub(2)))
                         .collect();
                     let ms = start.elapsed().as_millis();
-                    let f = spin(ms);
-                    let scol = fg_rgb(purple_spectrum((ms as f64) / 2200.0));
                     v.push(String::new());
-                    let label = trunc(&format!("Thinking… {secs:.0}s"), w.saturating_sub(5));
-                    let shim = if still() { format!("{LAVENDER}{label}{RST}") } else { shimmer_text(&label, ms, (164, 128, 224), (248, 236, 255)) };
-                    let hdr = format!("{ORCHID}✻{RST} {shim} {scol}{f}{RST}");
+                    let label = trunc(&format!("Thinking… {secs:.0}s"), w.saturating_sub(6));
+                    let shim = if still() { format!("{LAVENDER}{label}{RST}") } else { shimmer_text(&label, ms, dim(0.15), glow::WHITE) };
+                    let hdr = format!("{} {shim}", mini_atom(ms));
                     v.push(if vis(&hdr) > w { trunc_styled(&hdr, w) } else { hdr });
                     let from = if expand { 0 } else { rows.len().saturating_sub(4) };
                     for r in &rows[from..] {
@@ -5581,7 +5427,7 @@ fn tool_lines_ex(
                 body.push(format!("{PLUM_MUTED}{}{RST}", trunc(l, lw)));
             }
             if !lines.is_empty() {
-                let pcol = fg_rgb(purple_spectrum(start.elapsed().as_secs_f64() * 0.6));
+                let pcol = fg_rgb(spectrum(start.elapsed().as_secs_f64() * 0.6));
                 body.push(format!("{pcol}⋯{RST} {PLUM_FAINT}streaming output{RST}"));
             }
         }
@@ -5897,7 +5743,7 @@ fn tool_lines_ex(
         None => {
             let ms = start.elapsed().as_millis();
             let f = spin(ms);
-            let scol = fg_rgb(purple_spectrum((ms as f64) / 2000.0));
+            let scol = fg_rgb(spectrum((ms as f64) / 2000.0));
             let shim_title = if still() { format!("{LAVENDER}{title}{RST}") } else { shimmer_text(&title, ms, (196, 152, 255), (252, 240, 255)) };
             format!("{scol}{f}{RST} {icon_col}{icon}{RST} {BOLD}{shim_title}{PLUM_MUTED}({arg}){RST}{meta}")
         }
@@ -5967,7 +5813,7 @@ fn group_line(start: Instant, s: &GroupStats, w: usize, expanded: bool) -> Strin
     let glyph = match s.end {
         None => {
             let ms = start.elapsed().as_millis();
-            format!("{}{}{RST}", fg_rgb(purple_spectrum(ms as f64 / 2000.0)), spin(ms))
+            format!("{}{}{RST}", fg_rgb(spectrum(ms as f64 / 2000.0)), spin(ms))
         }
         Some(_) if s.failed + s.stopped > 0 => format!("{RED}{BOLD}✗{RST}"),
         Some(_) => format!("{GREEN}{BOLD}✓{RST}"),
@@ -6191,7 +6037,7 @@ fn render_table(rows: &[Vec<&str>], aligns: &[Align], tw: usize) -> Vec<String> 
         if vis(&s) > tw { trunc_styled(&s, tw) } else { s }
     };
     let mut out = Vec::with_capacity(styled_rows.len() + 3);
-    out.push(hbar('┌', '┬', '┐'));
+    out.push(hbar('╭', '┬', '╮'));
     for (ri, r) in styled_rows.iter().enumerate() {
         let cells: Vec<Vec<String>> = r
             .iter()
@@ -6217,7 +6063,7 @@ fn render_table(rows: &[Vec<&str>], aligns: &[Align], tw: usize) -> Vec<String> 
             out.push(hbar('├', '┼', '┤'));
         }
     }
-    out.push(hbar('└', '┴', '┘'));
+    out.push(hbar('╰', '┴', '╯'));
     out
 }
 
@@ -6242,7 +6088,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         if let Some((fc, fl, ref lang)) = fence {
             let run = trimmed.chars().take_while(|&c| c == fc).count();
             if run >= fl && trimmed[run * fc.len_utf8()..].trim().is_empty() {
-                out.push(format!("{PLUM_MUTED}└───{RST}"));
+                out.push(format!("{PLUM_MUTED}╰───{RST}"));
                 fence = None;
             } else {
                 let code_w = tw.saturating_sub(2).max(1);
@@ -6259,7 +6105,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         if let Some((fc, fl, info)) = parse_fence_open(trimmed) {
             let lang = info.split_whitespace().next().unwrap_or("").to_string();
             if lang.is_empty() {
-                out.push(format!("{PLUM_MUTED}┌───{RST}"));
+                out.push(format!("{PLUM_MUTED}╭───{RST}"));
             } else {
                 let lbl = trunc(&lang, tw.saturating_sub(4));
                 let rem = tw.saturating_sub(4 + vis(&lbl)).min(16);
@@ -6268,7 +6114,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
                 } else {
                     String::new()
                 };
-                out.push(format!("{PLUM_MUTED}┌─{RST} {CYAN}{BOLD}{lbl}{RST}{tail_rule}"));
+                out.push(format!("{PLUM_MUTED}╭─{RST} {CYAN}{BOLD}{lbl}{RST}{tail_rule}"));
             }
             fence = Some((fc, fl, lang));
             i += 1;
@@ -6296,7 +6142,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         // Horizontal rule.
         if is_hr(trimmed) {
             let w_hr = tw.min(48).max(4);
-            out.push(gradient_rule(w_hr, 0.0, false));
+            out.push(gradient_rule(w_hr));
             i += 1;
             continue;
         }
@@ -7877,13 +7723,63 @@ mod tests {
     }
 
     #[test]
-    fn welcome_settles_and_reduced_motion_skips_boot() {
+    fn lottery_switches_to_the_winner_and_light_follows_the_model() {
+        let (mut ui, rx) = test_ui();
+        ui.command("lottery");
+        assert!(ui.panel.is_none(), "no models to draw from yet");
+        ui.models = vec![("test-model".into(), None), ("gpt-5.5".into(), Some(400_000))];
+        ui.command("lottery");
+        assert_eq!(ui.wake(), Some(Duration::from_millis(if cfg!(windows) { 33 } else { 16 })));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(ui.panel.is_some() && rx.try_recv().is_err(), "Enter waits for the reels");
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        ui.reduced_motion = true;
+        ui.command("lottery");
+        for (w, h) in [(20, 8), (60, 18), (120, 36)] {
+            let rows = ui.frame(w, h).0;
+            assert!(rows.len() == h && rows.iter().all(|r| vis(r) <= w));
+            assert!(strip_ansi(&rows.join("\n")).contains("gpt-5.5"), "{w}x{h}");
+        }
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Model(m)) if m == "gpt-5.5") && ui.panel.is_none());
+        ui.o.model = "gpt-5.5".into();
+        ui.frame(80, 24);
+        assert_eq!(glow::glow(), glow::model_glow("gpt-5.5"));
+    }
+
+    #[test]
+    fn welcome_atom_never_stops_and_reduced_motion_holds_it_still() {
+        let (mut ui, _) = test_ui();
+        ui.boot_at = Instant::now() - Duration::from_secs(3600);
+        let before = ui.boot_time();
+        thread::sleep(Duration::from_millis(5));
+        assert!(ui.boot_time() > before);
+        assert!(ui.wake().is_some_and(|d| d <= Duration::from_millis(60)));
+        ui.reduced_motion = true;
+        assert_eq!(ui.boot_time(), ui.boot_time());
+        assert!(ui.wake().is_none_or(|d| d >= Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn menu_searches_descriptions_and_joins_the_composer() {
         let (mut ui, _) = test_ui();
         ui.reduced_motion = true;
-        assert_eq!(ui.boot_time(), 5.0);
-        ui.reduced_motion = false;
-        ui.boot_at = Instant::now() - Duration::from_secs(8);
-        assert!(ui.wake().is_none_or(|d| d >= Duration::from_millis(500)));
+        ui.set_input("/");
+        assert_eq!(ui.menu()[0].label, "/model ");
+        for (w, h) in [(20, 8), (40, 14), (80, 24), (120, 40)] {
+            let rows = ui.frame(w, h).0;
+            assert!(rows.len() == h && rows.iter().all(|r| vis(r) <= w), "{w}x{h}");
+        }
+        let screen = strip_ansi(&ui.frame(80, 24).0.join("\n"));
+        assert!(screen.contains("├") && screen.contains("everyday"), "{screen}");
+        ui.set_input("/slot");
+        assert_eq!(ui.menu()[0].label, "/lottery");
+        ui.set_input("/re");
+        assert_eq!(ui.menu()[0].label, "/resume ");
+        ui.models = vec![("gpt-5.5".into(), None)];
+        ui.set_input("/model ");
+        let rows = strip_ansi(&ui.menu_rows(80, 14).join("\n"));
+        assert!(rows.contains("gpt-5.5") && !rows.contains("/model"), "{rows}");
     }
 
     #[test]
@@ -7994,11 +7890,11 @@ See [atom](https://example.com) now.";
         assert!(plain.contains("1. ordered item"));
 
         // Box-drawn aligned table.
-        assert!(plain.contains('┌') && plain.contains('┼') && plain.contains('└'));
+        assert!(plain.contains('╭') && plain.contains('┼') && plain.contains('╰'));
         assert!(plain.contains("Alice") && plain.contains("100"));
 
         // Syntax-highlighted code block with top label and gutter.
-        assert!(plain.contains("┌─ rust"));
+        assert!(plain.contains("╭─ rust"));
         assert!(plain.contains("│ pub fn add"));
         assert!(joined.contains(MAGENTA)); // keywords
         assert!(joined.contains(GREEN)); // strings
@@ -8013,8 +7909,8 @@ See [atom](https://example.com) now.";
         let fenced = "~~~python\ndef hi():\n    return 1\n~~~\n\n````md\n```rust\nfn x() {}\n```\n````";
         let frows = render_md(fenced, 60);
         let fplain = strip_ansi(&frows.join("\n"));
-        assert!(fplain.contains("┌─ python"));
-        assert!(fplain.contains("┌─ md"));
+        assert!(fplain.contains("╭─ python"));
+        assert!(fplain.contains("╭─ md"));
         assert!(fplain.contains("│ ```rust"));
         assert_eq!(extract_last_code_block(fenced).as_deref(), Some("```rust\nfn x() {}\n```"));
     }
@@ -8514,14 +8410,14 @@ See [atom](https://example.com) now.";
             }
         }
 
-        // Welcome screen ticks at ~25fps; once an active convo item exists and settles, animation ticks stop!
+        // The welcome screen moves at ~60fps; once an active convo item exists and settles, animation ticks stop!
         // (Parallel tests in this binary may temporarily have a global background job polling at 500ms.)
         ui.reduced_motion = false;
-        assert_eq!(ui.wake(), Some(Duration::from_millis(40)));
+        assert_eq!(ui.wake(), Some(Duration::from_millis(if cfg!(windows) { 33 } else { 16 })));
         ui.items.push(Item::new(Kind::User("hello".into())));
         assert!(
             ui.wake().is_none_or(|d| d >= Duration::from_millis(500)),
-            "idle active conversation should stop 25fps animation ticks, got {:?}",
+            "idle active conversation should stop animation ticks, got {:?}",
             ui.wake()
         );
     }
@@ -8543,16 +8439,8 @@ See [atom](https://example.com) now.";
         assert_ne!(s1, s2, "shimmer highlight band must sweep over time");
 
         for w in [1, 12, 48, 80] {
-            let r_calm = gradient_rule(w, 0.0, false);
-            let r_pulse = gradient_rule(w, 0.35, true);
-            assert_eq!(strip_ansi(&r_calm), "─".repeat(w));
-            assert_eq!(strip_ansi(&r_pulse), "─".repeat(w));
-            assert_eq!(vis(&r_calm), w);
-            assert_eq!(vis(&r_pulse), w);
-            assert!(r_calm.contains("\x1b[38;2;"));
-            if w >= 12 {
-                assert_ne!(r_calm, r_pulse, "pulsing gradient rule should brighten along wave");
-            }
+            let rule = gradient_rule(w);
+            assert_eq!(strip_ansi(&rule), "─".repeat(w));
         }
 
         // Easing & spectrum sanity checks.
@@ -8560,9 +8448,9 @@ See [atom](https://example.com) now.";
         assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-9);
         assert!(ease_out_cubic(0.5) > 0.5);
         assert_eq!(lerp_rgb((10, 20, 30), (110, 120, 130), 0.5), (60, 70, 80));
-        let c0 = purple_spectrum(0.0);
-        let c1 = purple_spectrum(1.0);
-        assert_eq!(c0, c1, "purple_spectrum must wrap seamlessly");
+        let c0 = spectrum(0.0);
+        let c1 = spectrum(1.0);
+        assert_eq!(c0, c1, "spectrum must wrap seamlessly");
     }
 
     #[test]
@@ -8612,14 +8500,14 @@ See [atom](https://example.com) now.";
         }
 
         // 3. Grep card with path:line: cyan highlighting and match count pill.
-        let grep_in = json!({ "pattern": "purple_spectrum", "path": "src" });
+        let grep_in = json!({ "pattern": "spectrum", "path": "src" });
         let glines = tool_lines(
             "grep",
             &grep_in,
             Instant::now(),
             Some(Duration::from_millis(9)),
             "",
-            Some(&(true, "src/tui.rs:72:fn purple_spectrum(t: f64)\nsrc/tui.rs:115:let rgb = purple_spectrum(phase);".into())),
+            Some(&(true, "src/tui.rs:72:fn spectrum(t: f64)\nsrc/tui.rs:115:let rgb = spectrum(phase);".into())),
             72,
             false,
         );
@@ -8754,27 +8642,16 @@ See [atom](https://example.com) now.";
     fn tui_audit_regressions_alignment_osc8_wake_and_danger_deny() {
         let (mut ui, _crx) = test_ui();
 
-        // 1. Welcome card top border aligns identically with body & bottom border (`┐` not 1 col short).
+        // 1. The welcome screen settles on readable text that names the model and folder.
         ui.boot_at = Instant::now() - Duration::from_secs(2);
-        let wrows = ui.welcome_rows(80, 30);
-        let card_lines: Vec<String> = wrows
-            .iter()
-            .map(|r| strip_ansi(r))
-            .filter(|p| {
-                let t = p.trim();
-                t.starts_with('┌') || t.starts_with('│') || t.starts_with('└')
-            })
-            .collect();
-        assert!(card_lines.len() >= 3, "expected welcome card lines: {card_lines:?}");
-        let top_w = vis(card_lines.first().unwrap().trim());
-        let bot_w = vis(card_lines.last().unwrap().trim());
-        assert_eq!(top_w, bot_w, "welcome card top/bottom borders misaligned: {card_lines:?}");
+        let welcome = strip_ansi(&ui.welcome_rows(80, 30).join("\n"));
+        assert!(welcome.contains("test-model") && welcome.contains(&ui.cwd), "{welcome}");
 
-        // 2. Popup header rule aligns cleanly to `w - 1` (no UTF-8 byte over-subtraction).
+        // 2. The popup's frame spans the full width, like the composer it joins.
         ui.set_input("/");
         let mrows = ui.menu_rows(60, 14);
         assert!(!mrows.is_empty());
-        assert_eq!(vis(&mrows[0]), 59, "popup header stopped short: {:?}", strip_ansi(&mrows[0]));
+        assert!(mrows.iter().all(|r| vis(r) == 60), "popup frame is ragged: {:?}", strip_ansi(&mrows.join("\n")));
 
         // 3. `wake()` never returns Duration::ZERO busy-spin while `running` exceeds PING_EVERY.
         ui.set_input("");
@@ -8786,7 +8663,7 @@ See [atom](https://example.com) now.";
         ui.last_cache = Instant::now() - Duration::from_secs(300);
         ui.items.push(Item::new(Kind::User("work".into())));
         let wk = ui.wake().unwrap();
-        assert!(wk >= Duration::from_millis(40), "wake() busy-spun while running: {wk:?}");
+        assert!(wk >= Duration::from_millis(30), "wake() busy-spun while running: {wk:?}");
 
         // 4. `trunc_styled` closes any open OSC 8 hyperlink before `RST`.
         let link = "\x1b]8;;https://example.com\x1b\\very_long_hyperlink_label\x1b]8;;\x1b\\";
@@ -8903,7 +8780,7 @@ See [atom](https://example.com) now.";
         ui.on_ev(Ev::Done);
         assert!(!ui.running);
 
-        // /help lists all new commands; welcome card shows /review and /map with aligned borders.
+        // /help lists all new commands; the welcome screen shows /review and /map.
         ui.command("help");
         let help_text: String = ui
             .items
@@ -8921,20 +8798,7 @@ See [atom](https://example.com) now.";
         ui.boot_at = Instant::now() - Duration::from_secs(2);
         let wrows = ui.welcome_rows(80, 30);
         let wplain = strip_ansi(&wrows.join("\n"));
-        assert!(wplain.contains("/review") && wplain.contains("/map"), "welcome card missing /review or /map:\n{wplain}");
-        let card_lines: Vec<String> = wrows
-            .iter()
-            .map(|r| strip_ansi(r))
-            .filter(|p| {
-                let t = p.trim();
-                t.starts_with('┌') || t.starts_with('│') || t.starts_with('└')
-            })
-            .collect();
-        let top_w = vis(card_lines.first().unwrap().trim());
-        for cl in &card_lines {
-            assert_eq!(vis(cl.trim()), top_w, "welcome card border misaligned: {card_lines:?}");
-        }
-
+        assert!(wplain.contains("/review") && wplain.contains("/map"), "welcome screen missing /review or /map:\n{wplain}");
         // 3. `symbol` & `memory` Graphite tool cards.
         let sym_in = json!({ "action": "references", "query": "parse_header", "path": "src/parser.rs" });
         let sym_out = "src/parser.rs:42:pub fn parse_header(s: &str)\nsrc/main.rs:88:let h = parse_header(buf);";

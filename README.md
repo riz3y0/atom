@@ -28,7 +28,7 @@ Run and follow Atom sessions from a window on your desktop, or from your phone w
 
 ## Models
 
-Use GPT, Claude, Gemini, DeepSeek, or a local model through Ollama or LM Studio. Run `atom models` to see what’s available on your machine. Type `/model` inside Atom to switch.
+Use GPT, Claude, Gemini, DeepSeek, or a local model through Ollama or LM Studio. Run `atom models` to see what’s available on your machine. Type `/model` inside Atom to switch, or `/lottery` to let a slot machine pick.
 
 ## Try it
 

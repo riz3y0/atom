@@ -58,6 +58,7 @@ Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune
 - `/prune` instantly masks stale old tool outputs with zero API calls (lossless on disk).
 - `/slim [auto|on|off]` switches context diet mode: `auto` (default — cache-aware, prunes the turn the provider's cache goes cold or degrades, and slim-mines uncached providers), `on` (`slim`, always pruning stale/old tool outputs), or `off` (`cache`, strict append-only).
 - `/review` runs an adversarial review of your current git diff for bugs, edge cases, and broken callers.
+- `/lottery` spins a slot machine over every chat model you can use and switches to the winner if you press Enter.
 - `/map [query]` shows a PageRank-ranked repository map of key files and symbol signatures.
 - `/lsp` inspects active/detected language servers and current diagnostic counts.
 - `/memory` lists persistent project lessons learned for the current repository.
@@ -117,7 +118,7 @@ For models that emit only one tool call per response, the native `batch` tool ac
 
 ### Tool reference
 
-The model calls dedicated tools directly: `read`, `grep`, `glob`, `symbol`, `edit`, `write`, `patch`, `files`, `bash`, `elevate`, `job`, `todo`, `memory`, `fetch`, `search`, `ask`, `task`, `agent`, `make_tool`, `settings`, and `python`.
+The model calls dedicated tools directly: `map` (the whole codebase, a folder or a topic on one page), `read`, `grep`, `glob`, `symbol`, `edit`, `write`, `patch`, `files`, `bash`, `elevate`, `job`, `todo`, `memory`, `fetch`, `search`, `ask`, `task`, `agent`, `make_tool`, `settings`, and `python`.
 
 - **Reading, symbols and edits:** `read` handles files, directories, surgical `symbol:` spans and batched `paths`; a long file ends with an outline of its definitions. `symbol` is a zero-dependency built-in LSP (`definition`, `references`, `hover`, `diagnostics`, `symbols`, `outline`) with a PageRank repo-map fallback. `edit` checks that the file was read and hasn't changed on disk since, and attaches fresh post-edit LSP diagnostics plus cross-file caller impact warnings when a public signature changes.
 - **Running things:** `bash` runs detached, with no terminal and no stdin (anything that reads input sees end of input, so nothing blocks on a prompt; `ask` is the way to ask the user). Long commands move to the background and report when they finish; only a bare `sleep` poll and a command that would kill atom or its own shell are refused. Checking a background job with `job` never blocks: it returns the output printed since your last check plus the status (`running` / `exited`), so the agent can look, decide, and keep working — the job pushes its result when it finishes.
@@ -132,7 +133,7 @@ The model calls dedicated tools directly: `read`, `grep`, `glob`, `symbol`, `edi
 `atom --code-mode`, or `"code_mode": true` in `config.json`, gives the model **one** tool — `python` — and every other tool becomes a method on `atom` inside it: `atom.read(path=...)`, `atom.grep(...)`, `atom.edit(...)`, `atom.bash(...)`, `atom.elevate(...)`, `atom.call('mcp__server__tool', ...)`, and `atom.tools()` / `atom.help(name)` to discover the rest. Why: one schema (~8 KB instead of ~16 KB), and one round trip for a whole batch of work — a script chains as many calls as it likes and `print`s only the answer, so file bodies and search dumps never enter the conversation. Intermediate values stay in Python between calls.
 
 - **Parallel:** `atom.parallel({'a': ('read', {'path': 'src/main.rs'}), 'b': ('grep', {'pattern': 'fn x', 'path': 'src'})})` runs the calls at once on threads and returns `{key: output}`; a failing call reports its error and maps to `None`.
-- **Approval:** a script that only reads (`atom.read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any script that could change the machine asks once, and that one yes covers every call inside it.
+- **Approval:** a script that only reads (`atom.map`/`read`/`grep`/`glob`/`symbol`/`job`/`todo`/`memory` plus printing) runs without a prompt; any script that could change the machine asks once, and that one yes covers every call inside it.
 - **Cannot get stuck:** every script has a deadline (the driver interrupts it), nested calls are capped to what is left of that budget and time out on the socket, `python` can't be called from inside `python`, a blocked session errors after a bounded wait instead of waiting forever, and a panicking tool is reported as an error instead of leaving the call spinning. Without `python3` on PATH, atom ignores `--code-mode` with a warning and sends the individual tools.
 
 Independent calls run in parallel; edits to the same file keep their order. When one response makes several calls, the transcript shows them as one row with progress, elapsed time and the first failure, in the order the model made them. A call that has to wait says why, such as "waiting for the edit to parser.rs", and later calls that touch something else start without waiting behind it. Identical searches in one response run once. A read-only call that hits a timeout, rate limit or dropped connection is retried twice before the model sees the error; commands and edits are never replayed. When a file changed on disk since the model read it, a failed `edit` shows the current lines where it lands so the model can send it again without another read.
@@ -262,7 +263,7 @@ Project instructions come from `AGENTS.md` (or `CLAUDE.md`) in each directory fr
 
 ## Design
 
-- Atom uses synchronous Rust networking and a terminal event loop. The welcome animation settles after five seconds.
+- Atom uses synchronous Rust networking and a terminal event loop. The welcome atom keeps moving at about 30 frames a second while that screen is open; reduced motion holds it still.
 - **Fast:** tool calls start while the model is still streaming, independent calls run in parallel, and connections are reused.
 - **Cheap:** slim mode is on by default — zero-LLM-call micro-pruning continuously strips superseded file reads, old bulky tool outputs, and completed-turn reasoning while keeping full discovered context window headroom (up to 400k), with `/prune`, `/slim [auto|on|off]`, 2-breakpoint prompt caching (including Anthropic over OpenRouter), and live token/cost/saved-tokens tracking (`/cost` and the header gauge). On Anthropic's API, message threads send only new turns. Repeated reads, searches and unchanged command output come back as short notices.
 

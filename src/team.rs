@@ -365,7 +365,7 @@ fn work(name: String, tid: u64, mut a: Agent, mut next: Option<String>) {
                 if !t.mates.iter().any(|m| m.name == name && m.thread_id == tid) {
                     return;
                 }
-                let is_read = matches!(tool_name.as_deref(), Some("read" | "grep" | "glob"));
+                let is_read = matches!(tool_name.as_deref(), Some("read" | "grep" | "glob" | "map"));
                 let mut conflict_notes = vec![];
                 if ok && !files.is_empty() {
                     let active_others: Vec<String> = t

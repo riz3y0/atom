@@ -28,6 +28,7 @@ pub(super) enum Panel {
         selected: usize,
         detail: Option<usize>,
     },
+    Lottery(lottery::Lottery),
 }
 
 fn calls(items: &[Item]) -> Vec<&Kind> {
@@ -194,6 +195,42 @@ fn ranked<'a>(entries: &'a [(String, String)], q: &str) -> Vec<&'a (String, Stri
     }
     hits.into_iter().map(|(_, e)| e).collect()
 }
+
+/// The palette section an action belongs to.
+fn section(action: &str) -> &str {
+    let name = action.trim_start_matches('/');
+    match name.split_once(' ') {
+        Some(("model", _)) => "models",
+        Some(("resume", _)) => "sessions",
+        Some((command, _)) => command,
+        None => Some(command_group(name)).filter(|g| !g.is_empty()).unwrap_or("plugins"),
+    }
+}
+
+/// The search field, over a rule when there is room for one.
+fn search_rows(query: &str, idle: &str, w: usize, space: usize) -> Vec<String> {
+    let text = if query.is_empty() { format!("{ACCENT}▏{PLUM_MUTED}{idle}{RST}") } else { format!("{LAVENDER}{}{ACCENT}▏{RST}", line(query)) };
+    let mut rows = vec![format!(" {ACCENT}{BOLD}❯{RST} {text}")];
+    if space >= 8 {
+        rows.push(format!("{PLUM_FAINT}{}{RST}", "─".repeat(w)));
+    }
+    rows
+}
+
+fn list_row(row: &str, selected: bool, w: usize) -> String {
+    let (lead, bg) = if selected { (format!(" {ACCENT}{BOLD}❯{RST} "), BG_SELECT) } else { ("   ".into(), "") };
+    glow::bar(bg, &format!("{lead}{row}"), w)
+}
+
+/// `Key action   Key action`, with the keys brighter than what they do.
+fn hint_row(hint: &str) -> String {
+    let keys = hint.split("   ").map(|part| {
+        let (key, what) = part.split_once(' ').unwrap_or((part, ""));
+        format!("{LAVENDER}{key}{RST} {PLUM_MUTED}{what}{RST}")
+    });
+    format!(" {}", keys.collect::<Vec<_>>().join("   "))
+}
+
 impl Ui {
     /// The tool view opens on the latest response's first failure, else the latest call.
     pub(super) fn tools_panel(&self) -> Panel {
@@ -335,6 +372,22 @@ impl Ui {
         if !ctrl && self.tools_key(k.code, delta) {
             return true;
         }
+        if let Some(Panel::Lottery(l)) = &mut self.panel {
+            match k.code {
+                KeyCode::Enter => {
+                    if let Some(m) = l.won().map(String::from) {
+                        self.panel = None;
+                        self.send(Cmd::Model(m));
+                    }
+                    return true;
+                }
+                KeyCode::Char('r' | ' ') if !ctrl && l.won().is_some() => {
+                    l.spin(self.reduced_motion);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if matches!(k.code, KeyCode::Esc | KeyCode::F(2)) || (ctrl && k.code == KeyCode::Char('c'))
         {
             self.panel = None;
@@ -350,7 +403,7 @@ impl Ui {
                         let action = e.0.clone();
                         self.panel = None;
                         match action.as_str() {
-                            "/status" | "/timeline" | "/workspace" | "/help" | "/context" | "/tools" => {
+                            "/status" | "/timeline" | "/workspace" | "/help" | "/context" | "/tools" | "/lottery" => {
                                 self.command(&action[1..])
                             }
                             _ => self.set_input(&format!("{action} ")),
@@ -428,65 +481,58 @@ impl Ui {
 
     pub(super) fn panel_rows(&mut self, w: usize, h: usize) -> Vec<String> {
         let mut rows = vec![self.header(w)];
-        let space = h.saturating_sub(3);
-        let hint;
+        if let Some(Panel::Lottery(l)) = &self.panel {
+            rows.extend(l.rows(w, h.saturating_sub(2)));
+            rows.resize(h.saturating_sub(1), String::new());
+            rows.push(hint_row(if l.won().is_some() { "Enter use this model   Space spin again   Esc keep the current one" } else { "Esc cancel" }));
+            return rows.into_iter().map(|r| trunc_styled(&r, w)).collect();
+        }
+        // Header, frame top, `space` rows, frame bottom, keys.
+        let inner = w.saturating_sub(2);
+        let space = h.saturating_sub(4);
+        let window = |selected: usize, shown: usize, total: usize| selected.saturating_sub(shown / 2).min(total.saturating_sub(shown));
+        let mut body: Vec<String> = vec![];
+        let (title, note, hint);
+        // Rows above the scrolling part, its first visible row and its length.
+        let scroll: (usize, usize, usize);
         match self.panel.as_ref().unwrap() {
-            Panel::Palette {
-                query,
-                selected,
-                entries,
-            } => {
+            Panel::Lottery(_) => unreachable!("drawn above"),
+            Panel::Palette { query, selected, entries } => {
                 let hits = ranked(entries, query);
-                rows.push(format!(
-                    " {CYAN}Commands{RST}  {}▏  {} matches",
-                    line(query),
-                    hits.len()
-                ));
-                for (i, (action, desc)) in hits
-                    .iter()
-                    .enumerate()
-                    .skip(selected.saturating_sub(space / 2))
-                    .take(space)
-                {
-                    rows.push(format!(
-                        "{} {}   {}{RST}",
-                        if i == *selected {
-                            BG_SELECT
-                        } else {
-                            PLUM_MUTED
-                        },
-                        line(action),
-                        line(desc)
-                    ));
+                title = "Commands".to_string();
+                note = format!("{} matches", hits.len());
+                body = search_rows(query, "type to search commands, models and sessions", inner, space);
+                let shown = space.saturating_sub(body.len());
+                let start = window(*selected, shown, hits.len());
+                scroll = (body.len(), start, hits.len());
+                let lw = hits.iter().map(|e| vis(&line(&e.0))).max().unwrap_or(0).min((inner * 2 / 5).max(8));
+                let q = query.to_ascii_lowercase();
+                for (i, (action, desc)) in hits.iter().enumerate().skip(start).take(shown) {
+                    let tone = action.strip_prefix("/model ").map_or(LAVENDER.to_string(), |m| fg_rgb(glow::model_glow(m)));
+                    let tag = if i == start || section(&hits[i - 1].0) != section(action) { section(action) } else { "" };
+                    let row = glow::pick_row(&line(action), &line(desc), tag, lw, inner, i == *selected, &q, &tone);
+                    body.push(glow::bar(if i == *selected { BG_SELECT } else { "" }, &row, inner));
                 }
-                hint = "Enter open view or edit command   Esc cancel";
+                hint = "Enter open view or edit command   ↑↓ select   Esc cancel";
             }
             Panel::Timeline { selected, confirm } => {
                 let items = timeline(&self.checkpoints);
-                rows.push(format!(
-                    " {CYAN}Time Machine{RST}   {} edited turns",
-                    self.checkpoints.len()
-                ));
-                for (i, (s, _, _)) in items
-                    .iter()
-                    .enumerate()
-                    .skip(selected.saturating_sub(space / 2))
-                    .take(space)
-                {
-                    rows.push(format!(
-                        "{} {s}{RST}",
-                        if i == *selected {
-                            BG_SELECT
-                        } else {
-                            PLUM_MUTED
-                        }
-                    ));
+                title = "Time Machine".to_string();
+                note = format!("{} edited turns", self.checkpoints.len());
+                if items.is_empty() {
+                    body.push(format!("   {PLUM_MUTED}No edited turns yet{RST}"));
+                }
+                let start = window(*selected, space, items.len());
+                scroll = (0, start, items.len());
+                for (i, (s, _, file)) in items.iter().enumerate().skip(start).take(space) {
+                    let tone = if file.is_some() { PLUM_MUTED } else { LAVENDER };
+                    body.push(list_row(&format!("{tone}{s}{RST}"), i == *selected, inner));
                 }
                 hint = if *confirm {
                     if items.get(*selected).is_some_and(|x| x.2.is_some()) {
-                        "y overwrite this file with pre-turn version · Esc cancel"
+                        "y overwrite this file with pre-turn version   Esc cancel"
                     } else {
-                        "y undo this turn AND all newer edits · Esc cancel"
+                        "y undo this turn AND all newer edits   Esc cancel"
                     }
                 } else {
                     "↑↓ select turn or file   Enter restore   Esc close"
@@ -494,108 +540,104 @@ impl Ui {
             }
             Panel::History { query, selected } => {
                 let hits = matches_history(&self.hist, query);
-                rows.push(format!(
-                    " {BOLD}{CYAN}History{RST}  {}▏  {PLUM_MUTED}{} matches{RST}",
-                    line(query),
-                    hits.len()
-                ));
+                title = "History".to_string();
+                note = format!("{} matches", hits.len());
+                body = search_rows(query, "type to search your prompts", inner, space);
                 if hits.is_empty() {
-                    rows.push(format!("  {PLUM_MUTED}No matching prompts{RST}"));
+                    body.push(format!("   {PLUM_MUTED}No matching prompts{RST}"));
                 }
-                let start = selected
-                    .saturating_sub(space / 2)
-                    .min(hits.len().saturating_sub(space));
-                for (i, hit) in hits.iter().enumerate().skip(start).take(space) {
-                    let (mark, color) = if i == *selected {
-                        ("›", BG_SELECT)
-                    } else {
-                        (" ", PLUM_MUTED)
-                    };
-                    rows.push(format!("{color} {mark} {}{RST}", line(hit)));
+                let shown = space.saturating_sub(body.len());
+                let start = window(*selected, shown, hits.len());
+                scroll = (body.len(), start, hits.len());
+                for (i, hit) in hits.iter().enumerate().skip(start).take(shown) {
+                    body.push(list_row(&format!("{LAVENDER}{}{RST}", line(hit)), i == *selected, inner));
                 }
-                hint = "Enter edit   Esc cancel   ↑↓ select   Ctrl+R older";
+                hint = "Enter edit   ↑↓ select   Ctrl+R older   Esc cancel";
             }
-            Panel::View {
-                title,
-                rows: body,
-                top,
-            } => {
-                let at = (*top).min(body.len().saturating_sub(space));
-                rows.push(format!(
-                    " {CYAN}{}{RST}   {} / {}",
-                    line(title),
-                    (at + space).min(body.len()),
-                    body.len()
-                ));
-                rows.extend(body.iter().skip(at).take(space).cloned());
+            Panel::View { title: name, rows: all, top } => {
+                let at = (*top).min(all.len().saturating_sub(space));
+                title = line(name);
+                note = format!("{} / {}", (at + space).min(all.len()), all.len());
+                scroll = (0, at, all.len());
+                body.extend(all.iter().skip(at).take(space).cloned());
                 if let Some(Panel::View { top, .. }) = &mut self.panel {
                     *top = at;
                 }
-                hint = "Esc close   ↑↓ scroll   PgUp/PgDn   Home/End";
+                hint = "Esc close   ↑↓ scroll   PgUp/PgDn page   Home/End jump";
             }
-            Panel::Tools { selected, detail } => {
-                let (selected, detail) = (*selected, *detail);
+            Panel::Tools { selected, detail: Some(top) } => {
+                let (selected, top) = (*selected, *top);
                 let all = calls(&self.items);
-                match detail {
-                    Some(top) => {
-                        let body = detail_rows(&all, selected, w, &self.stopping);
-                        let top = top.min(body.len().saturating_sub(space + 1));
-                        rows.extend(body.into_iter().skip(top).take(space + 1));
-                        self.panel = Some(Panel::Tools { selected, detail: Some(top) });
-                        hint = "↑↓ scroll   c copy output   o open file   x cancel call   Enter/Esc back";
-                    }
-                    None => {
-                        let running = all.iter().filter(|k| matches!(k, Kind::Tool { wait: None, done: None, .. })).count();
-                        let fails = all.iter().filter(|k| failed(k)).count();
-                        rows.push(format!(
-                            " {BOLD}{CYAN}Tools{RST}  {PLUM_MUTED}{} calls · {running} running · {fails} failed{RST}",
-                            all.len()
-                        ));
-                        if all.is_empty() {
-                            rows.push(format!("  {PLUM_MUTED}No tool calls yet{RST}"));
-                        }
-                        // Call rows, with a separator where a new model response starts.
-                        let mut list: Vec<(String, Option<usize>)> = vec![];
-                        for (i, k) in all.iter().enumerate() {
-                            let r = round_of(k);
-                            if i == 0 || round_of(all[i - 1]) != r {
-                                let n = all[i..].iter().take_while(|c| round_of(c) == r).count();
-                                let label = if n == 1 { "1 call".into() } else { format!("{n} calls") };
-                                list.push((format!("  {PLUM_FAINT}─ {label}{RST}"), None));
-                            }
-                            let (head, state) = call_head(k, &self.stopping);
-                            let (mark, bg) = if i == selected { ("›", BG_SELECT) } else { (" ", "") };
-                            let state_col = if failed(k) { RED } else { PLUM_MUTED };
-                            list.push((format!("{bg} {mark} {head}  {state_col}{state}{RST}"), Some(i)));
-                        }
-                        let at = list.iter().position(|(_, c)| *c == Some(selected)).unwrap_or(0);
-                        let start = at.saturating_sub(space / 2).min(list.len().saturating_sub(space));
-                        rows.extend(list.into_iter().skip(start).take(space).map(|(r, _)| r));
-                        hint = "↑↓ select   Enter details   f next failure   c copy output   x cancel   o open file   Esc close";
-                    }
+                let detail = detail_rows(&all, selected, inner, &self.stopping);
+                let top = top.min(detail.len().saturating_sub(space));
+                title = "Tool call".to_string();
+                note = format!("{} of {}", selected + 1, all.len());
+                scroll = (0, top, detail.len());
+                body.extend(detail.into_iter().skip(top).take(space));
+                self.panel = Some(Panel::Tools { selected, detail: Some(top) });
+                hint = "↑↓ scroll   c copy output   o open file   x cancel call   Enter/Esc back";
+            }
+            Panel::Tools { selected, detail: None } => {
+                let all = calls(&self.items);
+                let running = all.iter().filter(|k| matches!(k, Kind::Tool { wait: None, done: None, .. })).count();
+                let fails = all.iter().filter(|k| failed(k)).count();
+                title = "Tools".to_string();
+                note = format!("{} calls · {running} running · {fails} failed", all.len());
+                if all.is_empty() {
+                    body.push(format!("   {PLUM_MUTED}No tool calls yet{RST}"));
                 }
+                // Call rows, with a separator where a new model response starts.
+                let mut list: Vec<(String, Option<usize>)> = vec![];
+                for (i, k) in all.iter().enumerate() {
+                    let r = round_of(k);
+                    if i == 0 || round_of(all[i - 1]) != r {
+                        let n = all[i..].iter().take_while(|c| round_of(c) == r).count();
+                        let label = if n == 1 { "1 call".into() } else { format!("{n} calls") };
+                        list.push((format!(" {PLUM_FAINT}─ {label}{RST}"), None));
+                    }
+                    let (head, state) = call_head(k, &self.stopping);
+                    let state = trunc(&state, inner / 2);
+                    let state_col = if failed(k) { RED } else { PLUM_MUTED };
+                    let head = glow::bar("", &head, inner.saturating_sub(vis(&state) + 6));
+                    list.push((list_row(&format!("{head}  {state_col}{state}{RST}"), i == *selected, inner), Some(i)));
+                }
+                let at = list.iter().position(|(_, c)| *c == Some(*selected)).unwrap_or(0);
+                let start = window(at, space, list.len());
+                scroll = (0, start, list.len());
+                body.extend(list.into_iter().skip(start).take(space).map(|(r, _)| r));
+                hint = "↑↓ select   Enter details   f next failure   c copy output   x cancel   o open file   Esc close";
             }
             Panel::Session { top } => {
-                let body = self.session_rows(w);
-                let top = (*top).min(body.len().saturating_sub(space));
-                rows.push(format!(
-                    " {BOLD}{CYAN}Session{RST}  {PLUM_MUTED}{}–{} / {}{RST}",
-                    top + 1,
-                    (top + space).min(body.len()),
-                    body.len()
-                ));
-                rows.extend(body.into_iter().skip(top).take(space));
+                let all = self.session_rows(inner);
+                let top = (*top).min(all.len().saturating_sub(space));
+                title = "Session".to_string();
+                note = format!("{}–{} / {}", top + 1, (top + space).min(all.len()), all.len());
+                scroll = (0, top, all.len());
+                body.extend(all.into_iter().skip(top).take(space));
                 self.panel = Some(Panel::Session { top });
-                hint = "Esc close   ↑↓ scroll   PgUp/PgDn   Home/End";
+                hint = "Esc close   ↑↓ scroll   PgUp/PgDn page   Home/End jump";
             }
         }
+        rows.push(glow::frame_top(w, &format!("{ACCENT}{BOLD}{title}"), &note));
+        let (fixed, first, total) = scroll;
+        for i in 0..space {
+            let lit = i >= fixed && glow::thumb(i - fixed, space - fixed, first, total);
+            rows.push(glow::frame_row(body.get(i).map_or("", String::as_str), w, lit));
+        }
+        rows.push(format!("{VIOLET}╰{}╯{RST}", "─".repeat(inner)));
         rows.resize(h.saturating_sub(1), String::new());
-        rows.push(format!(" {PLUM_MUTED}{hint}{RST}"));
+        rows.push(hint_row(hint));
         rows.into_iter().map(|r| trunc_styled(&r, w)).collect()
     }
 
     fn session_rows(&self, w: usize) -> Vec<String> {
         let mut rows = vec![];
+        let st = self.stats;
+        let used = st.ctx as f64 / st.limit.max(1) as f64;
+        let amount = format!("{} / {} · {:.0}%", k(st.ctx), k(st.limit), used * 100.0);
+        let gauge = w.saturating_sub(12 + vis(&amount));
+        let gauge = if gauge >= 6 { glow::context_rail(gauge, used, None) + " " } else { String::new() };
+        rows.push(format!(" {CYAN}Context {RST} {gauge}{LAVENDER}{amount}{RST}"));
         let mut add = |label: &str, color: &str, value: &str| {
             let width = w.saturating_sub(11).max(1);
             for (i, part) in wrap(&line(value), width).iter().enumerate() {
@@ -658,17 +700,7 @@ impl Ui {
                 &format!("{} · {} files", cp.label, cp.files.len()),
             );
         }
-        let st = self.stats;
-        add(
-            "Context",
-            CYAN,
-            &format!(
-                "{} / {} tokens · {}% cache hit",
-                k(st.ctx),
-                k(st.limit),
-                st.hit
-            ),
-        );
+        add("Cache", CYAN, &format!("{}% hit", st.hit));
         add(
             "Usage",
             CYAN,

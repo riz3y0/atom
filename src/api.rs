@@ -389,6 +389,8 @@ pub struct Api {
     no_thinking_model: Option<String>,
     /// OpenAI-compatible server rejected `stream_options`.
     no_stream_options: bool,
+    /// The Claude model whose gateway refused explicit cache markers.
+    no_cache_mark_model: Option<String>,
     no_parallel_model: Option<String>,
     /// Model name that rejected `reasoning_effort` / `reasoning`.
     no_reasoning_model: Option<String>,
@@ -419,6 +421,7 @@ impl Api {
             cache_key,
             no_thinking_model: None,
             no_stream_options: false,
+            no_cache_mark_model: None,
             no_parallel_model: None,
             no_reasoning_model: None,
             no_reasoning_summary_model: None,
@@ -705,13 +708,17 @@ impl Api {
         let h = self.headers(false)?;
         let url = format!("{}/chat/completions", self.cfg.base_url);
         let mut last_err = String::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             let body = self.openai_body(system, tools, msgs);
             match run_stream(&self.http, url.clone(), h.clone(), body, Protocol::OpenAiChat, cancel, on) {
                 Ok(r) => return Ok(r),
                 Err(e) if self.disable_parallel_hint(&e) => {
                     last_err = e;
                     continue;
+                }
+                Err(e) if self.marks_cache() && rejects_cache_marks(&e) => {
+                    self.no_cache_mark_model = Some(self.cfg.model.clone());
+                    last_err = e;
                 }
                 Err(e) if e.starts_with("HTTP 400") => {
                     let low = e.to_ascii_lowercase();
@@ -1140,6 +1147,16 @@ impl Api {
         }
     }
 
+    /// Whether to place cache breakpoints in a Chat Completions request. Claude
+    /// caches only where it is told to, so every gateway serving it needs the
+    /// markers, not just OpenRouter. One that rejects them is remembered.
+    fn marks_cache(&self) -> bool {
+        let m = self.cfg.model.to_ascii_lowercase();
+        let openrouter = url_host(&self.cfg.base_url).eq_ignore_ascii_case("openrouter.ai");
+        self.no_cache_mark_model.as_deref() != Some(self.cfg.model.as_str())
+            && (m.contains("claude") || (openrouter && m.contains("gemini")))
+    }
+
     fn openai_body(&self, system: &str, tools: &Value, msgs: &[Value]) -> String {
         let tools: Vec<Value> = tools
             .as_array()
@@ -1151,9 +1168,8 @@ impl Api {
             .unwrap_or_default();
         let h = url_host(&self.cfg.base_url);
         let m_low = self.cfg.model.to_ascii_lowercase();
-        let openrouter_cache = h.eq_ignore_ascii_case("openrouter.ai") && (m_low.contains("claude") || m_low.contains("gemini"));
         let keep_tool_reasoning = m_low.contains("kimi") || h.to_ascii_lowercase().contains("moonshot");
-        let mut messages = to_openai_with_cache(system, msgs, openrouter_cache, self.cfg.cache_ttl(), keep_tool_reasoning);
+        let mut messages = to_openai_with_cache(system, msgs, self.marks_cache(), self.cfg.cache_ttl(), keep_tool_reasoning);
         // Cerebras rejects `reasoning_content` on assistant messages with HTTP 400.
         if h.to_ascii_lowercase().ends_with("cerebras.ai") {
             for m in &mut messages {
@@ -1820,15 +1836,32 @@ fn to_openai(system: &str, msgs: &[Value]) -> Vec<Value> {
     to_openai_with_cache(system, msgs, false, None, false)
 }
 
+/// A gateway that can't take cache markers: it names the field, or insists on
+/// plain-string message content.
+fn rejects_cache_marks(error: &str) -> bool {
+    let low = error.to_ascii_lowercase();
+    (low.starts_with("http 400") || low.starts_with("http 422"))
+        && (low.contains("cache_control") || (low.contains("content") && low.contains("string")))
+}
+
+/// Put a cache breakpoint on the end of one Chat Completions message.
+fn mark_openai(m: &mut Value, cc: &Value) {
+    if let Some(s) = m["content"].as_str().filter(|s| !s.is_empty()).map(str::to_owned) {
+        m["content"] = json!([{"type": "text", "text": s, "cache_control": cc}]);
+    } else if let Some(b) = m["content"].as_array_mut().and_then(|a| a.last_mut()).and_then(|b| b.as_object_mut()) {
+        b.insert("cache_control".into(), cc.clone());
+    }
+}
+
 fn to_openai_with_cache(
     system: &str,
     msgs: &[Value],
-    openrouter_cache: bool,
+    mark_cache: bool,
     ttl: Option<&str>,
     keep_tool_reasoning: bool,
 ) -> Vec<Value> {
     let cc = cache_ctrl(ttl);
-    let sys_msg = if openrouter_cache {
+    let sys_msg = if mark_cache && !system.is_empty() {
         json!({"role": "system", "content": [{"type": "text", "text": system, "cache_control": cc}]})
     } else {
         json!({"role": "system", "content": system})
@@ -1920,17 +1953,17 @@ fn to_openai_with_cache(
             }
         }
     }
-    if openrouter_cache {
-        if let Some(last) = out.iter_mut().rev().find(|m| matches!(m["role"].as_str(), Some("user" | "tool"))) {
-            if let Some(s) = last["content"].as_str().filter(|s| !s.is_empty()).map(str::to_owned) {
-                last["content"] = json!([{"type": "text", "text": s, "cache_control": cc}]);
-            } else if let Some(b) = last["content"]
-                .as_array_mut()
-                .and_then(|a| a.last_mut())
-                .and_then(|b| b.as_object_mut())
-            {
-                b.insert("cache_control".into(), cc);
-            }
+    if mark_cache {
+        // The newest message, so the next request reads back everything up to
+        // it, and the end of the previous round, which this request reads back:
+        // Claude looks back only 20 blocks, less than one busy round of tools.
+        let input = |m: &Value| matches!(m["role"].as_str(), Some("user" | "tool"));
+        let last = out.iter().rposition(input);
+        let prev = last
+            .and_then(|i| out[..i].iter().rposition(|m| m["role"] == "assistant"))
+            .and_then(|i| out[..i].iter().rposition(input));
+        for i in [last, prev].into_iter().flatten() {
+            mark_openai(&mut out[i], &cc);
         }
     }
     out
@@ -3596,6 +3629,40 @@ data: [DONE]
         let mut google = Api::new(g_cfg);
         google.prev = Some("g_1".into());
         assert!(!google.is_threaded_active());
+    }
+
+    #[test]
+    fn claude_behind_any_chat_gateway_gets_cache_breakpoints() {
+        let msgs = [
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "read", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "one"}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "b", "name": "read", "input": {}},
+                {"type": "tool_use", "id": "c", "name": "read", "input": {}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": "two"},
+                {"type": "tool_result", "tool_use_id": "c", "content": "three"}
+            ]}),
+        ];
+        let marked = |api: &Api| -> Vec<usize> {
+            let b: Value = serde_json::from_str(&api.openai_body("sys", &json!([]), &msgs)).unwrap();
+            let ms = b["messages"].as_array().unwrap();
+            (0..ms.len()).filter(|&i| ms[i]["content"][0]["cache_control"].is_object()).collect()
+        };
+        let mut api = Api::new(test_cfg(Auth::OpenAI, "https://gateway.example/v1", "anthropic/claude-opus-5.6"));
+        // System, the end of the previous round, and the newest result.
+        assert_eq!(marked(&api), [0, 3, 6]);
+        let other = Api::new(test_cfg(Auth::OpenAI, "https://gateway.example/v1", "gpt-6"));
+        assert!(marked(&other).is_empty());
+
+        // A gateway that refuses the markers gets plain messages from then on.
+        assert!(rejects_cache_marks("HTTP 400: Unrecognized field: cache_control"));
+        assert!(rejects_cache_marks("HTTP 422: messages.0.content: Input should be a valid string"));
+        assert!(!rejects_cache_marks("HTTP 400: prompt is too long"));
+        api.no_cache_mark_model = Some(api.cfg.model.clone());
+        assert!(marked(&api).is_empty());
     }
 
     #[test]

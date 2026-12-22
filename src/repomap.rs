@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LIST_FILES: usize = 8_000;
 const MAX_SOURCE_FILES: usize = 800;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CACHED_REPOS: usize = 16;
 const PAGERANK_ITERS: usize = 6;
 const PAGERANK_DAMPING: f64 = 0.85;
@@ -166,6 +166,242 @@ pub fn focused_map(cwd: &Path, focus_files: &[String], query: Option<&str>, max_
     })
 }
 
+/// The codebase on one page: how to build it, every source file with its size, purpose and
+/// what it uses, and as many definitions (with line ranges) as `max_chars` holds, the code
+/// that matters most first. `paths` zooms into files or folders, `query` into a topic.
+pub fn digest(cwd: &Path, paths: &[String], query: Option<&str>, max_chars: usize) -> String {
+    let canon = canonical_dir(cwd);
+    let scopes: Vec<String> = paths
+        .iter()
+        .map(|p| normalize_rel_path(cwd, &canon, Path::new(p.trim())).trim_end_matches('/').to_string())
+        .filter(|p| !p.is_empty() && p != ".")
+        .collect();
+    let in_scope = |p: &str| {
+        scopes.is_empty()
+            || scopes.iter().any(|s| p.strip_prefix(s.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+    };
+    let stems = query.map(search_stems).unwrap_or_default();
+    let whole = scopes.is_empty() && stems.is_empty();
+    let commands = if whole { detect_commands(cwd) } else { Vec::new() };
+
+    with_index(cwd, |index| {
+        let mut ranked: Vec<(&String, f64)> = index
+            .files
+            .iter()
+            .filter(|(p, _)| in_scope(p))
+            .filter_map(|(p, f)| {
+                let hit = file_match(p, f, &stems);
+                let score = if stems.is_empty() { index.ranks.get(p).copied().unwrap_or(0.0) } else { hit };
+                let score = if is_test_path(p) { score * 0.35 } else { score };
+                (stems.is_empty() || hit > 0.0).then_some((p, score))
+            })
+            .collect();
+        if ranked.is_empty() {
+            return String::new();
+        }
+        sort_ranked_files(&mut ranked, &index.files);
+        // On the whole-repo page tests are only worth their names.
+        let (tests, code): (Vec<_>, Vec<_>) =
+            ranked.into_iter().map(|(p, _)| (p.as_str(), &index.files[p])).partition(|(p, _)| whole && is_test_path(p));
+
+        let mut top = String::new();
+        if !commands.is_empty() {
+            let _ = writeln!(top, "commands: {}", commands.join(" · "));
+        }
+        let lines: usize = code.iter().chain(&tests).map(|(_, f)| f.lines).sum();
+        let _ = writeln!(top, "{} source files, {lines} lines. L = line range of a definition.", code.len() + tests.len());
+
+        let mut tail = String::new();
+        if !tests.is_empty() {
+            let _ = writeln!(tail, "tests: {}", by_folder(tests.iter().map(|(p, _)| *p), 500));
+        }
+        if whole && !index.others.is_empty() {
+            let _ = writeln!(tail, "other files: {}", by_folder(index.others.iter().map(String::as_str), 700));
+        }
+
+        // Files first, so none goes unmentioned; past 40% of the page they fold into folders.
+        let budget = max_chars.saturating_sub(top.len() + tail.len() + 200);
+        let mut heads: Vec<String> = Vec::new();
+        let mut used = 0;
+        for (p, f) in &code {
+            let head = file_head(p, f, index.outgoing.get(*p).map_or(&[], Vec::as_slice));
+            if used + head.len() > budget * 2 / 5 && !heads.is_empty() {
+                break;
+            }
+            used += head.len();
+            heads.push(head);
+        }
+        if heads.len() < code.len() {
+            let folded = by_folder(code[heads.len()..].iter().map(|(p, _)| *p), budget / 5);
+            let line = format!("more source files: {folded}\n");
+            used += line.len();
+            tail.insert_str(0, &line);
+        }
+
+        let mut picks: Vec<(f64, usize, usize, String)> = Vec::new();
+        let mut total = 0;
+        for (at, (_, f)) in code.iter().enumerate() {
+            let mut defs: Vec<(f64, usize)> = f
+                .defs
+                .iter()
+                .zip(&f.notes)
+                .enumerate()
+                .filter(|(_, (d, _))| !d.is_impl && d.priority > 1)
+                .filter_map(|(n, (d, note))| {
+                    let hit = def_match(d, note, &stems);
+                    let size = note.end.saturating_sub(d.line).min(200) as f64 / 8.0;
+                    let base = f64::from(d.priority) * 10.0 + if d.is_public { 25.0 } else { 0.0 } + size;
+                    (stems.is_empty() || hit > 0.0).then_some((base + hit * 40.0, n))
+                })
+                .collect();
+            total += defs.len();
+            if at >= heads.len() {
+                continue;
+            }
+            defs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (k, (score, n)) in defs.into_iter().enumerate() {
+                // Each further definition of a file, and each further file, matters a little less.
+                let score = score / (1.0 + k as f64 * 0.06) / (1.0 + at as f64 * 0.08);
+                picks.push((score, at, f.defs[n].line, def_line(&f.defs[n], &f.notes[n])));
+            }
+        }
+        picks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        picks.retain(|(_, _, _, line)| {
+            let fits = used + line.len() <= budget;
+            used += if fits { line.len() } else { 0 };
+            fits
+        });
+        picks.sort_by_key(|(_, at, line, _)| (*at, *line));
+
+        let shown = picks.len();
+        let mut picks = picks.into_iter().peekable();
+        let mut out = top;
+        for (at, head) in heads.iter().enumerate() {
+            out.push_str(head);
+            while let Some((_, _, _, line)) = picks.next_if(|p| p.1 == at) {
+                out.push_str(&line);
+            }
+        }
+        out.push_str(&tail);
+        if shown < total {
+            let _ = write!(out, "[{shown} of {total} definitions fit; map a path or query for the rest of that part]");
+        }
+        truncate_chars(out.trim_end(), max_chars)
+    })
+}
+
+/// `src/api.rs · 2140 lines · Talks to the providers. · uses auth.rs, tools.rs`
+fn file_head(path: &str, file: &CachedFile, uses: &[String]) -> String {
+    let mut head = format!("{path} · {} lines", file.lines);
+    if !file.about.is_empty() {
+        let _ = write!(head, " · {}", file.about);
+    }
+    if !uses.is_empty() {
+        let folder = path.rfind('/').map_or("", |i| &path[..=i]);
+        let near: Vec<&str> = uses.iter().take(6).map(|u| u.strip_prefix(folder).unwrap_or(u)).collect();
+        let _ = write!(head, " · uses {}", near.join(", "));
+        if uses.len() > near.len() {
+            let _ = write!(head, " +{}", uses.len() - near.len());
+        }
+    }
+    head.push('\n');
+    head
+}
+
+/// `  L129-160 pub struct Ctx {cwd, seen} · What a tool call can reach.`
+fn def_line(def: &SymbolDef, note: &DefNote) -> String {
+    let mut line = format!("  L{}", def.line);
+    if note.end > def.line {
+        let _ = write!(line, "-{}", note.end);
+    }
+    let _ = write!(line, " {}", def.signature);
+    if !note.members.is_empty() {
+        let _ = write!(line, " {{{}}}", note.members);
+    }
+    if !note.doc.is_empty() {
+        let _ = write!(line, " · {}", note.doc);
+    }
+    line.push('\n');
+    line
+}
+
+/// Names files folder by folder, `docs/ a.md, b.md; assets/ (31 files)`, within about `max` bytes.
+fn by_folder<'a>(files: impl Iterator<Item = &'a str>, max: usize) -> String {
+    let mut folders: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    for f in files {
+        let (dir, name) = f.rfind('/').map_or(("", f), |i| f.split_at(i + 1));
+        folders.entry(dir).or_default().push(name);
+    }
+    let mut out = String::new();
+    let count = folders.len();
+    for (n, (dir, names)) in folders.into_iter().enumerate() {
+        let sep = if out.is_empty() { "" } else { "; " };
+        let full = format!("{sep}{dir}{}{}", if dir.is_empty() { "" } else { " " }, names.join(", "));
+        let room = (max * (n + 1) / count).max(max / 4);
+        if out.len() + full.len() <= room {
+            out.push_str(&full);
+        } else if out.len() < max {
+            let _ = write!(out, "{sep}{dir} ({} files)", names.len());
+        } else {
+            let _ = write!(out, "; {} more folders", count - n);
+            break;
+        }
+    }
+    out
+}
+
+/// The words of a question worth matching, without endings: "how does pruning work" gives "prun".
+fn search_stems(query: &str) -> Vec<String> {
+    const FILLER: &[&str] = &[
+        "the", "and", "for", "how", "does", "what", "where", "which", "when", "why", "are", "this", "that", "with", "from",
+        "work", "works", "code", "file", "files", "function", "functions", "all", "who", "can", "its", "used", "uses",
+    ];
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let stem = |w: &String| {
+        let cut = [("ing", 3), ("ed", 3), ("es", 4), ("s", 3)].iter().find_map(|(end, least)| {
+            let root = w.strip_suffix(end)?;
+            // "string" and "speed" only look like they have an ending.
+            let real = root.contains(['a', 'e', 'i', 'o', 'u', 'y']) && !(*end == "ed" && root.ends_with('e'));
+            (root.len() >= *least && real).then_some(root)
+        });
+        cut.unwrap_or(w).to_string()
+    };
+    let kept: Vec<String> = words.iter().filter(|w| w.len() > 2 && !FILLER.contains(&w.as_str())).map(stem).collect();
+    if kept.is_empty() { words } else { kept }
+}
+
+fn def_match(def: &SymbolDef, note: &DefNote, stems: &[String]) -> f64 {
+    if stems.is_empty() {
+        return 0.0;
+    }
+    let name = def.qualified.as_deref().unwrap_or(&def.name).to_lowercase();
+    let rest = format!("{} {} {}", def.signature, note.members, note.doc).to_lowercase();
+    let score = |s: &String| match () {
+        _ if def.name.eq_ignore_ascii_case(s) => 10.0,
+        _ if name.contains(s.as_str()) => 6.0,
+        _ if rest.contains(s.as_str()) => 2.0,
+        _ => 0.0,
+    };
+    stems.iter().map(score).sum()
+}
+
+/// How much a file has to do with `stems`: its best definitions, then its name and purpose.
+fn file_match(path: &str, file: &CachedFile, stems: &[String]) -> f64 {
+    if stems.is_empty() {
+        return 0.0;
+    }
+    let mut hits: Vec<f64> =
+        file.defs.iter().zip(&file.notes).map(|(d, n)| def_match(d, n, stems)).filter(|s| *s > 0.0).collect();
+    hits.sort_by(|a, b| b.total_cmp(a));
+    let (path, about) = (path.to_lowercase(), file.about.to_lowercase());
+    let named = |text: &str, points: f64| stems.iter().filter(|s| text.contains(s.as_str())).count() as f64 * points;
+    hits.first().copied().unwrap_or(0.0) + hits.len().min(10) as f64 * 0.3 + named(&path, 5.0) + named(&about, 2.0)
+}
+
 /// Exact 1-based inclusive `(start_line, end_line)` span of a named definition
 /// (fn/struct/enum/trait/class/def/func/method/const) in `content`, supporting both
 /// brace-delimited languages (Rust/JS/TS/Go/C/C++/Java/C#/Kotlin/Swift/Zig) and
@@ -192,15 +428,20 @@ pub fn find_symbol_span(content: &str, path: &Path, symbol: &str) -> Option<(usi
     }
 
     let start_idx = expand_doc_start(&lines, def_idx, lang);
-    let end_idx = match lang {
-        Lang::Python => find_python_span_end(&lines, &masked, &starts_in_str, def_idx),
-        Lang::Ruby => find_ruby_span_end(&masked, def_idx),
-        Lang::Elixir => find_elixir_span_end(&masked, def_idx),
-        Lang::Lua => find_lua_span_end(&masked, def_idx),
-        _ => find_brace_span_end(&masked, def_idx, lang),
-    };
+    let end_idx = def_end(&lines, &masked, &starts_in_str, def_idx, lang);
 
     Some((start_idx + 1, end_idx + 1))
+}
+
+/// Index of the last line of the definition that starts at `def_idx`.
+fn def_end(lines: &[&str], masked: &[String], starts_in_str: &[bool], def_idx: usize, lang: Lang) -> usize {
+    match lang {
+        Lang::Python => find_python_span_end(lines, masked, starts_in_str, def_idx),
+        Lang::Ruby => find_ruby_span_end(masked, def_idx),
+        Lang::Elixir => find_elixir_span_end(masked, def_idx),
+        Lang::Lua => find_lua_span_end(masked, def_idx),
+        _ => find_brace_span_end(masked, def_idx, lang),
+    }
 }
 
 /// Fast cross-file caller/reference lookup for `symbol` (whole-word identifier matching outside
@@ -399,14 +640,13 @@ pub fn changed_public_symbols_for_path(path: &Path, old: &str, new: &str) -> Vec
     changed_public_symbols_with_lang(old, new, lang)
 }
 
-/// Clear/invalidate the cached repo-map index for canonical `cwd` so newly created files
-/// (including inside previously empty directories) and edits show up immediately.
-#[allow(dead_code)]
+/// Files were added, moved or removed under `cwd`: list them again on the next look, so they show up
+/// immediately. What's known about unchanged files stays.
 pub fn invalidate(cwd: &Path) {
-    if let Some(map_mutex) = INDEX_CACHE.get() {
-        let canon = canonical_dir(cwd);
-        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&canon);
+    let Some(map) = INDEX_CACHE.get() else { return };
+    let index = map.lock().unwrap_or_else(|e| e.into_inner()).get(&canonical_dir(cwd)).cloned();
+    if let Some(index) = index {
+        index.lock().unwrap_or_else(|e| e.into_inner()).last_list_at = None;
     }
 }
 
@@ -3638,8 +3878,23 @@ struct CachedFile {
     mtime: SystemTime,
     size: u64,
     lang: Lang,
+    lines: usize,
+    /// What the file says it is for, from the comment it opens with.
+    about: String,
     defs: Vec<SymbolDef>,
+    /// One per entry in `defs`.
+    notes: Vec<DefNote>,
     refs: HashSet<String>,
+}
+
+/// What a definition's own line doesn't say.
+struct DefNote {
+    /// Last line of the definition (1-based).
+    end: usize,
+    /// First sentence of its doc comment.
+    doc: String,
+    /// Field, variant or key names of a data type.
+    members: String,
 }
 
 #[derive(Default)]
@@ -3649,6 +3904,8 @@ struct CachedIndex {
     outgoing: HashMap<String, Vec<String>>,
     incoming: HashMap<String, Vec<String>>,
     cached_paths: Vec<String>,
+    /// Everything listed that isn't source: docs, config, styles, assets.
+    others: Vec<String>,
     watched_dirs: Vec<(PathBuf, SystemTime, usize)>,
     last_list_at: Option<Instant>,
     graph_dirty: bool,
@@ -3733,12 +3990,12 @@ fn refresh_index(cwd: &Path, index: &mut CachedIndex) {
     } else {
         let raw_files = list_workspace_files(cwd, MAX_LIST_FILES);
         let mut paths: Vec<String> = Vec::new();
+        index.others.clear();
         for rel in raw_files {
-            if is_indexable_rel_path(&rel) {
+            if !is_indexable_rel_path(&rel) {
+                index.others.push(rel);
+            } else if paths.len() < MAX_SOURCE_FILES {
                 paths.push(rel);
-                if paths.len() >= MAX_SOURCE_FILES {
-                    break;
-                }
             }
         }
         index.watched_dirs = collect_watched_dirs(cwd, &paths);
@@ -3754,79 +4011,192 @@ fn refresh_index(cwd: &Path, index: &mut CachedIndex) {
         index.graph_dirty = true;
     }
 
+    let mut stale: Vec<Stale> = Vec::new();
     for rel in current_paths {
-        let full = cwd.join(&rel);
-        let Ok(meta) = fs::metadata(&full) else {
-            if index.files.remove(&rel).is_some() {
-                index.graph_dirty = true;
-            }
+        let meta = fs::metadata(cwd.join(&rel)).ok().filter(|m| (1..=MAX_FILE_BYTES).contains(&m.len()));
+        let Some(meta) = meta else {
+            index.graph_dirty |= index.files.remove(&rel).is_some();
             continue;
         };
         let size = meta.len();
-        if size == 0 || size > MAX_FILE_BYTES {
-            if index.files.remove(&rel).is_some() {
-                index.graph_dirty = true;
-            }
-            continue;
-        }
         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-
-        if let Some(existing) = index.files.get(&rel) {
-            if existing.mtime == mtime && existing.size == size {
-                continue;
-            }
-        }
-
-        let Some(lang) = lang_from_path(Path::new(&rel)) else {
-            continue;
-        };
-        let Ok(bytes) = fs::read(&full) else {
-            if index.files.remove(&rel).is_some() {
-                index.graph_dirty = true;
-            }
-            continue;
-        };
-        if is_binary_bytes(&bytes) {
-            if index.files.remove(&rel).is_some() {
-                index.graph_dirty = true;
-            }
+        if index.files.get(&rel).is_some_and(|f| f.mtime == mtime && f.size == size) {
             continue;
         }
-        let Ok(content) = std::str::from_utf8(&bytes) else {
-            if index.files.remove(&rel).is_some() {
-                index.graph_dirty = true;
-            }
-            continue;
-        };
-        if looks_minified(content) {
-            if index.files.remove(&rel).is_some() {
-                index.graph_dirty = true;
-            }
-            continue;
+        if let Some(lang) = lang_from_path(Path::new(&rel)) {
+            stale.push(Stale { rel, mtime, size, lang });
         }
-
-        let lines: Vec<&str> = content.lines().collect();
-        let (masked, _) = mask_all_lines(&lines, lang);
-        let defs = extract_definitions(&lines, &masked, lang);
-        let refs = extract_identifiers(&masked);
-
-        index.files.insert(
-            rel,
-            CachedFile {
-                mtime,
-                size,
-                lang,
-                defs,
-                refs,
-            },
-        );
-        index.graph_dirty = true;
+    }
+    for (rel, file) in parse_files(cwd, stale) {
+        match file {
+            Some(file) => {
+                index.files.insert(rel, file);
+                index.graph_dirty = true;
+            }
+            None => index.graph_dirty |= index.files.remove(&rel).is_some(),
+        }
     }
 
     if index.graph_dirty || (index.ranks.is_empty() && !index.files.is_empty()) {
         recompute_graph(index);
         index.graph_dirty = false;
     }
+}
+
+struct Stale {
+    rel: String,
+    mtime: SystemTime,
+    size: u64,
+    lang: Lang,
+}
+
+/// Parses new and changed files on a few threads, biggest first so one large file doesn't finish
+/// alone. A file that turns out binary, minified or unreadable comes back as `None`.
+fn parse_files(cwd: &Path, mut stale: Vec<Stale>) -> Vec<(String, Option<CachedFile>)> {
+    stale.sort_by_key(|s| std::cmp::Reverse(s.size));
+    let total: u64 = stale.iter().map(|s| s.size).sum();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = if total < 64 * 1024 { 1 } else { cores.min(8).min(stale.len()) };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some(s) = stale.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            done.push((s.rel.clone(), parse_file(cwd, s)));
+        }
+        done
+    };
+    if threads <= 1 {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let mut done = work();
+        for t in others {
+            done.extend(t.join().unwrap_or_default());
+        }
+        done
+    })
+}
+
+fn parse_file(cwd: &Path, s: &Stale) -> Option<CachedFile> {
+    let bytes = fs::read(cwd.join(&s.rel)).ok()?;
+    if is_binary_bytes(&bytes) {
+        return None;
+    }
+    let content = std::str::from_utf8(&bytes).ok()?;
+    if looks_minified(content) {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let (masked, starts_in_str) = mask_all_lines(&lines, s.lang);
+    let defs = extract_definitions(&lines, &masked, s.lang);
+    let notes = defs.iter().map(|d| describe_def(&lines, &masked, &starts_in_str, d, s.lang)).collect();
+    Some(CachedFile {
+        mtime: s.mtime,
+        size: s.size,
+        lang: s.lang,
+        lines: lines.len(),
+        about: file_about(&lines, s.lang),
+        refs: extract_identifiers(&masked),
+        notes,
+        defs,
+    })
+}
+
+fn describe_def(lines: &[&str], masked: &[String], starts_in_str: &[bool], def: &SymbolDef, lang: Lang) -> DefNote {
+    let idx = def.line.saturating_sub(1).min(lines.len().saturating_sub(1));
+    let end = def_end(lines, masked, starts_in_str, idx, lang).max(idx);
+    let above = lines[expand_doc_start(lines, idx, lang).min(idx)..idx].iter();
+    // Python puts the docstring under the header.
+    let below = lines[idx + 1..(end + 1).min(idx + 12).max(idx + 1)].iter();
+    let doc = if lang == Lang::Python {
+        below.map(|l| l.trim()).find(|l| l.starts_with("\"\"\"") || l.starts_with("'''")).and_then(|l| comment_text(l, lang))
+    } else {
+        above.filter_map(|l| comment_text(l, lang)).find(|t| !t.is_empty())
+    };
+    DefNote {
+        end: end + 1,
+        doc: first_sentence(doc.unwrap_or(""), 100),
+        members: member_names(masked, idx, end, lang),
+    }
+}
+
+/// Field, variant or key names of a struct, enum, interface or similar, in source order.
+fn member_names(masked: &[String], idx: usize, end: usize, lang: Lang) -> String {
+    let is_data = scan_word_tokens(&masked[idx]).iter().any(|(_, w)| matches!(*w, "struct" | "enum" | "interface" | "union" | "type" | "record"));
+    if !is_data || lang == Lang::Python || end <= idx + 1 {
+        return String::new();
+    }
+    let body = &masked[idx + 1..end];
+    let Some(indent) = body.iter().find(|l| !l.trim().is_empty()).map(|l| leading_indent(l)) else {
+        return String::new();
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for line in body.iter().filter(|l| leading_indent(l) == indent) {
+        let text = line.trim_start();
+        if !text.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            continue;
+        }
+        let words = scan_word_tokens(text);
+        let skip = ["pub", "crate", "super", "readonly", "public", "private", "protected", "static", "final", "const", "var", "let", "mut"];
+        if words.iter().any(|(_, w)| matches!(*w, "fn" | "func" | "function" | "def")) {
+            continue;
+        }
+        // C-family fields name the type first.
+        let name = if matches!(lang, Lang::CFamily | Lang::JavaCs) && text.contains(';') {
+            words.iter().rev().map(|(_, w)| *w).find(|w| !w.starts_with(|c: char| c.is_ascii_digit()))
+        } else {
+            words.iter().map(|(_, w)| *w).find(|w| !skip.contains(w))
+        };
+        names.extend(name.filter(|n| !names.contains(n)));
+    }
+    let more = names.len().saturating_sub(16);
+    names.truncate(16);
+    match (names.is_empty(), more) {
+        (true, _) => String::new(),
+        (_, 0) => names.join(", "),
+        _ => format!("{}, +{more}", names.join(", ")),
+    }
+}
+
+/// The text of a comment line without its markers; `None` when the line isn't a comment.
+fn comment_text(line: &str, lang: Lang) -> Option<&str> {
+    let t = line.trim();
+    let markers: &[&str] = match lang {
+        Lang::Python => &["\"\"\"", "'''", "#"],
+        Lang::Ruby | Lang::Elixir => &["#"],
+        Lang::Lua => &["---", "--[[", "--"],
+        Lang::Php => &["/**", "/*", "//", "*", "#"],
+        _ => &["//!", "///", "//", "/**", "/*", "*"],
+    };
+    if t.starts_with("#!") || t.starts_with("#[") {
+        return None;
+    }
+    let text = markers.iter().find_map(|m| t.strip_prefix(m))?;
+    Some(text.trim_end_matches("*/").trim_end_matches("\"\"\"").trim_end_matches("'''").trim())
+}
+
+/// What a file says it is for: the first real sentence of the comment it opens with.
+fn file_about(lines: &[&str], lang: Lang) -> String {
+    for line in lines.iter().take(40).filter(|l| !l.trim().is_empty()) {
+        let t = line.trim();
+        if t.starts_with("#!") || t.starts_with("<?php") || t.starts_with("'use ") || t.starts_with("\"use ") {
+            continue;
+        }
+        let Some(text) = comment_text(line, lang) else { break };
+        let lower = text.to_lowercase();
+        let boilerplate = ["copyright", "license", "spdx", "eslint", "coding:", "@ts-", "all rights", "prettier", "generated by"];
+        if text.split_whitespace().count() >= 3 && !boilerplate.iter().any(|b| lower.contains(b)) {
+            return first_sentence(text, 140);
+        }
+    }
+    String::new()
+}
+
+fn first_sentence(text: &str, max: usize) -> String {
+    let one = text.find(". ").map_or(text, |i| &text[..i]).trim_end_matches(['.', ':']).trim();
+    let cut = truncate_chars(one, max);
+    if cut.len() < one.len() { format!("{}…", cut.trim_end()) } else { cut }
 }
 
 fn is_graph_stop_word(ident: &str) -> bool {
@@ -4964,7 +5334,7 @@ where
         dir.write("src/bundle.min.js", "export function minifiedSymbol() { return 2; }\n");
         dir.write("src/bundle.js.map", "{\"version\":3}\n");
         fs::write(dir.path.join("src/corrupt.rs"), b"pub fn bin_sym() {}\0\0\0binary").unwrap();
-        let big = format!("pub fn huge_sym() {{}}\n{}", "// a\n".repeat(120_000));
+        let big = format!("pub fn huge_sym() {{}}\n{}", "// a\n".repeat(MAX_FILE_BYTES as usize / 5));
         dir.write("src/huge.rs", &big);
 
         let all = find_definitions(&dir.path, "Symbol", 20);
@@ -4990,6 +5360,57 @@ where
             defs.iter().any(|(p, _, sig)| p == "src/repomap.rs" && sig.contains("build_summary")),
             "expected build_summary in defs: {defs:?}"
         );
+    }
+
+    #[test]
+    fn digest_explains_a_repo_and_zooms_into_paths_and_topics() {
+        let dir = TempDir::new("digest");
+        dir.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+        dir.write("README.md", "# demo\n");
+        dir.write(
+            "src/store.rs",
+            "//! Keeps sessions on disk.\n\n/// One saved chat. Newest wins.\npub struct Session {\n    pub id: u64,\n    pub title: String,\n}\n\n/// Writes a session.\npub fn save_session(s: &Session) -> bool {\n    s.id > 0\n}\n",
+        );
+        dir.write("src/main.rs", "fn main() {\n    save_session(&todo!());\n}\n");
+        dir.write("tests/store_test.rs", "fn checks_store() {}\n");
+
+        let page = digest(&dir.path, &[], None, 4000);
+        for want in [
+            "commands: cargo test",
+            "3 source files, 16 lines",
+            "src/store.rs · 12 lines · Keeps sessions on disk\n",
+            "src/main.rs · 3 lines · uses store.rs",
+            "  L4-7 pub struct Session {id, title} · One saved chat\n",
+            "  L10-12 pub fn save_session(s: &Session) -> bool · Writes a session\n",
+            "tests: tests/ store_test.rs",
+            "README.md",
+        ] {
+            assert!(page.contains(want), "missing {want:?} in:\n{page}");
+        }
+        assert!(!page.contains("checks_store"), "tests are only worth their names:\n{page}");
+
+        let part = digest(&dir.path, &["src/main.rs".into()], None, 4000);
+        assert!(part.contains("fn main") && !part.contains("save_session(s"), "{part}");
+        let topic = digest(&dir.path, &[], Some("how does saving work"), 4000);
+        assert!(topic.contains("save_session") || topic.contains("One saved chat"), "{topic}");
+        assert!(digest(&dir.path, &["nope".into()], None, 4000).is_empty());
+        assert!(digest(&dir.path, &[], None, 300).chars().count() <= 300);
+    }
+
+    #[test]
+    fn digest_of_this_repo_names_every_file_and_is_quick() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let start = Instant::now();
+        let page = digest(root, &[], None, 30_000);
+        let cold = start.elapsed();
+        let start = Instant::now();
+        digest(root, &[], None, 30_000);
+        println!("{page}\n\ncold {cold:?}, warm {:?}, {} chars", start.elapsed(), page.chars().count());
+
+        assert!(page.chars().count() <= 30_000);
+        for file in ["src/agent.rs", "src/api.rs", "src/tools.rs", "src/tui.rs", "src/repomap.rs"] {
+            assert!(page.contains(&format!("\n{file} · ")), "{file} is missing");
+        }
     }
 
     #[test]
