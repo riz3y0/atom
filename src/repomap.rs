@@ -673,7 +673,7 @@ pub fn big_repo(cwd: &Path) -> Option<String> {
 pub fn invalidate(cwd: &Path) {
     let Some(map) = INDEX_CACHE.get() else { return };
     let index = map.lock().unwrap_or_else(|e| e.into_inner()).get(&canonical_dir(cwd)).cloned();
-    if let Some(index) = index {
+    if let Some((_, index)) = index {
         index.lock().unwrap_or_else(|e| e.into_inner()).last_list_at = None;
     }
 }
@@ -3945,7 +3945,8 @@ struct CachedIndex {
     graph_dirty: bool,
 }
 
-static INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<CachedIndex>>>>> = OnceLock::new();
+/// Each repo's index, and when it was last asked for.
+static INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Arc<Mutex<CachedIndex>>)>>> = OnceLock::new();
 
 fn with_index<R>(cwd: &Path, f: impl FnOnce(&CachedIndex) -> R) -> R {
     with_index_of(cwd, None, f)
@@ -3958,13 +3959,13 @@ fn with_index_of<R>(cwd: &Path, wanted: Option<&dyn Fn(&str) -> bool>, f: impl F
         let map_mutex = INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= MAX_CACHED_REPOS && !map.contains_key(&canon) {
-            if let Some(evict_key) = map.keys().next().cloned() {
-                map.remove(&evict_key);
+            if let Some(oldest) = map.iter().min_by_key(|(_, (used, _))| *used).map(|(dir, _)| dir.clone()) {
+                map.remove(&oldest);
             }
         }
-        map.entry(canon)
-            .or_insert_with(|| Arc::new(Mutex::new(CachedIndex::default())))
-            .clone()
+        let (used, index) = map.entry(canon).or_insert_with(|| (Instant::now(), Arc::default()));
+        *used = Instant::now();
+        index.clone()
     };
 
     let mut index = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -5458,7 +5459,12 @@ where
         assert!(page.contains("fn top()") && page.contains("z/inner/far/"), "top folders come first, the rest is named:\n{page}");
         let part = digest(&dir.path, &["z".into()], None, 30_000);
         assert!(part.contains("20 source files") && part.contains("fn far_19()") && !part.contains("NOT covered"), "{part}");
-        assert!(find_callers(&dir.path, "far_19", Path::new(""), 5).len() == 1, "what was mapped stays known");
+        for n in 0..2 * MAX_CACHED_REPOS {
+            assert!(find_callers(&dir.path, "far_19", Path::new(""), 5).len() == 1, "what was mapped stays known, {n} other repos later");
+            let other = TempDir::new("other");
+            other.write("lib.rs", "pub fn other() {}\n");
+            assert_eq!(find_definitions(&other.path, "other", 5).len(), 1);
+        }
         assert!(digest(&dir.path, &[], Some("nowhere"), 30_000).contains("NOT covered"));
     }
 
