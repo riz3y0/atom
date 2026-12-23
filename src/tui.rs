@@ -1988,6 +1988,10 @@ impl Ui {
                 self.status = format!("writing {n} call");
                 self.last_cache = Instant::now();
             }
+            Ev::Args(n) => {
+                self.turn_chars += n;
+                self.transient_status = None;
+            }
             Ev::Tool { round, id, name, input } => {
                 self.close_think();
                 self.transient_status = None;
@@ -2837,11 +2841,7 @@ impl Ui {
         let _ = o.flush();
         #[cfg(not(windows))]
         {
-            let _ = std::process::Command::new("notify-send")
-                .args(["-a", "atom", title, &clean])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            tools::start_aside(std::process::Command::new("notify-send").args(["-a", "atom", title, &clean]));
         }
     }
 
@@ -4411,7 +4411,8 @@ impl Ui {
         // Reveal streamed text at an even pace on safe word/newline boundaries.
         let dt = self.last_reveal.elapsed().as_secs_f64().min(0.1);
         self.last_reveal = Instant::now();
-        for it in &mut self.items {
+        let last = self.items.len() - 1;
+        for (index, it) in self.items.iter_mut().enumerate() {
             let len = it.text_len();
             if it.shown < len {
                 let step = (dt * 1500.0).max((len - it.shown) as f64 * dt / 0.2).ceil() as usize;
@@ -4432,6 +4433,10 @@ impl Ui {
                 let flipped = it.flipped;
                 render_item(it, w, self.expand ^ flipped, self.expand_tools ^ flipped);
                 it.w = w;
+            }
+            // A finished reply is drawn from `lines`; its streaming rows would be a second copy.
+            if (index < last || !self.running) && !it.revealing() {
+                it.cache = None;
             }
         }
         let total: usize = self.items.iter().map(|i| i.lines.len()).sum();
@@ -7523,6 +7528,24 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn finished_replies_keep_one_copy_of_their_rows() {
+        let (mut ui, _rx) = test_ui();
+        ui.running = true;
+        ui.reduced_motion = true;
+        ui.on_ev(Ev::TextStart);
+        ui.on_ev(Ev::Text("First paragraph.\n\nSecond paragraph.\n\nThird.".into()));
+        ui.viewport(80, 20);
+        let it = ui.items.last().unwrap();
+        assert!(it.cache.as_ref().is_some_and(|c| !c.prefix_lines.is_empty()), "streaming builds on the rows so far");
+        let rows = it.lines.clone();
+        ui.running = false;
+        ui.viewport(80, 20);
+        let it = ui.items.last().unwrap();
+        assert!(it.cache.is_none());
+        assert_eq!(it.lines, rows);
     }
 
     #[test]

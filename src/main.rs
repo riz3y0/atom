@@ -280,6 +280,13 @@ fn set_raw_flag(cfg: &mut config::Config, key: &str, val: serde_json::Value) {
 fn main() {
     #[cfg(windows)]
     tools::no_inherit_std_handles();
+    // Every request is a new buffer of up to megabytes. By default glibc stops returning those to
+    // the system after the first few and leaves holes in the heap: memory grew with every turn.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: sets an integer option, before any other thread exists.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10);
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("background" | "attach" | "__host")) {
         return check(background::run(&args));

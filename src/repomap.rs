@@ -1,6 +1,6 @@
 // Multi-language symbol graph, PageRank repo-map, surgical span extractor, and build/test detector.
 
-use crate::tools::list_workspace_files;
+use crate::tools::{list_files_within, list_workspace_files};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_LIST_FILES: usize = 8_000;
-const MAX_SOURCE_FILES: usize = 800;
+const MAX_LIST_FILES: usize = 100_000;
+/// Parsed at once. A bigger repo is covered a folder at a time, and the map says so.
+const MAX_SOURCE_FILES: usize = if cfg!(test) { 300 } else { 4_000 };
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CACHED_REPOS: usize = 16;
 const PAGERANK_ITERS: usize = 6;
@@ -101,15 +102,15 @@ pub fn focused_map(cwd: &Path, focus_files: &[String], query: Option<&str>, max_
         for f in &focus_set {
             if let Some(outs) = index.outgoing.get(f) {
                 for n in outs {
-                    if !focus_set.contains(n) {
-                        neighbor_set.insert(n.clone());
+                    if !focus_set.contains(&**n) {
+                        neighbor_set.insert(n.to_string());
                     }
                 }
             }
             if let Some(ins) = index.incoming.get(f) {
                 for n in ins {
-                    if !focus_set.contains(n) {
-                        neighbor_set.insert(n.clone());
+                    if !focus_set.contains(&**n) {
+                        neighbor_set.insert(n.to_string());
                     }
                 }
             }
@@ -184,7 +185,8 @@ pub fn digest(cwd: &Path, paths: &[String], query: Option<&str>, max_chars: usiz
     let whole = scopes.is_empty() && stems.is_empty();
     let commands = if whole { detect_commands(cwd) } else { Vec::new() };
 
-    with_index(cwd, |index| {
+    with_index_of(cwd, Some(&in_scope), |index| {
+        let unread: Vec<&str> = index.unread.iter().map(String::as_str).filter(|p| in_scope(p)).collect();
         let mut ranked: Vec<(&String, f64)> = index
             .files
             .iter()
@@ -196,7 +198,7 @@ pub fn digest(cwd: &Path, paths: &[String], query: Option<&str>, max_chars: usiz
                 (stems.is_empty() || hit > 0.0).then_some((p, score))
             })
             .collect();
-        if ranked.is_empty() {
+        if ranked.is_empty() && unread.is_empty() {
             return String::new();
         }
         sort_ranked_files(&mut ranked, &index.files);
@@ -210,6 +212,9 @@ pub fn digest(cwd: &Path, paths: &[String], query: Option<&str>, max_chars: usiz
         }
         let lines: usize = code.iter().chain(&tests).map(|(_, f)| f.lines).sum();
         let _ = writeln!(top, "{} source files, {lines} lines. L = line range of a definition.", code.len() + tests.len());
+        if !unread.is_empty() {
+            let _ = writeln!(top, "NOT covered: {} more source files, too many to read at once. Name a folder in paths to cover it.", unread.len());
+        }
 
         let mut tail = String::new();
         if !tests.is_empty() {
@@ -231,8 +236,8 @@ pub fn digest(cwd: &Path, paths: &[String], query: Option<&str>, max_chars: usiz
             used += head.len();
             heads.push(head);
         }
-        if heads.len() < code.len() {
-            let folded = by_folder(code[heads.len()..].iter().map(|(p, _)| *p), budget / 5);
+        if heads.len() < code.len() || !unread.is_empty() {
+            let folded = by_folder(code[heads.len()..].iter().map(|(p, _)| *p).chain(unread), budget / 5);
             let line = format!("more source files: {folded}\n");
             used += line.len();
             tail.insert_str(0, &line);
@@ -291,7 +296,7 @@ pub fn digest(cwd: &Path, paths: &[String], query: Option<&str>, max_chars: usiz
 }
 
 /// `src/api.rs · 2140 lines · Talks to the providers. · uses auth.rs, tools.rs`
-fn file_head(path: &str, file: &CachedFile, uses: &[String]) -> String {
+fn file_head(path: &str, file: &CachedFile, uses: &[Arc<str>]) -> String {
     let mut head = format!("{path} · {} lines", file.lines);
     if !file.about.is_empty() {
         let _ = write!(head, " · {}", file.about);
@@ -327,11 +332,20 @@ fn def_line(def: &SymbolDef, note: &DefNote) -> String {
 
 /// Names files folder by folder, `docs/ a.md, b.md; assets/ (31 files)`, within about `max` bytes.
 fn by_folder<'a>(files: impl Iterator<Item = &'a str>, max: usize) -> String {
-    let mut folders: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
-    for f in files {
-        let (dir, name) = f.rfind('/').map_or(("", f), |i| f.split_at(i + 1));
-        folders.entry(dir).or_default().push(name);
-    }
+    let files: Vec<&str> = files.collect();
+    let mut depth = files.iter().map(|f| f.matches('/').count()).max().unwrap_or(0);
+    // More folders than there's room to name: the deepest go into their parents, so none is missing.
+    let folders = loop {
+        let mut folders: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+        for f in &files {
+            let (dir, name) = f.split_at(f.match_indices('/').take(depth).last().map_or(0, |(i, _)| i + 1));
+            folders.entry(dir).or_default().push(name);
+        }
+        if depth <= 1 || folders.keys().map(|dir| dir.len() + 13).sum::<usize>() <= max {
+            break folders;
+        }
+        depth -= 1;
+    };
     let mut out = String::new();
     let count = folders.len();
     for (n, (dir, names)) in folders.into_iter().enumerate() {
@@ -470,7 +484,7 @@ pub fn find_callers(
                 if !exclude_rel.is_empty() && paths_match(rel, &exclude_rel) {
                     return false;
                 }
-                file.refs.contains(sym)
+                contains_whole_word(&file.refs, sym)
             })
             .map(|(rel, file)| {
                 let rank = index.ranks.get(rel).copied().unwrap_or(0.0);
@@ -638,6 +652,20 @@ pub fn changed_public_symbols_for_path(path: &Path, old: &str, new: &str) -> Vec
         return Vec::new();
     };
     changed_public_symbols_with_lang(old, new, lang)
+}
+
+/// The size of the code under `cwd`, when it's too much to learn by opening files. Runs before the
+/// first screen, so it goes by names, and by file sizes only when there are few files. Round numbers
+/// keep the prompt it goes into the same from one session to the next.
+pub fn big_repo(cwd: &Path) -> Option<String> {
+    let time = Duration::from_millis(if cfg!(test) { 10_000 } else { 300 }); // CI machines are slow
+    let mut files = list_files_within(cwd, MAX_LIST_FILES, time);
+    files.retain(|rel| is_indexable_rel_path(rel));
+    if files.len() >= 200 {
+        return Some(format!("over {} source files", files.len() / 100 * 100));
+    }
+    let bytes: u64 = files.iter().filter_map(|rel| fs::metadata(cwd.join(rel)).ok()).map(|m| m.len()).sum();
+    (bytes >= 500_000).then(|| format!("over {} KB of source", bytes / 100_000 * 100))
 }
 
 /// Files were added, moved or removed under `cwd`: list them again on the next look, so they show up
@@ -1611,8 +1639,10 @@ fn contains_whole_word(masked: &str, word: &str) -> bool {
     false
 }
 
-fn extract_identifiers(masked_lines: &[String]) -> HashSet<String> {
-    let mut refs = HashSet::new();
+/// The names a file mentions, one per line. A single text, because a set of strings per file takes
+/// several times the memory and a big repo has thousands of files.
+fn extract_identifiers(masked_lines: &[String]) -> Box<str> {
+    let mut refs: HashSet<&str> = HashSet::new();
     for line in masked_lines {
         let b = line.as_bytes();
         let mut i = 0;
@@ -1624,17 +1654,16 @@ fn extract_identifiers(masked_lines: &[String]) -> HashSet<String> {
                     i += 1;
                 }
                 if i - start >= 2 {
-                    let tok = &line[start..i];
-                    if !refs.contains(tok) {
-                        refs.insert(tok.to_string());
-                    }
+                    refs.insert(&line[start..i]);
                 }
             } else {
                 i += 1;
             }
         }
     }
-    refs
+    let mut names: Vec<&str> = refs.into_iter().collect();
+    names.sort_unstable();
+    names.join("\n").into()
 }
 
 fn leading_indent(line: &str) -> usize {
@@ -3884,7 +3913,8 @@ struct CachedFile {
     defs: Vec<SymbolDef>,
     /// One per entry in `defs`.
     notes: Vec<DefNote>,
-    refs: HashSet<String>,
+    /// The names it mentions, one per line.
+    refs: Box<str>,
 }
 
 /// What a definition's own line doesn't say.
@@ -3901,9 +3931,13 @@ struct DefNote {
 struct CachedIndex {
     files: HashMap<String, CachedFile>,
     ranks: HashMap<String, f64>,
-    outgoing: HashMap<String, Vec<String>>,
-    incoming: HashMap<String, Vec<String>>,
+    /// Files each file uses, and is used by. A file has hundreds of these, so they share the names.
+    outgoing: HashMap<String, Vec<Arc<str>>>,
+    incoming: HashMap<String, Vec<Arc<str>>>,
+    /// Every source file there is, parsed or not.
     cached_paths: Vec<String>,
+    /// Those past `MAX_SOURCE_FILES`, which the last look left out.
+    unread: Vec<String>,
     /// Everything listed that isn't source: docs, config, styles, assets.
     others: Vec<String>,
     watched_dirs: Vec<(PathBuf, SystemTime, usize)>,
@@ -3914,6 +3948,11 @@ struct CachedIndex {
 static INDEX_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<CachedIndex>>>>> = OnceLock::new();
 
 fn with_index<R>(cwd: &Path, f: impl FnOnce(&CachedIndex) -> R) -> R {
+    with_index_of(cwd, None, f)
+}
+
+/// `wanted` says which files matter to the caller, for a repo too big to parse whole.
+fn with_index_of<R>(cwd: &Path, wanted: Option<&dyn Fn(&str) -> bool>, f: impl FnOnce(&CachedIndex) -> R) -> R {
     let canon = canonical_dir(cwd);
     let repo_lock = {
         let map_mutex = INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -3929,7 +3968,7 @@ fn with_index<R>(cwd: &Path, f: impl FnOnce(&CachedIndex) -> R) -> R {
     };
 
     let mut index = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
-    refresh_index(cwd, &mut index);
+    refresh_index(cwd, &mut index, wanted);
     f(&index)
 }
 
@@ -3966,9 +4005,9 @@ fn collect_watched_dirs(cwd: &Path, rel_paths: &[String]) -> Vec<(PathBuf, Syste
             dirs.insert(cwd.join(parent));
             p = parent;
         }
-    }
-    if dirs.len() > 64 {
-        return Vec::new();
+        if dirs.len() > 64 {
+            return Vec::new();
+        }
     }
     dirs.into_iter()
         .filter_map(|d| {
@@ -3979,30 +4018,27 @@ fn collect_watched_dirs(cwd: &Path, rel_paths: &[String]) -> Vec<(PathBuf, Syste
         .collect()
 }
 
-fn refresh_index(cwd: &Path, index: &mut CachedIndex) {
+fn refresh_index(cwd: &Path, index: &mut CachedIndex, wanted: Option<&dyn Fn(&str) -> bool>) {
     let list_fresh = index
         .last_list_at
         .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
         && dirs_unchanged(&index.watched_dirs);
 
-    let current_paths: Vec<String> = if list_fresh {
-        index.cached_paths.clone()
-    } else {
-        let raw_files = list_workspace_files(cwd, MAX_LIST_FILES);
-        let mut paths: Vec<String> = Vec::new();
-        index.others.clear();
-        for rel in raw_files {
-            if !is_indexable_rel_path(&rel) {
-                index.others.push(rel);
-            } else if paths.len() < MAX_SOURCE_FILES {
-                paths.push(rel);
-            }
-        }
-        index.watched_dirs = collect_watched_dirs(cwd, &paths);
-        index.cached_paths = paths.clone();
+    if !list_fresh {
+        let listed = list_workspace_files(cwd, MAX_LIST_FILES);
+        (index.cached_paths, index.others) = listed.into_iter().partition(|rel| is_indexable_rel_path(rel));
+        index.watched_dirs = collect_watched_dirs(cwd, &index.cached_paths);
         index.last_list_at = Some(Instant::now());
-        paths
-    };
+    }
+    let mut current_paths = index.cached_paths.clone();
+    index.unread.clear();
+    if current_paths.len() > MAX_SOURCE_FILES {
+        // What was asked for, then what's parsed already, then the top folders before the deep ones.
+        let asked = |p: &str| wanted.is_none_or(|w| w(p));
+        current_paths.retain(|p| asked(p) || index.files.contains_key(p));
+        current_paths.sort_by_key(|p| (!asked(p), !index.files.contains_key(p), p.matches('/').count()));
+        index.unread = current_paths.split_off(MAX_SOURCE_FILES.min(current_paths.len()));
+    }
 
     let current_set: HashSet<&str> = current_paths.iter().map(String::as_str).collect();
     let before_len = index.files.len();
@@ -4089,7 +4125,8 @@ fn parse_file(cwd: &Path, s: &Stale) -> Option<CachedFile> {
     }
     let lines: Vec<&str> = content.lines().collect();
     let (masked, starts_in_str) = mask_all_lines(&lines, s.lang);
-    let defs = extract_definitions(&lines, &masked, s.lang);
+    let mut defs = extract_definitions(&lines, &masked, s.lang);
+    defs.shrink_to_fit();
     let notes = defs.iter().map(|d| describe_def(&lines, &masked, &starts_in_str, d, s.lang)).collect();
     Some(CachedFile {
         mtime: s.mtime,
@@ -4383,11 +4420,11 @@ fn recompute_graph(index: &mut CachedIndex) {
         let src_file = &index.files[src_path];
         let mut weights: HashMap<usize, f64> = HashMap::new();
 
-        for ident in &src_file.refs {
+        for ident in src_file.refs.lines() {
             if is_graph_stop_word(ident) {
                 continue;
             }
-            if let Some(targets) = sym_defs.get(ident.as_str()) {
+            if let Some(targets) = sym_defs.get(ident) {
                 let k = targets.len();
                 if k == 0 || k > 8 {
                     continue;
@@ -4403,7 +4440,7 @@ fn recompute_graph(index: &mut CachedIndex) {
                     }
                 }
             }
-            if let Some(targets) = stem_defs.get(ident.as_str()) {
+            if let Some(targets) = stem_defs.get(ident) {
                 if targets.len() <= 2 {
                     let w = 1.5 / (targets.len() as f64);
                     for &dst_idx in targets {
@@ -4454,10 +4491,11 @@ fn recompute_graph(index: &mut CachedIndex) {
     }
 
     // Store normalized scores and neighbor adjacency lists.
+    let names: Vec<Arc<str>> = paths.iter().map(|p| p.as_str().into()).collect();
     for (i, path) in paths.iter().enumerate() {
         index.ranks.insert(path.clone(), pr[i]);
         if !adj[i].is_empty() {
-            let outs: Vec<String> = adj[i].iter().map(|&(j, _)| paths[j].clone()).collect();
+            let outs = adj[i].iter().map(|&(j, _)| names[j].clone()).collect();
             index.outgoing.insert(path.clone(), outs);
         }
         if !in_edges[i].is_empty() {
@@ -4466,7 +4504,7 @@ fn recompute_graph(index: &mut CachedIndex) {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.0.cmp(&b.0))
             });
-            let ins: Vec<String> = in_edges[i].iter().map(|&(j, _)| paths[j].clone()).collect();
+            let ins = in_edges[i].iter().map(|&(j, _)| names[j].clone()).collect();
             index.incoming.insert(path.clone(), ins);
         }
     }
@@ -4551,7 +4589,7 @@ fn score_file_for_query(path: &str, file: &CachedFile, query: &str, terms: &[Str
     score += best_def + (def_hits.min(5) as f64) * 0.6;
 
     if score == 0.0 {
-        for r in &file.refs {
+        for r in file.refs.lines() {
             let r_lc = r.to_ascii_lowercase();
             if r_lc == q_lc {
                 score += 2.0;
@@ -5395,6 +5433,33 @@ where
         assert!(topic.contains("save_session") || topic.contains("One saved chat"), "{topic}");
         assert!(digest(&dir.path, &["nope".into()], None, 4000).is_empty());
         assert!(digest(&dir.path, &[], None, 300).chars().count() <= 300);
+    }
+
+    #[test]
+    fn many_folders_fold_into_their_parents() {
+        let files: Vec<String> = (0..400).map(|n| format!("{}/part{}/inner/f{n}.rs", ["app", "lib", "web"][n % 3], n / 10)).collect();
+        let list = by_folder(files.iter().map(String::as_str), 200);
+        assert_eq!(list, "app/ (134 files); lib/ (133 files); web/ (133 files)");
+        assert_eq!(by_folder(["a.rs", "x/y/b.rs"].into_iter(), 200), "a.rs; x/y/ b.rs");
+    }
+
+    #[test]
+    fn a_repo_too_big_to_read_whole_is_mapped_by_folder() {
+        let dir = TempDir::new("too_big");
+        dir.write("top.rs", "pub fn top() {}\n");
+        for n in 0..MAX_SOURCE_FILES {
+            dir.write(&format!("a/deep/f{n}.rs"), &format!("pub fn deep_{n}() {{}}\n"));
+        }
+        for n in 0..20 {
+            dir.write(&format!("z/inner/far/g{n}.rs"), &format!("pub fn far_{n}() {{}}\n"));
+        }
+        let page = digest(&dir.path, &[], None, 30_000);
+        assert!(page.contains("NOT covered: 21 more source files"), "{page}");
+        assert!(page.contains("fn top()") && page.contains("z/inner/far/"), "top folders come first, the rest is named:\n{page}");
+        let part = digest(&dir.path, &["z".into()], None, 30_000);
+        assert!(part.contains("20 source files") && part.contains("fn far_19()") && !part.contains("NOT covered"), "{part}");
+        assert!(find_callers(&dir.path, "far_19", Path::new(""), 5).len() == 1, "what was mapped stays known");
+        assert!(digest(&dir.path, &[], Some("nowhere"), 30_000).contains("NOT covered"));
     }
 
     #[test]

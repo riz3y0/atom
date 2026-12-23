@@ -203,7 +203,7 @@ pub fn worker() -> Res<()> {
                 Ev::Thinking => json!({"ev": "thinking"}),
                 Ev::Reasoning(t) => json!({"ev": "reasoning", "t": t}),
                 Ev::Waiting => json!({"ev": "status", "t": "waiting"}),
-                Ev::Status(t) => json!({"ev": "status", "t": t}),
+                Ev::Status(t) => json!({"ev": "status", "t": if t.is_empty() { "waiting" } else { &t }}),
                 Ev::ToolGen(name) => json!({"ev": "status", "t": format!("writing {name}")}),
                 Ev::Tool { id, name, input, .. } => tool_json("tool", id, &name, &input),
                 Ev::Call { id, name, input, state, .. } => {
@@ -234,7 +234,7 @@ pub fn worker() -> Res<()> {
                         return;
                     }
                 }
-                Ev::Inspect(_) | Ev::Checkpoints(_) | Ev::Verified(_) | Ev::Providers(_) => return,
+                Ev::Inspect(_) | Ev::Checkpoints(_) | Ev::Verified(_) | Ev::Providers(_) | Ev::Args(_) => return,
                 Ev::Stats(s) => json!({"ev": "stats", "ctx": s.ctx, "limit": s.limit, "cost": s.cost, "out": s.out, "hit": s.hit}),
                 Ev::Todos(t) => json!({"ev": "todos", "items": t.into_iter().map(|(x, s)| json!({"state": s, "text": x})).collect::<Vec<_>>()}),
                 Ev::Info(t) => json!({"ev": "info", "t": t}),

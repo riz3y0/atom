@@ -165,8 +165,11 @@ pub enum Ev {
     Thinking,
     Reasoning(String),
     Waiting,
+    /// Shown until something else happens; empty takes it back.
     Status(String),
     ToolGen(String),
+    /// This many bytes of the call being written arrived.
+    Args(usize),
     /// A call started. `round` names the model response it came from.
     Tool { round: u64, id: String, name: String, input: Value },
     /// A call that is not running: queued, awaiting approval, or never run.
@@ -504,6 +507,9 @@ fn spawn_tool(f: impl FnOnce() + Send + 'static) {
     });
 }
 
+/// How long a cancelled tool gets to stop.
+const LEAVE_BEHIND: Duration = Duration::from_secs(3);
+
 /// Propagate turn cancellation and retry transient read-only failures at most twice.
 fn run_call(name: String, input: Value, ctx: Ctx, turn: Arc<AtomicBool>, mine: Arc<AtomicBool>, tail: Arc<dyn Fn(String) + Send + Sync>) -> (bool, String) {
     let read_only = matches!(name.as_str(), "read" | "grep" | "glob" | "map" | "symbol" | "fetch" | "search");
@@ -519,12 +525,19 @@ fn run_call(name: String, input: Value, ctx: Ctx, turn: Arc<AtomicBool>, mine: A
                 .unwrap_or_else(|e| (false, format!("the {n} tool panicked: {}", panic_text(&e))));
             let _ = tx.send(r);
         });
+        let mut asked: Option<Instant> = None;
         let (ok, out) = loop {
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(r) => break r,
-                Err(mpsc::RecvTimeoutError::Timeout) if turn.load(Relaxed) => mine.store(true, Relaxed),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break (false, format!("the {name} tool stopped without a result")),
+            }
+            if turn.load(Relaxed) {
+                mine.store(true, Relaxed);
+            }
+            // Stuck in a call that never returns: the turn goes on without it.
+            if mine.load(Relaxed) && asked.get_or_insert_with(Instant::now).elapsed() > LEAVE_BEHIND {
+                break (false, format!("the {name} tool didn't stop when asked and was left behind"));
             }
         };
         if mine.load(Relaxed) && !turn.load(Relaxed) {
@@ -637,7 +650,27 @@ fn promises_action(text: &str) -> bool {
     let s = last.trim_end_matches(['.', '!', '…']);
     let s = s.rsplit([". ", "! ", ": "].iter().find(|p| s.contains(**p)).copied().unwrap_or(". ")).next().unwrap_or(s);
     let s = ["now, ", "now ", "next, ", "next ", "first, ", "first ", "then ", "ok, ", "okay, "].iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s);
-    !s.starts_with("let me know") && ["let me ", "i'll ", "i will ", "i'm going to ", "i am going to "].iter().any(|p| s.starts_with(p))
+    const STARTS: &[&str] = &["let me ", "i'll ", "i will ", "i'm going to ", "i am going to ", "moving on to ", "proceeding ", "continuing with "];
+    !s.starts_with("let me know") && STARTS.iter().any(|p| s.starts_with(p))
+}
+
+/// True when a final reply says it will go on once something running in the background is done,
+/// which wakes it by itself.
+fn waits_for_work(text: &str) -> bool {
+    let last = closing_line(text);
+    ["wait", "once ", "when ", "until ", "as soon as ", "report back", "let you know", "keep "].iter().any(|p| last.contains(p))
+}
+
+/// True when a reply ends in a tool call written out as text, which runs nothing. Some models do
+/// that, and some servers fail to recognize a call. Markup quoted as code doesn't count.
+fn writes_call_as_text(text: &str) -> bool {
+    const MARKS: &[&str] = &["<tool_call", "<|tool_call", "<function=", "<function_calls>", "<invoke name=", "[TOOL_CALLS]"];
+    let mut fenced = false;
+    let marked = text.lines().any(|l| {
+        fenced ^= l.trim_start().starts_with("```");
+        !fenced && l.split('`').step_by(2).any(|plain| MARKS.iter().any(|m| plain.contains(m)))
+    });
+    marked && text.trim_end().ends_with(['>', '}', ']'])
 }
 
 /// Parse trailing ` (opt1 / opt2 / ...)` added by the `ask` tool into `(prompt, options)`.
@@ -3422,6 +3455,7 @@ impl Agent {
             | Ev::Waiting
             | Ev::Status(_)
             | Ev::ToolGen(_)
+            | Ev::Args(_)
             | Ev::Tool { .. }
             | Ev::Call { .. }
             | Ev::ToolTail { .. }
@@ -3728,6 +3762,7 @@ impl Agent {
         let interactive_call = ex.is_some();
         let lean_summary = !interactive_call && (!self.trimmed.is_empty() || self.estimate_tokens() > self.context_plan().hard);
         let cancel = self.cancel.clone();
+        emit(Ev::Waiting);
         let mut on = |d: Delta| {
             match d {
                 Delta::TextStart => emit(Ev::TextStart),
@@ -3735,20 +3770,19 @@ impl Agent {
                 Delta::Thinking => emit(Ev::Thinking),
                 Delta::ThinkingText(t) => emit(Ev::Reasoning(t)),
                 Delta::Tool(n) => emit(Ev::ToolGen(n)),
-                // An empty Retry marks the start of a request.
-                Delta::Retry(s) if s.is_empty() => emit(Ev::Waiting),
-                Delta::Retry(s) => emit(Ev::Status(s)),
+                Delta::Args(n) => emit(Ev::Args(n)),
+                Delta::Status(s) => emit(Ev::Status(s)),
                 Delta::ToolReady(b) => {
                     if let Some(x) = ex.as_deref_mut() {
                         x.offer(&b, &mut *emit);
                     }
                 }
+                Delta::Beat | Delta::Ending => {}
             }
             if let Some(x) = ex.as_deref_mut() {
                 x.pump(&mut *emit, false);
             }
         };
-        on(Delta::Retry(String::new()));
         let started=Instant::now();
         let r = if lean_summary {
             self.api.reset_thread();
@@ -3968,14 +4002,20 @@ impl Agent {
                 _ => false,
             });
             let cut = r.stop == "max_tokens";
-            if hollow || (calls.is_empty() && (cut || r.stop == "malformed_tool_call")) {
+            let as_text = calls.is_empty() && writes_call_as_text(&reply_text);
+            if hollow || as_text || (calls.is_empty() && (cut || r.stop == "malformed_tool_call")) {
                 ex.pump(emit, true);
                 if hollow {
                     self.api.reset_thread();
                 } else {
                     self.push("assistant", r.content);
                 }
-                let why = if cut { "hit the output limit" } else if hollow { "empty response" } else { "malformed tool call" };
+                let why = match () {
+                    _ if cut => "hit the output limit",
+                    _ if hollow => "empty response",
+                    _ if as_text => "tool call written as text",
+                    _ => "malformed tool call",
+                };
                 stalls += 1;
                 if stalls > 3 {
                     return emit(Ev::Info(format!("stopped: {why} {stalls} times in a row")));
@@ -3989,6 +4029,8 @@ impl Agent {
                     "[atom: your reply was cut off at the output limit. Continue exactly where it stopped, without repeating anything.]"
                 } else if hollow {
                     "[atom: your last reply was empty. Make the next tool call, or give the final answer if the work is done.]"
+                } else if as_text {
+                    "[atom: you wrote a tool call as text, so nothing ran. Make it as a real tool call.]"
                 } else {
                     "[atom: your last tool call was malformed and did not run. Make it again with valid arguments.]"
                 };
@@ -4014,7 +4056,8 @@ impl Agent {
                     // Announced the next step without taking it. Waiting for
                     // background work is a legitimate way to end a turn, except
                     // for a subagent, which nothing wakes again.
-                    if promises < 2 && (self.sub || !background_running()) && promises_action(&reply_text) {
+                    let waiting = !self.sub && background_running() && waits_for_work(&reply_text);
+                    if promises < 2 && !waiting && promises_action(&reply_text) {
                         promises += 1;
                         self.push("user", vec![text(
                             "[atom: you said what comes next but made no tool call, which ends the turn. Do it now. If the work is already done, reply with just the outcome.]".into(),
@@ -6520,6 +6563,18 @@ fn panic_text(e: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Makes `map` the way into a repo too big to learn by opening files.
+fn big_repo_note(size: &str, code_mode: bool) -> String {
+    let (map, query, paths) = if code_mode {
+        ("atom.map", "`atom.map(query=...)`", "`atom.map(paths=[...])`")
+    } else {
+        ("map", "a `query` on the topic", "`paths` for the folders or files involved")
+    };
+    format!(
+        "\nThis repo is big ({size}), so `{map}` is your default first step here: before opening or searching files to find your way, call it with {query} or {paths} (nothing for the whole layout), then read only the line ranges it gives. Do it again for each part you haven't seen yet, and tell subagents to do the same. Skip it when the request names the exact file or text, or only asks to run something."
+    )
+}
+
 /// Built once per session and never changed, so it stays cached.
 fn build_system(cwd: &Path, scratch: &Path) -> String {
     let (y, m, d) = civil((now_ms() / 86_400_000) as i64);
@@ -6576,6 +6631,11 @@ fn build_system(cwd: &Path, scratch: &Path) -> String {
     let commands = crate::repomap::detect_commands(cwd);
     if !commands.is_empty() {
         s += &format!("\nBuild/test commands: {}", commands.join(" · "));
+    }
+    if !commands.is_empty() || root.join(".git").exists() {
+        if let Some(size) = crate::repomap::big_repo(cwd) {
+            s += &big_repo_note(&size, tools::code_mode());
+        }
     }
     s += &tools::patterns(cwd);
     let mem = tools::memory_context(cwd, 1800);
@@ -6762,7 +6822,7 @@ mod tests {
     #[test]
     fn promised_actions_are_told_from_finished_replies() {
         use super::promises_action as p;
-        for s in ["Now let me fix the parser:", "Found the bug. I'll fix it now.", "**Next, I’ll run the tests**", "Let me check main.rs"] {
+        for s in ["Now let me fix the parser:", "Found the bug. I'll fix it now.", "**Next, I’ll run the tests**", "Let me check main.rs", "Parser done. Moving on to the lexer."] {
             assert!(p(s), "{s}");
         }
         for s in ["Fixed the parser. Tests pass.", "Done. Let me know if it recurs.", "The file lets me skip it.", ""] {
@@ -6795,6 +6855,87 @@ mod tests {
         assert!(b[2]["messages"].to_string().contains("last reply was empty"));
         assert_eq!(b[2]["messages"], b[3]["messages"], "a broken stream is asked again unchanged");
         assert!(b[4]["messages"].to_string().contains("made no tool call"));
+    }
+
+    #[test]
+    fn tool_calls_written_as_text_are_told_from_talk_about_them() {
+        use super::writes_call_as_text as w;
+        for s in [
+            "Let me look.\n<tool_call>\n{\"name\": \"read\"}\n</tool_call>",
+            "<function=read>\n<parameter=path>\na.rs\n</parameter>\n</function>",
+            "Reading it.<invoke name=\"read\"><parameter name=\"path\">a.rs</parameter></invoke>",
+            "[TOOL_CALLS][{\"name\": \"read\"}]",
+        ] {
+            assert!(w(s), "{s}");
+        }
+        for s in [
+            "The parser now skips `<tool_call>`",
+            "Qwen writes calls like this:\n```\n<tool_call>{}</tool_call>\n```",
+            "I taught it about <tool_call> blocks.",
+            "Use a Vec<u8>",
+            "",
+        ] {
+            assert!(!w(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn turns_go_on_after_a_call_written_as_text_or_a_promise_beside_a_running_job() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (200, sse(json!({"content": "Let me look.\n<tool_call>\n{\"name\": \"read\"}\n</tool_call>"}), "stop")),
+            2 => (200, sse(json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"sleep 20\",\"background\":true}"}}]}), "tool_calls")),
+            3 => (200, sse(json!({"content": "The server is up. Now let me fix the parser:"}), "stop")),
+            _ => (200, sse(json!({"content": "I'll report back once the job is done."}), "stop")),
+        });
+        let mut a = agent(cfg, "goes-on");
+        a.sub = false;
+        a.push("user", vec![text("do it".into())]);
+        a.run(&mut |_| {});
+        a.tctx.reset_session();
+        let b = bodies.lock().unwrap();
+        // Waiting for the job is a fine way to end the turn.
+        assert_eq!(b.len(), 4);
+        assert!(b[1]["messages"].to_string().contains("wrote a tool call as text"));
+        assert!(b[3]["messages"].to_string().contains("made no tool call"));
+    }
+
+    #[test]
+    fn a_tool_that_never_returns_is_left_behind() {
+        let mut ctx = Ctx::new(std::env::temp_dir());
+        // Ignores the request to stop, like a read from a dead network drive.
+        ctx.ask = Some(Arc::new(|_| {
+            thread::sleep(Duration::from_secs(60));
+            None
+        }));
+        let turn = Arc::new(AtomicBool::new(true));
+        let t = Instant::now();
+        let (ok, out) = super::run_call("ask".into(), json!({"question": "?"}), ctx, turn, Arc::default(), Arc::new(|_| {}));
+        assert!(!ok && out.contains("left behind"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn big_repos_are_told_to_start_with_map() {
+        let d = std::env::temp_dir().join(format!("atom-big-repo-{}", std::process::id()));
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("Cargo.toml"), "[package]\nname = \"big\"\n").unwrap();
+        fs::write(d.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        assert!(!build_system(&d, &d).contains("This repo is big"));
+        for n in 0..230 {
+            fs::write(d.join(format!("src/m{n}.rs")), "pub fn a() {}\n").unwrap();
+        }
+        let prompt = build_system(&d, &d);
+        assert!(prompt.contains("This repo is big (over 200 source files), so `map` is your default first step"), "{prompt}");
+        // Few files, but too long to open one by one.
+        fs::remove_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("main.rs"), "pub fn a() {}\n".repeat(50_000)).unwrap();
+        assert!(build_system(&d, &d).contains("This repo is big (over 700 KB of source)"));
+        // Not a project: a big home folder says nothing about the work.
+        fs::remove_file(d.join("Cargo.toml")).unwrap();
+        assert!(!build_system(&d, &d).contains("This repo is big"));
+        assert!(big_repo_note("", true).contains("atom.map(query=...)"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

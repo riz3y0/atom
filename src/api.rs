@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const INTERRUPTED: &str = "interrupted";
 const THREADS_BETA: &str = "message-threads-2026-08-12";
@@ -19,9 +19,16 @@ pub enum Delta {
     /// Reasoning text as it streams (thinking summaries, reasoning_content).
     ThinkingText(String),
     Tool(String),
+    /// This many bytes of a tool's arguments arrived.
+    Args(usize),
     /// A tool_use block finished streaming (input parsed); it can start now.
     ToolReady(Value),
-    Retry(String),
+    /// About the request itself: a retry, or a silent server. Empty once data flows again.
+    Status(String),
+    /// A keep-alive: the server is still working on the reply.
+    Beat,
+    /// The finish reason: only usage and the end marker can follow.
+    Ending,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -889,7 +896,7 @@ impl Api {
             let live = crate::config::agy_models();
             if !live.is_empty() && !live.iter().any(|m| m == &self.cfg.model) {
                 let old = std::mem::replace(&mut self.cfg.model, crate::config::DEFAULT_GOOGLE_MODEL.to_string());
-                on(Delta::Retry(format!(
+                on(Delta::Status(format!(
                     "Antigravity doesn't offer `{old}`; using `{}` (see `agy models`)",
                     self.cfg.model
                 )));
@@ -1335,9 +1342,11 @@ pub fn shared_http() -> crate::http::Client {
     .clone()
 }
 
+/// From the thread that reads a response to the one that waits for it.
 enum Wire {
     D(Delta),
-    End(Res<Reply>),
+    /// The outer error is a request that never got a response, the inner one a broken stream.
+    End(Res<Res<Reply>>),
 }
 
 fn is_chat_model(id: &str) -> bool {
@@ -1533,12 +1542,12 @@ pub(crate) fn transient_stream_err(e: &str) -> bool {
     }
     let l = e.to_ascii_lowercase();
     if l.starts_with("stream error:") {
-        return l.contains("overloaded")
-            || l.contains("rate_limit")
-            || l.contains("api_error")
-            || l.contains("server_error")
-            || l.contains("upstream stream failed")
-            || l.contains("temporarily");
+        // A number in the tag is the HTTP status it would have been before the stream began.
+        let status = l.rsplit_once('[').and_then(|(_, tag)| tag.split([' ', ']']).next()?.parse().ok());
+        return status.is_some_and(retryable)
+            || ["overloaded", "rate_limit", "api_error", "server_error", "upstream", "temporarily", "internal", "unavailable", "timeout", "timed out", "disconnected"]
+                .iter()
+                .any(|k| l.contains(k));
     }
     l.contains("stream ended unexpectedly")
         || l.contains("connection reset")
@@ -1558,9 +1567,8 @@ enum Protocol {
     Google,
 }
 
-/// POST and parse on a reader thread so an interrupt returns at once,
-/// even while the server is silent; the abandoned stream just ends.
-/// Retries transient SSE failures if no text/tool output was emitted yet.
+/// POST and parse a streamed reply. A stream that breaks before any text or tool
+/// output is asked for again.
 fn run_stream(
     http: &crate::http::Client,
     url: String,
@@ -1570,64 +1578,121 @@ fn run_stream(
     cancel: &Arc<AtomicBool>,
     on: &mut dyn FnMut(Delta),
 ) -> Res<Reply> {
-    let (tx, rx) = mpsc::channel();
-    let (http, c) = (http.clone(), cancel.clone());
-    std::thread::spawn(move || {
-        let mut wait_ms: u64 = 1_000;
-        let mut res = Err(String::new());
-        for stream_attempt in 0..=3 {
-            let mut emitted = false;
-            let mut send = |d: Delta| {
-                if matches!(d, Delta::TextStart | Delta::Text(_) | Delta::Tool(_) | Delta::ToolReady(_)) {
-                    emitted = true;
+    let req = Arc::new((url, headers, body));
+    let mut wait_ms: u64 = 1_000;
+    for attempt in 0.. {
+        let mut emitted = false;
+        let res = stream_once(http, &req, proto, cancel, &mut |d| {
+            emitted |= matches!(d, Delta::TextStart | Delta::Text(_) | Delta::Tool(_) | Delta::ToolReady(_));
+            on(d);
+        })?;
+        match res {
+            Err(e) if !emitted && attempt < 3 && transient_stream_err(&e) => {
+                let delay = jitter_ms(wait_ms);
+                on(Delta::Status(format!("{e} (retrying in {:.1}s)", delay as f64 / 1000.0)));
+                if sleep_cancelable(delay, cancel) {
+                    return Err(INTERRUPTED.into());
                 }
-                let _ = tx.send(Wire::D(d));
-            };
-            let resp = match post(&http, &url, &headers, &body, &c, &mut send) {
-                Ok(resp) => resp,
-                Err(e) => {
-                    res = Err(e);
-                    break;
-                }
-            };
-            let r = BufReader::with_capacity(16 << 10, resp.into_reader());
-            res = match proto {
-                Protocol::Anthropic => parse_anthropic(r, &c, &mut send),
-                Protocol::OpenAiChat => parse_openai(r, &c, &mut send),
-                Protocol::OpenAiResponses => parse_responses(r, &c, &mut send),
-                Protocol::Google => parse_google(r, &c, &mut send),
-            };
-            match &res {
-                Ok(_) => break,
-                Err(e) if !emitted && stream_attempt < 3 && transient_stream_err(e) => {
-                    let delay = jitter_ms(wait_ms.min(16_000));
-                    let _ = tx.send(Wire::D(Delta::Retry(format!("{e} (retrying in {:.1}s)", delay as f64 / 1000.0))));
-                    if sleep_cancelable(delay, &c) {
-                        res = Err(INTERRUPTED.into());
-                        break;
-                    }
-                    wait_ms = (wait_ms * 2).min(16_000);
-                }
-                Err(_) => break,
+                wait_ms = (wait_ms * 2).min(16_000);
             }
-        }
-        let _ = tx.send(Wire::End(res));
-    });
-    loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Wire::D(d)) => on(d),
-            Ok(Wire::End(r)) => return r,
-            Err(mpsc::RecvTimeoutError::Timeout) if cancel.load(Relaxed) => return Err(INTERRUPTED.into()),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => return Err("stream reader stopped".into()),
+            res => return res,
         }
     }
+    unreachable!()
+}
+
+/// One streamed request. A thread of its own reads the response, so an interrupt returns at
+/// once even while the server is silent, and leaving closes the connection under that thread.
+/// The outer error is final: `post` has already retried what can fail before a response.
+fn stream_once(
+    http: &crate::http::Client,
+    req: &Arc<(String, Vec<(&'static str, String)>, String)>,
+    proto: Protocol,
+    cancel: &AtomicBool,
+    on: &mut dyn FnMut(Delta),
+) -> Res<Res<Reply>> {
+    let link = Arc::new(crate::http::Link::default());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn({
+        let (http, req, link) = (http.clone(), req.clone(), link.clone());
+        move || {
+            link.hold();
+            let (url, headers, body) = &*req;
+            let mut send = |d| drop(tx.send(Wire::D(d)));
+            let mut stream = None;
+            let res = post(&http, url, headers, body, &link, &mut send).map(|resp| {
+                let r = stream.insert(BufReader::with_capacity(16 << 10, resp.into_reader()));
+                match proto {
+                    Protocol::Anthropic => parse_anthropic(r, &link.gone, &mut send),
+                    Protocol::OpenAiChat => parse_openai(r, &link.gone, &mut send),
+                    Protocol::OpenAiResponses => parse_responses(r, &link.gone, &mut send),
+                    Protocol::Google => parse_google(r, &link.gone, &mut send),
+                }
+            });
+            let complete = matches!(res, Ok(Ok(_)));
+            let _ = tx.send(Wire::End(res));
+            if let Some(mut r) = stream.filter(|_| complete) {
+                // Reading to the end of the body puts the connection back in the pool.
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            }
+            link.release();
+        }
+    });
+    let host = host(&req.0);
+    let mut told = 0; // the silence last reported, in seconds
+    let mut ending = false;
+    // Keep-alives so far, and the longest gap between two signs of life.
+    let (mut beats, mut last, mut gap) = (0, Instant::now(), Duration::ZERO);
+    let res = loop {
+        let got = rx.recv_timeout(Duration::from_millis(20));
+        if got.is_ok() {
+            gap = gap.max(last.elapsed());
+            last = Instant::now();
+        }
+        let quiet = link.quiet();
+        let s = quiet.as_secs();
+        if s >= 10 && s != told {
+            told = s;
+            on(Delta::Status(format!("no data from {host} for {s}s")));
+        } else if s < 10 && told > 0 {
+            told = 0;
+            on(Delta::Status(String::new()));
+        }
+        match got {
+            Ok(Wire::End(r)) => {
+                // The body ends about now, or never does: waiting a moment usually saves the connection.
+                let _ = rx.recv_timeout(Duration::from_millis(250));
+                break r;
+            }
+            _ if cancel.load(Relaxed) => break Err(INTERRUPTED.into()),
+            Ok(Wire::D(Delta::Beat)) => beats += 1,
+            Ok(Wire::D(Delta::Ending)) => ending = true,
+            Ok(Wire::D(d)) => on(d),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Err("stream reader stopped".into()),
+        }
+        // Complete, but the server neither says so nor closes: closing it ourselves ends the reply.
+        if ending && quiet > Duration::from_secs(3) {
+            link.close();
+        }
+        // A server that kept sending keep-alives and stopped is gone, unlike one that never does.
+        if beats >= 3 && quiet > Duration::from_secs(120).max(gap * 4) {
+            break Ok(Err(format!("stream: no data from {host} for {s}s")));
+        }
+    };
+    link.cut();
+    res
 }
 
 /// The host a request went to, for errors: which provider said no.
 fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     rest.split('/').next().unwrap_or(rest)
+}
+
+/// HTTP statuses that can go away by themselves.
+fn retryable(status: u16) -> bool {
+    matches!(status, 408 | 409 | 429 | 500..=599)
 }
 
 /// Classify a transport error into `(retryable, fast_immediate_first_retry)`.
@@ -1676,7 +1741,7 @@ fn post(
     url: &str,
     headers: &[(&str, String)],
     body: &str,
-    cancel: &AtomicBool,
+    link: &crate::http::Link,
     on: &mut dyn FnMut(Delta),
 ) -> Res<crate::http::Response> {
     let mut cap_ms: u64 = 1_000;
@@ -1696,7 +1761,7 @@ fn post(
                 let after = parse_retry_after_ms(r.header("retry-after-ms"), r.header("retry-after"));
                 let text = r.into_string().unwrap_or_default();
                 (
-                    matches!(code, 408 | 409 | 429 | 500..=599),
+                    retryable(code),
                     false,
                     format!("HTTP {code}: {} ({})", api_error(&text), host(url)),
                     after,
@@ -1712,14 +1777,15 @@ fn post(
         }
         // Fast immediate 1st retry on stale pooled keep-alive EOF / reset.
         if fast_reset && attempt == 0 {
-            if cancel.load(Relaxed) {
+            if link.gone.load(Relaxed) {
                 return Err(INTERRUPTED.into());
             }
             continue;
         }
         let delay_ms = after_ms.unwrap_or_else(|| jitter_ms(cap_ms.min(60_000)));
-        on(Delta::Retry(format!("{msg} (retrying in {:.1}s)", delay_ms as f64 / 1000.0)));
-        if sleep_cancelable(delay_ms, cancel) {
+        link.rest(Duration::from_millis(delay_ms));
+        on(Delta::Status(format!("{msg} (retrying in {:.1}s)", delay_ms as f64 / 1000.0)));
+        if sleep_cancelable(delay_ms, &link.gone) {
             return Err(INTERRUPTED.into());
         }
         cap_ms = (cap_ms * 2).min(60_000);
@@ -2080,6 +2146,34 @@ fn sse_data(line: &str) -> Option<&str> {
     line.strip_prefix("data:").map(str::trim)
 }
 
+/// Read a stream's next line into `line`; false at its end. Once the finish reason is in
+/// (`ended`), a broken connection is an end too: only usage and the end marker can be missing.
+fn next_line(r: &mut impl BufRead, line: &mut String, ended: bool, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<bool> {
+    line.clear();
+    let n = match r.read_line(line) {
+        Ok(n) => n,
+        Err(_) if ended => 0,
+        Err(e) => return Err(format!("stream: {e}")),
+    };
+    if cancel.load(Relaxed) {
+        return Err(INTERRUPTED.into());
+    }
+    if line.starts_with(':') {
+        on(Delta::Beat);
+    }
+    Ok(n > 0)
+}
+
+/// A provider's error event in one line: its message, tagged with what names the error.
+fn sse_error(v: &Value, raw: &str) -> String {
+    let err = [&v["response"]["error"], &v["error"]].into_iter().find(|e| e.is_object()).unwrap_or(v);
+    let msg = err["message"].as_str().or(v["error"].as_str()).unwrap_or(raw);
+    let name = ["code", "status", "type"].iter().find_map(|k| err[*k].as_str().filter(|c| !c.is_empty() && *c != "error"));
+    let status = err["code"].as_u64().map(|c| c.to_string());
+    let tag: Vec<&str> = status.as_deref().into_iter().chain(name).collect();
+    if tag.is_empty() { format!("stream error: {msg}") } else { format!("stream error: {msg} [{}]", tag.join(" ")) }
+}
+
 fn append(b: &mut Value, k: &str, t: &str) {
     match b.get_mut(k) {
         Some(Value::String(s)) => s.push_str(t),
@@ -2094,16 +2188,13 @@ fn parse_input(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or_else(|_| json!({"_invalid_json": s}))
 }
 
-fn parse_anthropic(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
+fn parse_anthropic(mut r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
     let (mut content, mut bufs): (Vec<Value>, Vec<String>) = (vec![], vec![]);
     let mut finished = Vec::new();
     let mut next_ready = 0;
     let (mut usage, mut stop, mut id, mut model, mut stopped) = (Usage::default(), String::new(), String::new(), String::new(), false);
-    for line in r.lines() {
-        if cancel.load(Relaxed) {
-            return Err(INTERRUPTED.into());
-        }
-        let line = line.map_err(|e| format!("stream: {e}"))?;
+    let mut line = String::new();
+    while next_line(&mut r, &mut line, !stop.is_empty(), cancel, on)? {
         let Some(d) = sse_data(&line) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(d) else { continue };
         let i = v["index"].as_u64().unwrap_or(0) as usize;
@@ -2145,7 +2236,10 @@ fn parse_anthropic(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
                         }
                     }
                     "signature_delta" => append(b, "signature", s("signature")),
-                    "input_json_delta" => bufs[i].push_str(s("partial_json")),
+                    "input_json_delta" => {
+                        bufs[i].push_str(s("partial_json"));
+                        on(Delta::Args(s("partial_json").len()));
+                    }
                     _ => {}
                 }
             }
@@ -2166,11 +2260,16 @@ fn parse_anthropic(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
             "message_delta" => {
                 if let Some(s) = v["delta"]["stop_reason"].as_str() {
                     stop = s.into();
+                    on(Delta::Ending);
                 }
                 read_usage(&v["usage"], &mut usage);
             }
-            "message_stop" => stopped = true,
-            "error" => return Err(format!("stream error: {}", v["error"]["message"].as_str().unwrap_or(d))),
+            "message_stop" => {
+                stopped = true;
+                break;
+            }
+            "ping" => on(Delta::Beat),
+            "error" => return Err(sse_error(&v, d)),
             _ => {}
         }
     }
@@ -2475,7 +2574,7 @@ fn read_google_usage(u: &Value, out: &mut Usage) {
     }
 }
 
-fn parse_google(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
+fn parse_google(mut r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
     let mut content: Vec<Value> = vec![];
     let (mut text_at, mut think_at): (Option<usize>, Option<usize>) = (None, None);
     let mut seen_calls: Vec<String> = vec![];
@@ -2485,16 +2584,13 @@ fn parse_google(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
     let mut model = String::new();
     let mut calls = 0usize;
     let mut finished = false;
-    for line in r.lines() {
-        if cancel.load(Relaxed) {
-            return Err(INTERRUPTED.into());
-        }
-        let line = line.map_err(|e| format!("stream: {e}"))?;
+    let mut line = String::new();
+    while next_line(&mut r, &mut line, finished, cancel, on)? {
         let Some(d) = sse_data(&line) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(d) else { continue };
         let resp = if v.get("response").is_some_and(Value::is_object) { &v["response"] } else { &v };
-        if let Some(m) = resp["error"]["message"].as_str().or(v["error"]["message"].as_str()) {
-            return Err(format!("stream error: {m}"));
+        if resp["error"]["message"].is_string() || v["error"]["message"].is_string() {
+            return Err(sse_error(&v, d));
         }
         if let Some(s) = resp["responseId"].as_str() {
             id = s.into();
@@ -2544,6 +2640,7 @@ fn parse_google(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
         }
         if let Some(f) = cand["finishReason"].as_str().filter(|f| !f.is_empty()) {
             finished = true;
+            on(Delta::Ending);
             stop = match f {
                 "STOP" => "end_turn",
                 "MAX_TOKENS" => "max_tokens",
@@ -2615,7 +2712,7 @@ fn read_openai_usage(u: &Value, out: &mut Usage) {
     }
 }
 
-fn parse_openai(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
+fn parse_openai(mut r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
     let (mut text, mut reasoning) = (String::new(), String::new());
     #[derive(Default)]
     struct Call { id: String, name: String, args: String }
@@ -2623,20 +2720,16 @@ fn parse_openai(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
     let mut next_ready = 0;
     let (mut usage, mut finish, mut id, mut model, mut thinking, mut done) =
         (Usage::default(), String::new(), String::new(), String::new(), false, false);
-    for line in r.lines() {
-        if cancel.load(Relaxed) {
-            return Err(INTERRUPTED.into());
-        }
-        let line = line.map_err(|e| format!("stream: {e}"))?;
-        // Keep reading to EOF after [DONE] so the connection goes back to the pool.
-        let Some(d) = sse_data(&line).filter(|_| !done) else { continue };
+    let mut line = String::new();
+    while next_line(&mut r, &mut line, !finish.is_empty(), cancel, on)? {
+        let Some(d) = sse_data(&line) else { continue };
         if d == "[DONE]" {
             done = true;
-            continue;
+            break;
         }
         let Ok(v) = serde_json::from_str::<Value>(d) else { continue };
         if v.get("error").is_some_and(|e| !e.is_null()) {
-            return Err(format!("stream error: {}", v["error"]["message"].as_str().unwrap_or(d)));
+            return Err(sse_error(&v, d));
         }
         if id.is_empty() {
             if let Some(s) = v["id"].as_str() {
@@ -2693,6 +2786,7 @@ fn parse_openai(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
             let args = &tc["function"]["arguments"];
             if let Some(fragment) = args.as_str() {
                 call.args.push_str(fragment);
+                on(Delta::Args(fragment.len()));
             } else if args.is_object() {
                 call.args = args.to_string();
             }
@@ -2708,7 +2802,14 @@ fn parse_openai(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta))
             next_ready += 1;
         }
         if let Some(f) = ch["finish_reason"].as_str() {
+            // OpenRouter's word for a provider that failed on it.
+            if f == "error" {
+                return Err("stream error: upstream stream failed".into());
+            }
             finish = f.into();
+            if !f.is_empty() {
+                on(Delta::Ending);
+            }
         }
     }
     if !done && finish.is_empty() {
@@ -2769,22 +2870,6 @@ fn extract_reasoning_summary(item: &Value) -> String {
                 .join("\n\n")
         })
         .unwrap_or_default()
-}
-
-fn responses_sse_error(v: &Value, raw: &str) -> String {
-    let err = if v["response"]["error"].is_object() {
-        &v["response"]["error"]
-    } else if v["error"].is_object() {
-        &v["error"]
-    } else {
-        v
-    };
-    let msg = err["message"].as_str().unwrap_or(raw);
-    let code = err["code"].as_str().or(err["type"].as_str()).filter(|c| !c.is_empty() && *c != "error");
-    match code {
-        Some(c) => format!("stream error: {msg} [{c}]"),
-        None => format!("stream error: {msg}"),
-    }
 }
 
 enum RespItem {
@@ -2923,7 +3008,7 @@ fn finalize_resp_item(
     }
 }
 
-fn parse_responses(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
+fn parse_responses(mut r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delta)) -> Res<Reply> {
     let mut items: Vec<RespItem> = vec![];
     let mut usage = Usage::default();
     let (mut id, mut model) = (String::new(), String::new());
@@ -2931,11 +3016,8 @@ fn parse_responses(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
     let mut incomplete_reason: Option<String> = None;
     let mut last_event = String::new();
 
-    for line in r.lines() {
-        if cancel.load(Relaxed) {
-            return Err(INTERRUPTED.into());
-        }
-        let line = line.map_err(|e| format!("stream: {e}"))?;
+    let mut line = String::new();
+    while next_line(&mut r, &mut line, false, cancel, on)? {
         if line.trim().is_empty() {
             last_event.clear();
             continue;
@@ -2945,10 +3027,9 @@ fn parse_responses(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
             last_event.push_str(ev);
             continue;
         }
-        // Keep draining until EOF after completion so keep-alive connections return to the pool.
-        let Some(d) = sse_data(&line).filter(|_| !finished) else { continue };
+        let Some(d) = sse_data(&line) else { continue };
         if d == "[DONE]" {
-            continue;
+            break;
         }
         let Ok(v) = serde_json::from_str::<Value>(d) else { continue };
         let ev_type = v["type"].as_str().unwrap_or(last_event.as_str()).to_string();
@@ -3095,6 +3176,7 @@ fn parse_responses(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
                 let idx = v["output_index"].as_u64().map_or(items.len().saturating_sub(1), |n| n as usize);
                 if let Some(RespItem::FunctionCall { args, .. }) = items.get_mut(idx) {
                     args.push_str(delta);
+                    on(Delta::Args(delta.len()));
                 }
             }
             "response.function_call_arguments.done" => {
@@ -3162,12 +3244,14 @@ fn parse_responses(r: impl BufRead, cancel: &AtomicBool, on: &mut dyn FnMut(Delt
                     incomplete_reason = Some(reason.into());
                 }
                 finished = true;
+                break;
             }
-            "response.failed" | "error" => return Err(responses_sse_error(&v, d)),
+            "ping" | "keepalive" => on(Delta::Beat),
+            "response.failed" | "error" => return Err(sse_error(&v, d)),
             "response.cancelled" => return Err("stream error: response cancelled".into()),
             _ => {
                 if v.get("error").is_some_and(|e| !e.is_null()) {
-                    return Err(responses_sse_error(&v, d));
+                    return Err(sse_error(&v, d));
                 }
             }
         }
@@ -3531,6 +3615,102 @@ data: [DONE]
         let partial_oa = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n";
         let err2 = parse_openai(partial_oa.as_bytes(), &c, &mut |_| {}).err().unwrap();
         assert!(err2.contains("truncated SSE"), "{err2}");
+    }
+
+    /// What the network does after the last byte of `sse` arrived.
+    struct After(Option<std::io::ErrorKind>);
+    impl std::io::Read for After {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(self.0.expect("read past the end marker").into())
+        }
+    }
+    fn wire(sse: &'static str, then: Option<std::io::ErrorKind>) -> impl BufRead {
+        BufReader::new(std::io::Read::chain(sse.as_bytes(), After(then)))
+    }
+
+    const OPENAI_HI: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+    const ANTHROPIC_HI: &str = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n";
+
+    #[test]
+    fn a_reply_is_over_at_its_end_marker() {
+        // Some servers keep the body open for a while after it: reading on would hang there.
+        let c = AtomicBool::new(false);
+        let openai: &'static str = format!("{OPENAI_HI}data: [DONE]\n\n").leak();
+        let anthropic: &'static str = format!("{ANTHROPIC_HI}data: {{\"type\":\"message_stop\"}}\n\n").leak();
+        let responses = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+        assert_eq!(parse_openai(wire(openai, None), &c, &mut |_| {}).unwrap().stop, "end_turn");
+        assert_eq!(parse_anthropic(wire(anthropic, None), &c, &mut |_| {}).unwrap().stop, "end_turn");
+        assert_eq!(parse_responses(wire(responses, None), &c, &mut |_| {}).unwrap().id, "r");
+    }
+
+    #[test]
+    fn a_break_after_the_finish_reason_loses_nothing() {
+        let c = AtomicBool::new(false);
+        let reset = Some(std::io::ErrorKind::ConnectionReset);
+        let google = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        for r in [
+            parse_openai(wire(OPENAI_HI, reset), &c, &mut |_| {}),
+            parse_anthropic(wire(ANTHROPIC_HI, reset), &c, &mut |_| {}),
+            parse_google(wire(google, reset), &c, &mut |_| {}),
+        ] {
+            let r = r.unwrap();
+            assert_eq!((r.content[0]["text"].as_str(), r.stop.as_str()), (Some("hi"), "end_turn"));
+        }
+        // Before it, the reply is incomplete.
+        let half = "data: {\"choices\":[{\"delta\":{\"content\":\"ha\"}}]}\n\n";
+        assert!(parse_openai(wire(half, reset), &c, &mut |_| {}).err().unwrap().starts_with("stream: "));
+    }
+
+    #[test]
+    fn error_events_name_the_error_and_only_passing_ones_are_retried() {
+        let c = AtomicBool::new(false);
+        let err = |e: Value| parse_openai(format!("data: {}\n\n", json!({"error": e})).as_bytes(), &c, &mut |_| {}).err().unwrap();
+        let e = err(json!({"message": "Boom", "type": "api_error", "code": 500}));
+        assert_eq!(e, "stream error: Boom [500 api_error]");
+        assert!(transient_stream_err(&e));
+        assert!(transient_stream_err(&err(json!({"message": "Provider returned error", "code": 502}))));
+        assert!(transient_stream_err(&err(json!({"message": "Service temporarily unavailable"}))));
+        for e in [json!({"message": "No credit", "code": 402}), json!({"message": "Bad key", "type": "authentication_error"}), json!("bad request")] {
+            let e = err(e);
+            assert!(!transient_stream_err(&e), "{e}");
+        }
+    }
+
+    /// Answers one request with `body` and says nothing more. Returns the base URL and, once the
+    /// client has left, how long it stayed after that.
+    fn silent_after(body: &'static str) -> (String, std::thread::JoinHandle<Duration>) {
+        use std::io::{Read as _, Write as _};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n{body}");
+            let t = Instant::now();
+            while s.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {}
+            t.elapsed()
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn a_silent_server_holds_up_neither_a_finished_reply_nor_an_interrupt() {
+        let mut msgs = vec![json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})];
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (url, server) = silent_after(OPENAI_HI);
+        let r = Api::new(test_cfg(Auth::OpenAI, &url, "m")).send("sys", &json!([]), &mut msgs, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(r.content[0]["text"], "hi");
+        assert!(server.join().unwrap() < Duration::from_secs(8));
+
+        let (url, server) = silent_after("data: {\"choices\":[{\"delta\":{\"content\":\"ha\"}}]}\n\n");
+        let stop = cancel.clone();
+        let r = Api::new(test_cfg(Auth::OpenAI, &url, "m")).send("sys", &json!([]), &mut msgs, &cancel, &mut |d| {
+            if let Delta::Text(_) = d {
+                stop.store(true, Relaxed);
+            }
+        });
+        assert_eq!(r.err().unwrap(), INTERRUPTED);
+        assert!(server.join().unwrap() < Duration::from_secs(2), "the connection closes with the interrupt");
     }
 
     #[test]
@@ -4117,7 +4297,7 @@ data: {"type":"message_stop"}
             Delta::Text(t) => text.push_str(&t),
             Delta::Tool(n) => tools_seen.push(n),
             Delta::ToolReady(b) => ready_blocks.push(b),
-            Delta::Retry(_) => {}
+            _ => {}
         })
         .unwrap();
 

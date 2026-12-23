@@ -240,14 +240,19 @@ impl Ctx {
         self.memo.lock().unwrap().clear();
     }
 
-    /// Forget cached read state except for files still present in the verbatim tail.
+    /// Forget cached read state except for files still present in the verbatim tail. Those can be
+    /// edited without another read, but which of their lines are still there isn't known, so a read
+    /// shows them again.
     #[allow(dead_code)]
     pub fn forget_except(&self, keep_paths: &HashSet<PathBuf>) {
         let keep: HashSet<PathBuf> = keep_paths
             .iter()
             .map(|p| normalize_path(&self.cwd, &p.to_string_lossy()))
             .collect();
-        self.seen.lock().unwrap().retain(|k, _| keep_paths.contains(k) || keep.contains(k));
+        self.seen.lock().unwrap().retain(|k, st| {
+            st.read_ranges.clear();
+            keep_paths.contains(k) || keep.contains(k)
+        });
         self.memo.lock().unwrap().clear();
     }
 
@@ -1360,12 +1365,16 @@ pub fn unified_diff(old: &str, new: &str, context: usize) -> String {
 /// Fast gitignore-aware workspace file list (for TUI `@file` autocomplete), sorted cleanly.
 #[allow(dead_code)]
 pub fn list_workspace_files(cwd: &Path, max: usize) -> Vec<String> {
+    // A home directory, C:\ or a network drive can take minutes to list: keep what came in time.
+    list_files_within(cwd, max, Duration::from_secs(5))
+}
+
+pub fn list_files_within(cwd: &Path, max: usize, time: Duration) -> Vec<String> {
     if max == 0 {
         return Vec::new();
     }
-    let read_cap = max.saturating_mul(4).max(10_000);
-    // A home directory, C:\ or a network drive can take minutes to list: keep what came in time.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let read_cap = max.saturating_mul(4).clamp(10_000, 100_000).max(max);
+    let deadline = Instant::now() + time;
     let never = AtomicBool::new(false);
     let mut files = match Command::new("rg").args(["--files"]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
         Ok(mut child) => {
@@ -3038,6 +3047,16 @@ fn excerpt(p: &std::path::Path, from: u64) -> (String, bool) {
     (s, partial)
 }
 
+/// Start a program nobody waits for: a notification, the browser. False if it isn't installed.
+/// A thread takes its exit status, or each one would stay behind as a zombie.
+pub fn start_aside(cmd: &mut Command) -> bool {
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    thread::spawn(move || child.wait());
+    true
+}
+
 fn kill_group(child: &mut std::process::Child) {
     kill_tree(child.id());
     let _ = child.kill();
@@ -3388,6 +3407,9 @@ fn read_symbol(p: &Path, sym: &str, ctx: &Ctx, byte_budget: Option<usize>) -> Re
     if meta.is_dir() {
         return Err(format!("{}: is a directory (cannot read symbol `{sym}`)", p.display()));
     }
+    if !meta.is_file() {
+        return Err(format!("{}: a pipe, socket or device, not a file", p.display()));
+    }
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let size = meta.len();
     const MAX_SYMBOL_FILE_BYTES: u64 = 16 << 20;
@@ -3506,6 +3528,10 @@ fn read_single(raw_p: &str, i: &Value, ctx: &Ctx, byte_budget: Option<usize>, ba
             out += &format!("\n[showing 500 of {total} entries; use glob to find files]");
         }
         return Ok(if out.is_empty() { "(empty directory)".into() } else { out });
+    }
+    // Opening a pipe waits for a writer, and a device may never end.
+    if !meta.is_file() {
+        return Err(format!("{}: a pipe, socket or device, not a file; read it with bash and `timeout`", p.display()));
     }
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let size = meta.len();
@@ -6408,6 +6434,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn reading_a_pipe_is_refused_instead_of_waiting_for_a_writer() {
+        let c = ctx();
+        go("bash", json!({"command": "mkfifo pipe"}), &c);
+        for i in [json!({"path": "pipe"}), json!({"path": "pipe", "symbol": "main"}), json!({"paths": ["pipe"]})] {
+            let (_, out) = go("read", i, &c);
+            assert!(out.contains("a pipe, socket or device"), "{out}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn programs_started_aside_leave_no_zombie() {
+        let c = ctx();
+        assert!(start_aside(Command::new("sh").args(["-c", "echo $$ > aside.pid"]).current_dir(&c.cwd)));
+        let pid = c.cwd.join("aside.pid");
+        // A process nobody waits for keeps its /proc entry after it exits.
+        let gone = || fs::read_to_string(&pid).is_ok_and(|p| !p.trim().is_empty() && !Path::new("/proc").join(p.trim()).exists());
+        let t = Instant::now();
+        while !gone() && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone());
+        assert!(!start_aside(&mut Command::new("atom-no-such-program")));
+    }
+
+    #[test]
     fn read_summary_shows_line_ranges() {
         assert_eq!(summary("read", &json!({"path": "a.rs"})), "a.rs");
         assert_eq!(summary("read", &json!({"path": "a.rs", "offset": 40, "limit": 20})), "a.rs:40-59");
@@ -7239,11 +7292,13 @@ print(sorted(v.strip() for v in r.values()))
         assert!(go("read", json!({"path": "k1.txt"}), &c).0);
         assert!(go("read", json!({"path": "k2.txt"}), &c).0);
 
-        // forget_except retains k1.txt read cache and forgets k2.txt.
+        // forget_except shows k1.txt again but keeps it editable, and forgets k2.txt.
         let mut keep = HashSet::new();
         keep.insert(PathBuf::from("k1.txt"));
         c.forget_except(&keep);
-        assert!(go("read", json!({"path": "k1.txt"}), &c).1.starts_with("(unchanged"));
+        assert!(go("write", json!({"path": "k1.txt", "content": "one\n"}), &c).0);
+        assert!(!go("write", json!({"path": "k2.txt", "content": "two\n"}), &c).0);
+        assert_eq!(go("read", json!({"path": "k1.txt"}), &c).1, "1\tone\n");
         assert_eq!(go("read", json!({"path": "k2.txt"}), &c).1, "1\ttwo\n");
 
         // fork_subagent isolates todo and optionally inherits seen.

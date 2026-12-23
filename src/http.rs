@@ -1,12 +1,21 @@
 //! Shared request policy. Keep error bodies for provider retries and diagnostics.
-use std::time::Duration;
-use ureq::{Body, ResponseExt, http};
+use std::cell::RefCell;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, RustlsConnector, Transport};
+use ureq::{Body, ResponseExt, Timeout, http};
 
 #[derive(Clone)]
 pub struct Client(ureq::Agent);
 impl Client {
     pub fn new(config: ureq::config::Config) -> Self {
-        Self(ureq::Agent::new_with_config(config))
+        // ureq's own chain (proxy, TCP, TLS) with our TCP in the middle.
+        let connector = ().chain(ConnectProxyConnector::default()).chain(Tcp).chain(RustlsConnector::default());
+        Self(ureq::Agent::with_parts(config, connector, DefaultResolver::default()))
     }
     pub fn request(&self, method: &str, url: &str) -> Request {
         let url = url.split('#').next().unwrap_or(url);
@@ -85,6 +94,179 @@ impl Request {
         }
     }
 }
+
+/// A request's hold on the connection it runs on, for the thread that waits for the answer:
+/// it sees how long the server has been silent, and can close the connection under a blocked read.
+pub struct Link {
+    born: Instant,
+    /// When data last arrived, in ms after `born`.
+    heard: AtomicU64,
+    pub gone: AtomicBool,
+    stream: Mutex<Weak<TcpStream>>,
+}
+
+thread_local!(static LINK: RefCell<Option<Arc<Link>>> = const { RefCell::new(None) });
+
+impl Link {
+    /// Requests the calling thread makes from now on belong to this link.
+    pub fn hold(self: &Arc<Self>) {
+        LINK.set(Some(self.clone()));
+    }
+    /// How long the server has sent nothing.
+    pub fn quiet(&self) -> Duration {
+        self.born.elapsed().saturating_sub(Duration::from_millis(self.heard.load(Relaxed)))
+    }
+    /// We pause for `d` before asking again; that silence isn't the server's.
+    pub fn rest(&self, d: Duration) {
+        self.heard.store((self.born.elapsed() + d).as_millis() as u64, Relaxed);
+    }
+    /// Close the connection: a blocked read ends as if the server had closed it.
+    pub fn close(&self) {
+        if let Some(s) = self.stream.lock().unwrap().upgrade() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+    /// Nobody waits for the answer any more. Closing also tells the server to stop.
+    pub fn cut(&self) {
+        self.gone.store(true, Relaxed);
+        self.close();
+    }
+    /// The answer was read to its end, so the connection is free for other requests.
+    pub fn release(&self) {
+        *self.stream.lock().unwrap() = Weak::new();
+    }
+    fn attach(&self, s: &Arc<TcpStream>) -> io::Result<()> {
+        *self.stream.lock().unwrap() = Arc::downgrade(s);
+        if self.gone.load(Relaxed) { Err(io::Error::new(io::ErrorKind::ConnectionAborted, "request abandoned")) } else { Ok(()) }
+    }
+}
+impl Default for Link {
+    fn default() -> Self {
+        Self { born: Instant::now(), heard: AtomicU64::new(0), gone: AtomicBool::new(false), stream: Mutex::default() }
+    }
+}
+
+#[derive(Debug)]
+struct Tcp;
+impl<In: Transport> Connector<In> for Tcp {
+    type Out = Either<In, Socket>;
+    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        if chained.is_some() {
+            return Ok(chained.map(Either::A)); // the proxy connector already opened one
+        }
+        let (start, n) = (Instant::now(), details.addrs.len());
+        let mut failed = ureq::Error::ConnectionFailed;
+        for (i, addr) in details.addrs.iter().enumerate() {
+            // A host with several addresses: each gets half of the time left, the last one all of it.
+            let left = details.timeout.not_zero().map(|t| t.saturating_sub(start.elapsed()) / if i + 1 < n { 2 } else { 1 });
+            let r = match left {
+                Some(d) if d.is_zero() => return Err(ureq::Error::Timeout(details.timeout.reason)),
+                Some(d) => TcpStream::connect_timeout(addr, d),
+                None => TcpStream::connect(addr),
+            };
+            match r {
+                Ok(stream) => {
+                    stream.set_nodelay(details.config.no_delay())?;
+                    // This machine can't vanish, and a busy local server may leave a request unread for longer.
+                    if !addr.ip().is_loopback() {
+                        probe_when_silent(&stream);
+                    }
+                    let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+                    return Ok(Some(Either::B(Socket { stream: Arc::new(stream), buffers, limits: (None, None) })));
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => failed = ureq::Error::Timeout(details.timeout.reason),
+                Err(e) => failed = e.into(),
+            }
+        }
+        Err(failed)
+    }
+}
+
+/// Have the kernel give up on a peer that is gone. After sleep or a Wi-Fi or VPN change nothing
+/// arrives, not even a reset, so a request on such a connection looks like a model that thinks
+/// forever. A live server's kernel answers the probes however long the model takes.
+fn probe_when_silent(stream: &TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::os::fd::AsRawFd;
+        let set = |level, name, value: libc::c_int| {
+            // SAFETY: a plain integer option on a socket we own; a refusal only means no probes.
+            unsafe { libc::setsockopt(stream.as_raw_fd(), level, name, (&raw const value).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+        };
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+        // Probe after 15 s of silence, then every 5 s: dead after 30 s, for unanswered data too.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let opts = [(libc::TCP_KEEPIDLE, 15), (libc::TCP_KEEPINTVL, 5), (libc::TCP_KEEPCNT, 3), (libc::TCP_USER_TIMEOUT, 30_000)];
+        #[cfg(target_os = "macos")]
+        let opts = [(libc::TCP_KEEPALIVE, 15), (libc::TCP_KEEPINTVL, 5), (libc::TCP_KEEPCNT, 3), (0x80 /* TCP_RXT_CONNDROPTIME */, 30)];
+        for (name, value) in opts {
+            set(libc::IPPROTO_TCP, name, value);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let _ = stream;
+}
+
+#[derive(Debug)]
+struct Socket {
+    stream: Arc<TcpStream>,
+    buffers: LazyBuffers,
+    /// The read and write timeouts in place, to set them only when they change.
+    limits: (Option<Duration>, Option<Duration>),
+}
+impl Socket {
+    fn limit(t: NextTimeout) -> Result<Option<Duration>, ureq::Error> {
+        if t.after.is_zero() { Err(ureq::Error::Timeout(t.reason)) } else { Ok(t.not_zero().map(|d| *d)) }
+    }
+    /// A socket timeout in ureq's terms. On Unix `TimedOut` is another thing: the peer is gone.
+    fn error(e: io::Error, reason: Timeout) -> ureq::Error {
+        let expired = e.kind() == io::ErrorKind::WouldBlock || (cfg!(windows) && e.kind() == io::ErrorKind::TimedOut);
+        if expired { ureq::Error::Timeout(reason) } else { e.into() }
+    }
+}
+impl Transport for Socket {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let timeout = timeout.for_write();
+        let limit = Self::limit(timeout)?;
+        if limit != self.limits.1 {
+            self.stream.set_write_timeout(limit)?;
+            self.limits.1 = limit;
+        }
+        LINK.with_borrow(|l| l.as_ref().map_or(Ok(()), |l| l.attach(&self.stream)))?;
+        (&*self.stream).write_all(&self.buffers.output()[..amount]).map_err(|e| Self::error(e, timeout.reason))
+    }
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let timeout = timeout.for_read();
+        let limit = Self::limit(timeout)?;
+        if limit != self.limits.0 {
+            self.stream.set_read_timeout(limit)?;
+            self.limits.0 = limit;
+        }
+        let n = loop {
+            match (&*self.stream).read(self.buffers.input_append_buf()) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                r => break r.map_err(|e| Self::error(e, timeout.reason))?,
+            }
+        };
+        self.buffers.input_appended(n);
+        LINK.with_borrow(|l| {
+            if let Some(l) = l {
+                l.heard.store(l.born.elapsed().as_millis() as u64, Relaxed);
+            }
+        });
+        Ok(n > 0)
+    }
+    /// Idle means no bytes waiting: data, an end or an error all rule out using it again.
+    fn is_open(&mut self) -> bool {
+        self.stream.set_nonblocking(true).is_ok()
+            && matches!((&*self.stream).read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            && self.stream.set_nonblocking(false).is_ok()
+    }
+}
+
 /// TLS roots: on Windows and macOS the OS store, so roots a company adds for TLS
 /// inspection work. Elsewhere the bundled Mozilla roots: a static musl binary may run
 /// where there's no system store at all (SSL_CERT_FILE isn't read either way).
@@ -184,6 +366,50 @@ mod tests {
     fn tls_with_the_platform_roots() {
         let r = crate::api::shared_http().get("https://www.google.com/generate_204").call().unwrap();
         assert_eq!(r.status(), 204);
+    }
+
+    #[test]
+    fn cutting_a_link_ends_a_blocked_read() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 1024]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhalf");
+            // Silent from here on, until the client leaves.
+            s.read(&mut [0; 1]).unwrap_or(0)
+        });
+        let link = std::sync::Arc::new(super::Link::default());
+        let (hold, t) = (link.clone(), std::time::Instant::now());
+        let client = std::thread::spawn(move || {
+            hold.hold();
+            let mut r = crate::api::shared_http().get(&url).call().unwrap().into_reader();
+            std::io::copy(&mut r, &mut std::io::sink()).is_err()
+        });
+        while link.quiet() < std::time::Duration::from_millis(200) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        link.cut();
+        assert!(client.join().unwrap(), "half an answer is an error");
+        assert_eq!(server.join().unwrap(), 0, "the server sees the connection close");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn silent_connections_are_probed() {
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        super::probe_when_silent(&s);
+        let get = |level, name| {
+            let (mut v, mut len) = (0 as libc::c_int, size_of::<libc::c_int>() as libc::socklen_t);
+            assert_eq!(unsafe { libc::getsockopt(s.as_raw_fd(), level, name, (&raw mut v).cast(), &mut len) }, 0);
+            v
+        };
+        assert_eq!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+        assert_eq!((get(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), get(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT)), (15, 30_000));
     }
 
     #[test]

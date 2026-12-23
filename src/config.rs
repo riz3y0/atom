@@ -1448,13 +1448,7 @@ fn open_browser(url: &str) -> bool {
     } else {
         ("xdg-open", vec![url])
     };
-    Command::new(prog)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    crate::tools::start_aside(Command::new(prog).args(&args))
 }
 
 /// Pull `code` (or `error`) out of an OAuth redirect URL, or accept a bare code.
