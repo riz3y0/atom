@@ -7,22 +7,20 @@ mod preview;
 mod enhance;
 mod glow;
 mod lottery;
+mod pointer;
+mod screen;
 use glow::{Ink, dim, glow, hot, mini_atom};
 use panel::Panel;
+use pointer::{END, Hit, MODELS, Pointer, SESSION, Spin, aside, hints, picked, touch};
+pub(crate) use screen::{enter, leave};
 use crate::agent::VerifiedLedger;
 use crate::Res;
 use crate::agent::{Agent, AskReq, CallState, Cmd, Ev, Past, Stats};
 use crate::config::{self, Auth, Config, data_dir};
 use crate::providers::{self, Provider};
 use crate::tools::{self, CheckpointSummary};
-use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
-};
-use crossterm::terminal::{
-    self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use crossterm::{cursor, queue};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -76,7 +74,6 @@ fn still() -> bool {
 fn spin(ms: u128) -> &'static str {
     if still() { "⋯" } else { SPIN[(ms / 80) as usize % SPIN.len()] }
 }
-const ORBIT_EMBLEM: [&str; 4] = ["✦", "◈", "✧", "◇"];
 /// Re-send the cache shortly before its 5-minute TTL runs out.
 const PING_EVERY: Duration = Duration::from_secs(240);
 const MAX_INPUT_ROWS: usize = 8;
@@ -84,9 +81,19 @@ const CTRL_C_WINDOW: Duration = Duration::from_millis(2500);
 const ASK_ENTER_GUARD: Duration = Duration::from_millis(300);
 const TOAST_DURATION: Duration = Duration::from_millis(2200);
 const ESC_REWIND_WINDOW: Duration = Duration::from_millis(900);
-const TOOL_FLASH_DURATION: Duration = Duration::from_millis(350);
-/// The welcome atom spins this long, slowing to rest over the last seconds.
-const WELCOME_SECS: u64 = 8;
+/// How long a finished call cools from its glow to its resting colours.
+const TOOL_COOL: Duration = Duration::from_millis(600);
+/// The welcome screen forms at the full frame rate for this long.
+const WELCOME_SECS: u64 = 4;
+/// The welcome atom comes to rest once nobody has touched anything for this long.
+const WELCOME_IDLE: Duration = Duration::from_secs(30);
+/// The new size shows this long after the window changed.
+const RESIZE_NOTE: Duration = Duration::from_millis(900);
+/// The least time between two frames. The Windows console parses output far slower than Unix
+/// terminals: 60 full frames a second while text streams starved key handling.
+const FRAME: Duration = Duration::from_millis(if cfg!(windows) { 33 } else { 16 });
+/// The pace of spinners.
+const CALM: Duration = Duration::from_millis(if cfg!(windows) { 60 } else { 33 });
 const MENU_SLIDE_DURATION: Duration = Duration::from_millis(110);
 /// How long the row a menu selection left takes to fade.
 const MENU_TRAIL: Duration = Duration::from_millis(160);
@@ -186,7 +193,8 @@ fn gradient_rule(w: usize) -> String {
 /// Real-time 3D-projected Rutherford/Bohr Atom rendered onto a high-resolution Unicode Braille grid
 /// lit by the model's glow: 3 tilted precessing orbits, 3 electrons with fading comet trails,
 /// a pulsing nucleus that sends out photons, and smooth `boot_p` (0.0 -> 1.0) orbital ignition.
-fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<String> {
+/// `lean` turns it sideways and down, from -1 to 1.
+fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64, lean: (f64, f64)) -> Vec<String> {
     if cols == 0 || rows == 0 {
         return vec![];
     }
@@ -256,6 +264,7 @@ fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<
     let speeds = [1.55_f64, 1.95_f64, 1.30_f64];
     let offsets = [0.35_f64, 2.45_f64, 4.65_f64];
     let precess = 0.08 * (t_secs * 0.42).sin();
+    let ((yaw_s, yaw_c), (pitch_s, pitch_c)) = ((lean.0 * 0.35).sin_cos(), (lean.1 * 0.30).sin_cos());
 
     // Helper: project orbital parameter `theta` on orbit `k` to sub-pixel coords + 3D depth `z`.
     let project = |k: usize, theta: f64, scale: f64| -> (f64, f64, f64) {
@@ -268,7 +277,10 @@ fn render_ascii_atom(cols: usize, rows: usize, t_secs: f64, boot_p: f64) -> Vec<
         let (sr, cr) = roll.sin_cos();
         let px = x0 * cr - y1 * sr;
         let py = x0 * sr + y1 * cr;
-        (cx_p + px * rx, cy_p + py * ry, z1)
+        // A turned point stays on its sphere, so it can't leave the canvas.
+        let (px, z) = (px * yaw_c + z1 * yaw_s, z1 * yaw_c - px * yaw_s);
+        let (py, z) = (py * pitch_c + z * pitch_s, z * pitch_c - py * pitch_s);
+        (cx_p + px * rx, cy_p + py * ry, z)
     };
 
     // 1. Draw the 3 tilted 3D elliptical orbital rings with smooth boot sweep & depth shading.
@@ -469,7 +481,7 @@ struct Entry {
 }
 
 /// (name, description, takes an argument), in the order the menu shows them.
-const COMMANDS: [(&str, &str, bool); 47] = [
+const COMMANDS: [(&str, &str, bool); 49] = [
     ("model", "show or set the model", true),
     ("resume", "switch to a saved session of this directory", true),
     ("undo", "revert files and conversation to a checkpoint", true),
@@ -502,11 +514,13 @@ const COMMANDS: [(&str, &str, bool); 47] = [
     ("preview", "file, web URL or last shell output", true),
     ("map", "show ranked PageRank repo-map & symbols", false),
     ("lsp", "show active LSP servers and diagnostics", false),
+    ("selftest", "simulate a fake model calling tools at 1–100,000 TPS", false),
     ("memory", "show learned project memories for this repo", false),
     ("remember", "save a project decision · KEY NOTE", true),
     ("forget", "delete a project decision · KEY", true),
     ("jobs", "list background shell jobs", false),
     ("agents", "the agent team: who is doing what", false),
+    ("swarm", "hand TEXT to a swarm of 100+ agents under one leader · on, off, stop", true),
     ("palette", "search actions and sessions · Ctrl+P", false),
     ("fast", "toggle fast output mode (supported models, premium price)", false),
     ("route", "opt in · MODEL MODEL … from fast to strong, or off", true),
@@ -533,7 +547,7 @@ fn command_group(name: &str) -> &'static str {
     ""
 }
 
-const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · ctrl+g enhances your prompt · drag over text to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
+const KEYS: &str = "Ctrl+P commands · F3 timeline · F4 workspace · F2 session details · ctrl+r search prompt history · !cmd runs a shell command · @file fuzzy-completes workspace paths · ctrl+e expands/collapses tool outputs (when input is empty; or alt+e anytime) · ctrl+o expands reasoning · ctrl+b backgrounds a running command · enter while busy queues · ctrl+enter or alt+s steers/sends queued messages now · ctrl+x pops last queued message to edit · ctrl+v pastes a clipboard image · ctrl+g enhances your prompt · click whatever lights up under the mouse · drag over text or double-click a word to copy it · /copy code|output|all · shift+enter, alt+enter or ctrl+j newline · alt+b/f or ctrl+←/→ word move · ctrl+u/k/w, alt+d kill · ctrl+y yank · esc interrupt · shift+tab auto-accept · pgup/pgdn or wheel scroll · ctrl+l redraw · double ctrl+c quit";
 
 enum Msg {
     Preview(Instant, Res<Vec<String>>, Option<mpsc::Sender<Res<()>>>),
@@ -545,6 +559,7 @@ enum Msg {
     FilesLoaded(Vec<String>),
     SessionsLoaded(Vec<crate::agent::SessionInfo>),
     DiscoveryDone,
+    SelftestLine(String, bool),
     /// The terminal stopped delivering input for good.
     InputLost,
 }
@@ -587,10 +602,6 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
     spawn_agent(agent, crx, tx.clone());
 
     enter()?;
-    std::panic::set_hook(Box::new(|p| {
-        leave();
-        eprintln!("{p}");
-    }));
     let paused = Arc::new(AtomicBool::new(false));
     let pause_ack = Arc::new(AtomicBool::new(false));
     spawn_input(tx.clone(), paused.clone(), pause_ack.clone());
@@ -613,14 +624,25 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
     // Off the agent thread: a prompt sent right away never waits on it.
     // The request also opens the shared connection pool.
     ui.discover(false);
+    if ui.live.as_ref().is_some_and(|c| c.auth == Auth::Google) {
+        ui.warm_conn(); // its model list comes from a CLI, not over the connection
+    }
     ui.ensure_sessions();
-    let mut redraw = true;
+    // When a change last reached the screen; the frames an animation asks for don't count.
+    let (mut shown, mut fresh) = (Instant::now(), false);
+    let mut due = Some(shown);
     loop {
-        if redraw {
+        if due.is_some_and(|t| t <= Instant::now()) {
+            let drawn = Instant::now();
+            if std::mem::take(&mut fresh) {
+                shown = drawn;
+            }
             ui.draw();
+            // A frame that took long to build still leaves time for input before the next one.
+            due = ui.wake().map(|d| (drawn + d).max(Instant::now() + Duration::from_millis(4)));
         }
-        let m = match ui.wake() {
-            Some(d) => match rx.recv_timeout(d) {
+        let first = match due {
+            Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
                 Ok(m) => Some(m),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => break,
@@ -630,57 +652,57 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
                 Err(_) => break,
             },
         };
-        // A whole frame is built per wake-up; events that change nothing on
-        // screen (key releases, focus, mouse motion: constant on Windows) skip it.
-        redraw = m.is_none();
-        if let Some(m) = m {
-            redraw |= !inert(&m);
-            ui.handle(m);
-        }
-        while let Ok(m) = rx.try_recv() {
-            redraw |= !inert(&m);
-            ui.handle(m);
+        // What arrives together shares a frame; a flood can't hold it back for long.
+        let mut pace = Pace::Still;
+        let until = Instant::now() + Duration::from_millis(8);
+        let mut next = first;
+        while let Some(m) = next {
+            pace = pace.max(ui.handle(m));
+            next = if Instant::now() < until { rx.try_recv().ok() } else { None };
         }
         if ui.quit {
             break;
         }
-        ui.tick();
+        if ui.tick() {
+            pace = pace.max(Pace::Soon);
+        }
+        let wanted = match pace {
+            Pace::Still => None,
+            // The first word after a pause goes straight out: only changes wait for each other.
+            Pace::Soon => Some(shown + FRAME),
+            Pace::Now => Some(Instant::now()),
+        };
+        fresh |= wanted.is_some();
+        due = due.into_iter().chain(wanted).min();
     }
     leave();
-    tools::kill_jobs();
+    // Whoever could start more comes first.
+    let commands = tools::last_commands();
+    ui.cancel.store(true, Relaxed);
+    crate::team::shutdown();
+    crate::agent::cancel_bg_subagents();
+    let jobs = (ui.jobs)().len();
+    if jobs > 0 && !ui.keep_jobs {
+        println!("atom: stopping {jobs} background job{}…", if jobs == 1 { "" } else { "s" });
+    }
+    for line in tools::close(commands, ui.keep_jobs) {
+        println!("atom: {line}");
+    }
     crate::mcp::stop();
     crate::lsp::stop_all();
-    crate::team::shutdown();
     println!("atom: session saved · resume with `atom -c`");
     Ok(())
 }
 
-fn inert(m: &Msg) -> bool {
-    match m {
-        Msg::Term(Event::Key(k)) => k.kind == KeyEventKind::Release,
-        Msg::Term(Event::FocusGained | Event::FocusLost) => true,
-        Msg::Term(Event::Mouse(e)) => matches!(e.kind, MouseEventKind::Moved),
-        _ => false,
-    }
-}
-
-pub(crate) fn enter() -> Res<()> {
-    terminal::enable_raw_mode().map_err(|e| format!("raw mode: {e}"))?;
-    let mut o = std::io::stdout();
-    let _ = queue!(o, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture);
-    // Separately: terminals without the keyboard protocol (and the classic
-    // Windows console) refuse it, which mustn't stop the rest.
-    let _ = queue!(o, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
-    let _ = o.flush();
-    Ok(())
-}
-
-pub(crate) fn leave() {
-    let mut o = std::io::stdout();
-    let _ = queue!(o, PopKeyboardEnhancementFlags);
-    let _ = queue!(o, DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show);
-    let _ = o.flush();
-    let _ = terminal::disable_raw_mode();
+/// When a change belongs on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pace {
+    /// Nothing visible changed (key releases, repeated mouse positions: constant on Windows).
+    Still,
+    /// With the next frame.
+    Soon,
+    /// At once: the answer to a key or a click.
+    Now,
 }
 
 fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
@@ -746,7 +768,7 @@ fn spawn_input(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>, ack: Arc<AtomicBo
                 continue;
             }
             ack.store(false, Relaxed);
-            match event::poll(Duration::from_millis(30)) {
+            match event::poll(Duration::from_millis(100)) {
                 Ok(true) => {
                     if paused.load(Relaxed) {
                         ack.store(true, Relaxed);
@@ -879,6 +901,15 @@ impl Select {
     fn span(&self) -> ((usize, usize), (usize, usize)) {
         if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
     }
+
+    /// The selected columns of transcript line `n`: from the first up to the second.
+    fn columns(&self, n: usize) -> (usize, usize) {
+        let ((s, from), (e, to)) = self.span();
+        if !(s..=e).contains(&n) {
+            return (0, 0);
+        }
+        (if n == s { from } else { 0 }, if n == e { to + 1 } else { usize::MAX })
+    }
 }
 
 /// Where the transcript was drawn: first screen row, first transcript line, rows and width.
@@ -890,19 +921,14 @@ struct ViewMap {
     width: usize,
 }
 
-/// Split plain text at display columns: before `from`, `from..to`, and the rest.
-fn split_cols(s: &str, from: usize, to: usize) -> (String, String, String) {
-    let (mut a, mut b, mut c) = (String::new(), String::new(), String::new());
-    let mut col = 0;
-    for ch in s.chars() {
-        match col {
-            n if n < from => a.push(ch),
-            n if n < to => b.push(ch),
-            _ => c.push(ch),
-        }
-        col += ch.width().unwrap_or(0);
-    }
-    (a, b, c)
+/// The transcript line kept at the top while scrolled away from the end: its entry, its place
+/// among that entry's rows, how many there were, and the scroll position it stands for.
+#[derive(Clone, Copy)]
+struct Anchor {
+    item: usize,
+    line: usize,
+    of: usize,
+    scroll: usize,
 }
 
 /// What a group row shows, recomputed when one of its calls changes.
@@ -914,9 +940,7 @@ struct GroupStats {
     failed: usize,
     /// Denied, skipped or cancelled.
     stopped: usize,
-    /// The first failure, else what the first unfinished call is doing, else the first stop.
-    detail: String,
-    /// Tool names with counts, in call order.
+    /// Tool names with counts, in call order, when there is more than one.
     kinds: String,
     /// Run time of the calls added up: over the group's elapsed time, how much they overlapped.
     busy: Duration,
@@ -946,38 +970,27 @@ fn task_label(it: &Item) -> Option<&str> {
 
 fn group_stats<'a>(calls: impl Iterator<Item = &'a Kind>) -> GroupStats {
     let mut s = GroupStats::default();
-    let (mut failure, mut now, mut stop) = (None, None, None);
     let mut kinds: Vec<(&str, usize)> = vec![];
     for k in calls {
-        let Kind::Tool { name, input, wait, done, dur, .. } = k else { continue };
+        let Kind::Tool { name, wait, done, dur, .. } = k else { continue };
         s.calls += 1;
         s.busy += dur.unwrap_or_default();
         match kinds.iter_mut().find(|(n, _)| n == name) {
             Some((_, c)) => *c += 1,
             None => kinds.push((name, 1)),
         }
-        let label = || format!("{}({})", tool_title(name), tool_arg(name, input));
         match (wait, done) {
-            (Some(st @ (CallState::Denied | CallState::Skipped | CallState::Cancelled)), _) => {
-                s.stopped += 1;
-                stop.get_or_insert_with(|| format!("{} {}", label(), state_text(st)));
-            }
-            (_, Some((true, _))) => s.done += 1,
-            (_, Some((false, out))) => {
+            (Some(CallState::Denied | CallState::Skipped | CallState::Cancelled), _) => s.stopped += 1,
+            (_, Some((ok, _))) => {
                 s.done += 1;
-                s.failed += 1;
-                failure.get_or_insert_with(|| format!("{}: {}", label(), out.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed")));
+                s.failed += usize::from(!ok);
             }
-            (Some(st), None) => {
-                now.get_or_insert_with(|| format!("{} {}", label(), state_text(st)));
-            }
-            (None, None) => {
-                now.get_or_insert_with(|| format!("{} running", label()));
-            }
+            _ => {}
         }
     }
-    s.detail = sanitize_raw(&failure.or(now).or(stop).unwrap_or_default()).replace(['\n', '\r'], " ");
-    s.kinds = sanitize_raw(&kinds.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ")).into_owned();
+    if kinds.len() > 1 {
+        s.kinds = sanitize_raw(&kinds.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ")).into_owned();
+    }
     s
 }
 
@@ -1010,13 +1023,15 @@ struct Item {
     /// Bytes of streamed text revealed so far (smooths bursty streams).
     shown: usize,
     cache: Option<StreamCache>,
-    /// Timestamp when a tool finished, used for the brief 350ms completion pulse.
+    /// When a call finished, while it still cools.
     done_at: Option<Instant>,
+    /// When it appeared, for fading in.
+    born: Option<Instant>,
 }
 
 impl Item {
     fn new(kind: Kind) -> Self {
-        Item { kind, flipped: false, lines: vec![], w: 0, shown: usize::MAX, cache: None, done_at: None }
+        Item { kind, flipped: false, lines: vec![], w: 0, shown: usize::MAX, cache: None, done_at: None, born: Some(Instant::now()) }
     }
 
     /// For text that streams in: revealed progressively.
@@ -1050,6 +1065,16 @@ impl Item {
     fn revealing(&self) -> bool {
         self.shown < self.text_len()
     }
+
+    /// Whether there is anything to fold or unfold.
+    fn folds(&self) -> bool {
+        match &self.kind {
+            Kind::Tool { wait, .. } => wait.is_none(),
+            Kind::Group { .. } => true,
+            Kind::Think { text, .. } => !text.trim().is_empty(),
+            _ => false,
+        }
+    }
 }
 
 struct AskPrompt {
@@ -1071,6 +1096,14 @@ struct ReplyPrompt {
     options: Vec<String>,
     sel: usize,
     tx: mpsc::Sender<Option<String>>,
+    shown_at: Instant,
+}
+
+/// Asks before atom exits what becomes of the background jobs.
+struct ExitPrompt {
+    /// 0 = keep them running, 1 = stop them, 2 = don't exit.
+    sel: usize,
+    shown_at: Instant,
 }
 
 struct Ui {
@@ -1090,9 +1123,14 @@ struct Ui {
     cwd: String,
     git_branch: Option<String>,
     items: Vec<Item>,
-    /// Rows scrolled up from the bottom (0 = follow output).
+    /// Rows scrolled up from the bottom (0 = follow output), the most there can be, and how many
+    /// more the view still has to glide.
     scroll: usize,
-    last_total: usize,
+    scroll_max: usize,
+    glide: f64,
+    anchor: Option<Anchor>,
+    /// A clicked entry, one of its rows and the view row that one stays on while it folds.
+    hold: Option<(usize, usize, usize)>,
     last_h: usize,
     input: Vec<char>,
     cur: usize,
@@ -1118,6 +1156,8 @@ struct Ui {
     goal: Option<(String, usize)>,
     prev: Vec<String>,
     prev_cursor: Option<(u16, u16, bool)>,
+    /// Clear the terminal before the next frame; a resize repaints in place instead.
+    wipe: bool,
     has_convo: bool,
     models: Vec<(String, Option<u64>)>,
     models_loading: bool,
@@ -1129,6 +1169,9 @@ struct Ui {
     /// Streamed text and reasoning this turn, for the live token counter.
     turn_chars: usize,
     last_reveal: Instant,
+    /// When streamed text last grew on screen, and when each character just typed arrived.
+    revealed_at: Option<Instant>,
+    typed: Vec<Instant>,
     /// ctrl+o: show full reasoning of finished thinking blocks.
     expand: bool,
     /// ctrl+e (when input empty) / alt+e: expand tool outputs & diffs.
@@ -1154,7 +1197,15 @@ struct Ui {
     /// transcript sits on screen to map the mouse to it.
     select: Option<Select>,
     view_map: ViewMap,
-    click_rows: Vec<Option<usize>>,
+    /// The entry and the row of it that each row of the view shows.
+    view_rows: Vec<Option<(usize, usize)>>,
+    /// The mouse, whether this window has the keyboard, and when the user last did anything.
+    pointer: Pointer,
+    focused: bool,
+    touched: Instant,
+    resized: Option<Instant>,
+    /// Where the draft is on screen: its first row, the first line shown there and its width.
+    composer: (usize, usize, usize),
     /// The agent's request config, a prompt being enhanced (draft, cancel),
     /// and the last rewrite (original, rewrite) so it can be undone.
     live: Option<Config>,
@@ -1168,8 +1219,9 @@ struct Ui {
     sessions_loading: bool,
     sessions_at: Option<Instant>,
     ctrl_c_at: Option<Instant>,
-    /// Welcome screen 3D atom & orbital ignition entrance timer (reset on /clear).
+    /// Welcome screen 3D atom & orbital ignition entrance timer (reset on /clear), and how it turns.
     boot_at: Instant,
+    spin: Spin,
     /// Auto-dismissing status micro-toast `(message, shown_at, is_warn)`.
     toast: Option<(String, Instant, bool)>,
     /// Pasted blocks and images held behind short placeholders in the input.
@@ -1188,6 +1240,11 @@ struct Ui {
     last_cache: Instant,
     last_conn: Instant,
     pings: u64,
+    /// The background jobs that are running, by id and command.
+    jobs: fn() -> Vec<(usize, String)>,
+    leaving: Option<ExitPrompt>,
+    /// The answer was to leave the jobs running.
+    keep_jobs: bool,
     quit: bool,
 }
 
@@ -1227,7 +1284,10 @@ impl Ui {
             git_branch: None,
             items: vec![],
             scroll: 0,
-            last_total: 0,
+            scroll_max: 0,
+            glide: 0.0,
+            anchor: None,
+            hold: None,
             last_h: 24,
             input: vec![],
             cur: 0,
@@ -1251,6 +1311,7 @@ impl Ui {
             goal: None,
             prev: vec![],
             prev_cursor: None,
+            wipe: true,
             has_convo: false,
             models: vec![],
             models_loading: false,
@@ -1260,6 +1321,8 @@ impl Ui {
             session: String::new(),
             turn_chars: 0,
             last_reveal: Instant::now(),
+            revealed_at: None,
+            typed: vec![],
             expand: false,
             expand_tools: false,
             sessions: vec![],
@@ -1277,7 +1340,12 @@ impl Ui {
             stopping: vec![],
             select: None,
             view_map: ViewMap::default(),
-            click_rows: Vec::new(),
+            view_rows: vec![],
+            pointer: Pointer::default(),
+            focused: true,
+            touched: Instant::now(),
+            resized: None,
+            composer: (0, 0, 1),
             live: None,
             enhancing: None,
             enhanced: None,
@@ -1288,6 +1356,7 @@ impl Ui {
             sessions_at: None,
             ctrl_c_at: None,
             boot_at: Instant::now(),
+            spin: Spin::new(),
             toast: None,
             pastes: HashMap::new(),
             images: HashMap::new(),
@@ -1300,7 +1369,25 @@ impl Ui {
             last_cache: Instant::now(),
             last_conn: Instant::now(),
             pings: 0,
+            jobs: tools::running_jobs,
+            leaving: None,
+            keep_jobs: false,
             quit: false,
+        }
+    }
+
+    /// A prompt has the keyboard.
+    fn asking(&self) -> bool {
+        self.leaving.is_some() || self.ask.is_some() || self.reply.is_some()
+    }
+
+    /// Quits, or first asks about background jobs that are still running.
+    fn exit(&mut self) {
+        if (self.jobs)().is_empty() {
+            self.quit = true;
+        } else {
+            self.ctrl_c_at = None;
+            self.leaving = Some(ExitPrompt { sel: 0, shown_at: Instant::now() });
         }
     }
 
@@ -1309,7 +1396,7 @@ impl Ui {
     }
 
     fn current_menu_kind(&self) -> u8 {
-        if self.ask.is_some() || self.reply.is_some() {
+        if self.asking() {
             return 0;
         }
         if self.input.first() == Some(&'/') {
@@ -1408,8 +1495,10 @@ impl Ui {
         });
     }
 
-    fn warm_conn(&self) {
-        if let Some(cfg) = self.cfg.clone() {
+    /// Connect to the provider in use, and get its login ready, ahead of the next prompt.
+    fn warm_conn(&mut self) {
+        self.last_conn = Instant::now();
+        if let Some(cfg) = self.live.clone().or_else(|| self.cfg.clone()) {
             thread::spawn(move || crate::api::Api::new(cfg).warm());
         }
     }
@@ -1516,6 +1605,28 @@ impl Ui {
         });
     }
 
+    fn simulate(&mut self, rates: [u64; 6], duration: Duration) {
+        self.items.push(Item::new(Kind::User("/selftest · fake model tool simulation".into())));
+        self.items.push(Item::new(Kind::Text("Fake model: calling fake_tool; results are simulated locally.\n".into())));
+        self.running = true;
+        let Some(tx) = self.tx.clone() else { return };
+        thread::spawn(move || {
+            for target in rates {
+                let count = target.saturating_mul(duration.as_secs().max(1));
+                let start = Instant::now();
+                let mut completed = 0u64;
+                while completed < count {
+                    completed += 1;
+                    let deadline = start + Duration::from_nanos((completed as u128 * 1_000_000_000 / target.max(1) as u128) as u64);
+                    while Instant::now() < deadline { thread::yield_now(); }
+                }
+                let elapsed = start.elapsed();
+                let _ = tx.send(Msg::SelftestLine(format!("Fake model → fake_tool × {count} → {count} simulated results · target {target} TPS · measured {:.0} TPS · {elapsed:.2?}\n", count as f64 / elapsed.as_secs_f64()), false));
+            }
+            let _ = tx.send(Msg::SelftestLine("Selftest complete · no model API or network calls.\n".into(), true));
+        });
+    }
+
     fn send(&self, c: Cmd) {
         let _ = self.cmd.send(c);
     }
@@ -1594,7 +1705,7 @@ impl Ui {
                 Past::Said(role, t) => self.items.push(Item::new(match role {
                     "user" => Kind::User(t),
                     "assistant" => Kind::Text(t),
-                    _ => Kind::Note(format!("● {t}")),
+                    _ => Kind::Note(t),
                 })),
                 Past::Call { round, id, name, input, result: None } => self.call(round, id, name, input, None, Some(CallState::Skipped)),
                 Past::Call { round, id, name, input, result: Some(r) } => {
@@ -1637,6 +1748,11 @@ impl Ui {
             };
             let label = sanitize_raw(label).into_owned();
             self.items.insert(first, Item::new(Kind::Group { label, start, stats: GroupStats::default() }));
+            // What the view and the mouse point at moves down with the entries below.
+            let shift = |i: &mut usize| *i += usize::from(*i >= first);
+            self.anchor.iter_mut().for_each(|a| shift(&mut a.item));
+            self.hold.iter_mut().for_each(|h| shift(&mut h.0));
+            self.pointer.moved_down(shift);
             members = first + 1..end + 1;
             first
         };
@@ -1665,66 +1781,68 @@ impl Ui {
         (self.o.anthropic && self.has_convo && self.pings < max).then(|| self.last_cache + PING_EVERY)
     }
 
+    /// Someone is there: this window was used lately.
+    fn attended(&self) -> bool {
+        self.touched.elapsed() < WELCOME_IDLE
+    }
+
+    /// How long until the screen changes by itself: the pace of the fastest thing that moves, or
+    /// the end of something shown for a while. None waits for the next event.
     fn wake(&self) -> Option<Duration> {
+        let ms = Duration::from_millis;
         let mut soonest: Option<Duration> = None;
-        let mut consider = |d: Duration| {
-            soonest = Some(match soonest {
-                Some(cur) => cur.min(d),
-                None => d,
+        let mut consider = |d: Duration| soonest = Some(soonest.map_or(d, |cur| cur.min(d)));
+        let since = |t: Option<Instant>, d: Duration| t.is_some_and(|t| t.elapsed() < d);
+        let chat = self.panel.is_none();
+        if !self.reduced_motion {
+            let welcome = chat && self.items.is_empty();
+            // Things on their way from one place or colour to another.
+            let moving = since(self.light.2, glow::FADE)
+                || since(self.done_at, glow::RIPPLE)
+                || matches!(&self.panel, Some(Panel::Lottery(l)) if l.moving())
+                || welcome && self.boot_at.elapsed().as_secs() < WELCOME_SECS
+                || chat && (self.glide != 0.0 || self.shining() || self.menu_open_at.is_some() || self.menu_trail.2.is_some() || self.items.iter().any(Item::revealing));
+            if moving {
+                return Some(FRAME);
+            }
+            if welcome && (self.attended() || self.spin.moving()) {
+                consider(CALM);
+            }
+            if chat && self.items.iter().any(Item::animating) {
+                consider(CALM);
+            }
+            if let Some(d) = self.pointer.wake() {
+                consider(d);
+            }
+        }
+        if self.running || self.transient_status.is_some() || self.items.iter().any(Item::live) {
+            let waiting = self.ask.is_some() || self.reply.is_some();
+            consider(match () {
+                // Only the seconds go on while atom waits for an answer.
+                _ if waiting => ms(1000),
+                _ if self.reduced_motion || !chat => ms(500),
+                _ => CALM,
             });
-        };
-        if self.workspace.as_ref().is_some_and(|p| !p.is_empty()) {consider(Duration::from_millis(750));}
-        let fading = self.light.2.is_some_and(|t| t.elapsed() < glow::FADE) || self.done_at.is_some_and(|t| t.elapsed() < glow::RIPPLE);
-        let spinning = matches!(&self.panel, Some(Panel::Lottery(l)) if l.moving());
-        let igniting = self.panel.is_none() && self.items.is_empty();
-        let opening = igniting && self.boot_at.elapsed().as_secs() < WELCOME_SECS;
-        // ~60 fps while something moves: revealed text, a menu, the light, the atom, the reels.
-        if !self.reduced_motion
-            && (spinning || opening || fading || (self.panel.is_none() && (self.items.iter().any(Item::revealing) || self.menu_open_at.is_some() || self.menu_trail.2.is_some())))
-        {
-            // The Windows console parses output far slower than Unix terminals:
-            // 60 full frames a second while text streams starved key handling.
-            return Some(Duration::from_millis(if cfg!(windows) { 33 } else { 16 }));
         }
-        // The welcome atom never stops; ~30 fps keeps it cheap once it has formed.
-        if igniting && !self.reduced_motion {
-            consider(Duration::from_millis(if cfg!(windows) { 60 } else { 33 }));
+        if self.workspace.as_ref().is_some_and(|p| !p.is_empty()) {
+            consider(ms(750));
         }
-        // ~25 fps during the brief flash of a finished tool.
-        if self.panel.is_none() && !self.reduced_motion && self.items.iter().any(Item::animating) {
-            consider(Duration::from_millis(40));
-        }
-        // ~30 fps while running, shimmering, or showing a pulsing danger modal.
-        if self.running
-            || self.transient_status.is_some()
-            || self.items.iter().any(Item::live)
-            || self.ask.as_ref().is_some_and(|a| a.req.danger.is_some())
-        {
-            consider(Duration::from_millis(if self.reduced_motion || self.panel.is_some() { 500 } else if cfg!(windows) { 60 } else { 33 }));
-        }
-        if let Some(t) = self.ctrl_c_at {
-            if let Some(rem) = CTRL_C_WINDOW.checked_sub(t.elapsed()) {
-                consider(rem.max(Duration::from_millis(50)));
-            } else {
-                consider(Duration::from_millis(10));
+        for (at, lasts) in [
+            (self.ctrl_c_at, CTRL_C_WINDOW),
+            (self.toast.as_ref().map(|t| t.1), TOAST_DURATION),
+            (self.esc_rewind_at, ESC_REWIND_WINDOW),
+            (self.resized, RESIZE_NOTE),
+        ] {
+            if let Some(t) = at {
+                consider(lasts.saturating_sub(t.elapsed()).max(ms(10)));
             }
         }
-        if let Some((_, t, _)) = &self.toast {
-            if let Some(rem) = TOAST_DURATION.checked_sub(t.elapsed()) {
-                consider(rem.max(Duration::from_millis(50)));
-            } else {
-                consider(Duration::from_millis(10));
-            }
-        }
-        if let Some(t) = self.esc_rewind_at {
-            if let Some(rem) = ESC_REWIND_WINDOW.checked_sub(t.elapsed()) {
-                consider(rem.max(Duration::from_millis(50)));
-            } else {
-                consider(Duration::from_millis(10));
-            }
+        // The mouse is held past an edge of the transcript: the selection goes on growing.
+        if self.pulling().is_some() {
+            consider(ms(40));
         }
         if crate::agent::background_running() || crate::agent::news().has_news() {
-            consider(Duration::from_millis(500));
+            consider(ms(500));
         }
         if !self.running {
             if let Some(t) = self.ping_due() {
@@ -1742,22 +1860,33 @@ impl Ui {
         }
     }
 
-    fn tick(&mut self) {
+    /// What is due by the clock; true when it changed something on screen.
+    fn tick(&mut self) -> bool {
+        let entries = self.items.len();
+        let mut over = false;
         if self.ctrl_c_at.is_some_and(|t| t.elapsed() >= CTRL_C_WINDOW) {
-            self.ctrl_c_at = None;
+            (self.ctrl_c_at, over) = (None, true);
         }
         if self.toast.as_ref().is_some_and(|(_, t, _)| t.elapsed() >= TOAST_DURATION) {
-            self.toast = None;
+            (self.toast, over) = (None, true);
         }
         if self.esc_rewind_at.is_some_and(|t| t.elapsed() >= ESC_REWIND_WINDOW) {
             self.clear_rewind_hint();
+            over = true;
+        }
+        if self.resized.is_some_and(|t| t.elapsed() >= RESIZE_NOTE) {
+            (self.resized, over) = (None, true);
+        }
+        if let Some(at) = self.pulling() {
+            self.drag(at);
+            over = true;
         }
         // Teammates' messages and reports, one short line each.
         for n in crate::team::ui_notes() {
             self.note(n);
         }
-        // Background work finished while idle: the model goes on with it.
-        if !self.running && self.has_convo {
+        // Background work finished while idle: the model goes on with it, unless the user is leaving.
+        if !self.running && self.has_convo && self.leaving.is_none() {
             let news = crate::agent::news();
             if news.has_news() {
                 if let Some(summary) = news.news_detail() {
@@ -1767,7 +1896,7 @@ impl Ui {
                 }
                 self.begin("thinking");
                 self.send(Cmd::Wake);
-                return;
+                return true;
             }
         }
         if !self.running && self.ping_due().is_some_and(|t| Instant::now() >= t) {
@@ -1775,6 +1904,7 @@ impl Ui {
             self.last_cache = Instant::now();
             self.pings += 1;
         }
+        over || self.items.len() != entries
     }
 
     /// First keystroke after a pause: reconnect, and re-warm an expired
@@ -1789,127 +1919,54 @@ impl Ui {
             self.last_conn = Instant::now();
         } else if self.last_conn.elapsed() > Duration::from_secs(30) {
             self.warm_conn();
-            self.last_conn = Instant::now();
         }
     }
 
     // ---- events ----
 
-    fn handle(&mut self, m: Msg) {
+    /// Takes in one message and says how soon the screen has to show it.
+    fn handle(&mut self, m: Msg) -> Pace {
         match m {
             Msg::Preview(at, result, reply) => self.finish_preview(at, result, reply),
+            Msg::Ev(Ev::TextStart) => {
+                // The words are right behind it: a frame of its own would only hold them up.
+                self.on_ev(Ev::TextStart);
+                return Pace::Still;
+            }
             Msg::Ev(e) => self.on_ev(e),
+            Msg::SelftestLine(line, done) => {
+                self.items.push(Item::new(Kind::Text(line)));
+                if done { self.running = false; self.status = "selftest complete".into(); }
+            }
             Msg::InputLost => self.quit = true,
-            Msg::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => self.on_key(k),
-            Msg::Term(Event::Paste(s)) if self.panel.is_some() => {
-                if let Some(Panel::History { query, selected } | Panel::Palette{query,selected,..}) = &mut self.panel {
-                    query.push_str(&sanitize_reply_paste(&s));
-                    *selected = 0;
-                }
+            Msg::Term(Event::Key(k)) if k.kind != KeyEventKind::Release => {
+                // Like the terminal's own pointer, the light around it goes out while typing.
+                self.focus(true);
+                self.pointer.at = None;
+                let was = (self.input.len(), self.cur);
+                self.on_key(k);
+                self.strike(was);
+                return Pace::Now;
             }
             Msg::Term(Event::Paste(s)) => {
-                if self.ask.is_some() {
-                    return;
-                }
-                if self.reply.is_some() {
-                    let clean = sanitize_reply_paste(&s);
-                    let chars: Vec<char> = clean.chars().collect();
-                    if !chars.is_empty() {
-                        let n = chars.len();
-                        self.input.splice(self.cur..self.cur, chars);
-                        self.cur += n;
-                    }
-                    return;
-                }
-                self.ctrl_c_at = None;
-                self.clear_rewind_hint();
-                let clean = sanitize_paste(&s);
-                let body = clean.trim_end_matches('\n');
-                let lines = body.lines().count().max(1);
-                let chars = body.chars().count();
-                if chars > 400 || (clean.contains('\n') && (lines >= 3 || chars > 200)) {
-                    let tok = self.store_paste(body);
-                    self.insert_token(&tok);
-                } else {
-                    self.splice_input(&clean);
-                }
+                let was = (self.input.len(), self.cur);
+                self.paste(&s);
+                self.strike(was);
+                return Pace::Now;
             }
-            Msg::Term(Event::Mouse(m)) if self.panel.is_some() => {
-                let key = match m.kind {
-                    MouseEventKind::ScrollUp => KeyCode::Up,
-                    MouseEventKind::ScrollDown => KeyCode::Down,
-                    _ => return,
-                };
-                self.panel_key(KeyEvent::new(key, KeyModifiers::NONE));
-            }
-            Msg::Term(Event::Mouse(m)) => match m.kind {
-                // Drag to select transcript text; it's copied on release.
-                MouseEventKind::Down(MouseButton::Left) => {
-                    let v = self.view_map;
-                    let r = m.row as usize;
-                    self.select = (r >= v.top && r < v.top + v.rows).then(|| {
-                        let p = self.point(m.column, m.row);
-                        Select { anchor: p, head: p, dragging: true }
-                    });
-                }
-                MouseEventKind::Drag(MouseButton::Left) if self.select.is_some_and(|s| s.dragging) => {
-                    let v = self.view_map;
-                    let r = m.row as usize;
-                    // Past the top or bottom edge: scroll so the selection can grow.
-                    if r < v.top {
-                        self.scroll += 1;
-                    } else if r >= v.top + v.rows {
-                        self.scroll = self.scroll.saturating_sub(1);
-                    }
-                    let p = self.point(m.column, m.row);
-                    if let Some(s) = &mut self.select {
-                        s.head = p;
-                    }
-                }
-                MouseEventKind::Up(MouseButton::Left) => {
-                    if let Some(s) = self.select.filter(|s| s.dragging) {
-                        if s.anchor == s.head && s.anchor == self.point(m.column, m.row)
-                            && (m.column as usize) < self.view_map.width
-                            && let Some(row) = (m.row as usize).checked_sub(self.view_map.top)
-                            && let Some(&Some(index)) = self.click_rows.get(row)
-                            && let Some(it) = self.items.get_mut(index)
-                        {
-                            it.flipped = !it.flipped;
-                            it.invalidate();
-                        }
-                        let text = self.selected_text(s);
-                        if s.anchor == s.head || text.is_empty() {
-                            self.select = None;
-                        } else {
-                            self.select = Some(Select { dragging: false, ..s });
-                            self.copy(&text, "selection");
-                        }
-                    }
-                }
-                MouseEventKind::ScrollUp => {
-                    if let Some(ask) = &mut self.ask {
-                        ask.scroll = ask.scroll.saturating_sub(3);
-                    } else {
-                        self.scroll += 3;
-                    }
-                }
-                MouseEventKind::ScrollDown => {
-                    if let Some(ask) = &mut self.ask {
-                        ask.scroll = ask.scroll.saturating_add(3);
-                    } else {
-                        self.scroll = self.scroll.saturating_sub(3);
-                    }
-                }
-                _ => {}
-            },
+            Msg::Term(Event::Mouse(m)) => return self.on_mouse(m),
+            Msg::Term(e @ (Event::FocusGained | Event::FocusLost)) => self.focus(e == Event::FocusGained),
             Msg::Term(Event::Resize(..)) => {
                 self.select = None;
+                // The terminal may have moved what was on it: every row is written again, in place.
                 self.prev.clear();
                 self.prev_cursor = None;
+                (self.resized, self.done_at) = (Some(Instant::now()), Some(Instant::now()));
             }
+            Msg::Term(_) => return Pace::Still,
             Msg::ImagePasted(Ok(path)) => {
                 if self.reply.is_some() {
-                    return;
+                    return Pace::Still;
                 }
                 self.ctrl_c_at = None;
                 self.clear_rewind_hint();
@@ -1935,7 +1992,42 @@ impl Ui {
                 self.models_loading = false;
                 self.pending_model = false;
             }
-            _ => {}
+        }
+        Pace::Soon
+    }
+
+    fn paste(&mut self, s: &str) {
+        if self.leaving.is_some() {
+            return;
+        }
+        if let Some(panel) = &mut self.panel {
+            if let Panel::History { query, selected } | Panel::Palette { query, selected, .. } = panel {
+                query.push_str(&sanitize_reply_paste(s));
+                *selected = 0;
+            }
+            return;
+        }
+        if self.ask.is_some() {
+            return;
+        }
+        if self.reply.is_some() {
+            let chars: Vec<char> = sanitize_reply_paste(s).chars().collect();
+            let n = chars.len();
+            self.input.splice(self.cur..self.cur, chars);
+            self.cur += n;
+            return;
+        }
+        self.ctrl_c_at = None;
+        self.clear_rewind_hint();
+        let clean = sanitize_paste(s);
+        let body = clean.trim_end_matches('\n');
+        let lines = body.lines().count().max(1);
+        let chars = body.chars().count();
+        if chars > 400 || (clean.contains('\n') && (lines >= 3 || chars > 200)) {
+            let tok = self.store_paste(body);
+            self.insert_token(&tok);
+        } else {
+            self.splice_input(&clean);
         }
     }
 
@@ -2032,7 +2124,7 @@ impl Ui {
             }
             Ev::Input { prompt, options, tx } => {
                 self.panel = None;
-                let rp = ReplyPrompt { prompt, options, sel: 0, tx };
+                let rp = ReplyPrompt { prompt, options, sel: 0, tx, shown_at: Instant::now() };
                 if self.reply.is_none() {
                     self.status = "waiting for your input".into();
                     self.set_aside = (std::mem::take(&mut self.input), self.cur);
@@ -2060,7 +2152,11 @@ impl Ui {
                 self.o.anthropic = s.anthropic;
                 self.o.slim = s.slim;
                 if let Some(c) = s.cfg {
+                    let moved = self.live.as_ref().is_some_and(|l| (l.auth, &l.base_url) != (c.0.auth, &c.0.base_url));
                     self.live = Some((*c.0).clone());
+                    if moved && !self.running {
+                        self.warm_conn();
+                    }
                 }
             }
             Ev::Session { id, history, forked } => {
@@ -2070,12 +2166,11 @@ impl Ui {
                     self.has_convo = true;
                 } else {
                     self.items.clear();
-                    self.scroll = 0;
-                    self.last_total = 0;
+                    (self.scroll, self.glide, self.anchor, self.hold, self.select) = (0, 0.0, None, None, None);
                     self.has_convo = !history.is_empty();
                     self.evidence = VerifiedLedger::default();
                     if history.is_empty() {
-                        self.boot_at = Instant::now();
+                        (self.boot_at, self.spin) = (Instant::now(), Spin::new());
                     }
                     self.restore(history);
                 }
@@ -2097,7 +2192,7 @@ impl Ui {
             }
             Ev::Present(view, reply) => self.present(view, reply),
             Ev::Inspect(text)=>{
-                if self.ask.is_none() && self.reply.is_none() {
+                if !self.asking() {
                     self.panel=Some(Panel::View{title:"Context".into(),rows:preview::plain(&text,preview::columns()),top:0});
                 }
             }
@@ -2169,7 +2264,7 @@ impl Ui {
 
     /// Popup entries for the input: slash commands, model/effort/resume/undo pickers, and `@file` fuzzy picker.
     fn menu(&self) -> Vec<Entry> {
-        if self.ask.is_some() || self.reply.is_some() {
+        if self.asking() {
             return vec![];
         }
         let entry = |label: String, desc: String, run: bool| Entry {
@@ -2372,7 +2467,11 @@ impl Ui {
             return self.copy(&text, "selection");
         }
 
-        // 1. Isolated approval modal.
+        // 1. The way out goes before what else is asked, then the isolated approval modal.
+        if self.leaving.is_some() {
+            self.on_key_exit(k, ctrl);
+            return;
+        }
         if self.ask.is_some() {
             self.on_key_ask(k, ctrl);
             return;
@@ -2434,7 +2533,8 @@ impl Ui {
             }
         }
 
-        let page = self.last_h.saturating_sub(8).max(1);
+        // A page keeps two rows of what was on screen.
+        let page = self.view_map.rows.saturating_sub(2).max(1) as isize;
         match k.code {
             KeyCode::Char('c') if ctrl && !alt => {
                 if self.running {
@@ -2442,16 +2542,13 @@ impl Ui {
                 } else if !self.input.is_empty() {
                     self.set_input("");
                 } else if self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_WINDOW) {
-                    self.quit = true;
+                    self.exit();
                 } else {
                     self.ctrl_c_at = Some(Instant::now());
                 }
             }
-            KeyCode::Char('d') if ctrl && !alt && self.input.is_empty() => self.quit = true,
-            KeyCode::Char('l') if ctrl && !alt => {
-                self.prev.clear();
-                self.prev_cursor = None;
-            }
+            KeyCode::Char('d') if ctrl && !alt && self.input.is_empty() => self.exit(),
+            KeyCode::Char('l') if ctrl && !alt => self.wipe = true,
             KeyCode::Char('g') if ctrl && !alt => self.enhance_key(),
             KeyCode::Char('o') if ctrl && !alt => {
                 self.expand = !self.expand;
@@ -2486,7 +2583,7 @@ impl Ui {
             KeyCode::Esc if self.running => self.interrupt(),
             KeyCode::Esc => {
                 if self.scroll > 0 {
-                    self.scroll = 0;
+                    self.scroll_to(0);
                     self.clear_rewind_hint();
                 } else if self.input.is_empty() && !self.checkpoints.is_empty() {
                     if self.esc_rewind_at.is_some_and(|t| t.elapsed() < ESC_REWIND_WINDOW) {
@@ -2497,8 +2594,6 @@ impl Ui {
                         self.esc_rewind_at = Some(Instant::now());
                         self.show_toast("press Esc again to open /undo checkpoints", false);
                     }
-                } else {
-                    self.scroll = 0;
                 }
             }
             KeyCode::BackTab => {
@@ -2508,8 +2603,8 @@ impl Ui {
                     false,
                 );
             }
-            KeyCode::PageUp => self.scroll += page,
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(page),
+            KeyCode::PageUp => self.scroll_by(page),
+            KeyCode::PageDown => self.scroll_by(-page),
             KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => self.insert('\n'),
             KeyCode::Char('j') if ctrl && !alt => self.insert('\n'),
             // Send now / steer: Ctrl+Enter or Alt+S (non-Kitty terminal fallback).
@@ -2581,8 +2676,8 @@ impl Ui {
             }
             KeyCode::Left => self.cur = self.cur.saturating_sub(1),
             KeyCode::Right => self.cur = (self.cur + 1).min(self.input.len()),
-            KeyCode::Home if self.input.is_empty() => self.scroll = usize::MAX / 2,
-            KeyCode::End if self.input.is_empty() => self.scroll = 0,
+            KeyCode::Home if self.input.is_empty() => self.scroll_to(self.scroll_max),
+            KeyCode::End if self.input.is_empty() => self.scroll_to(0),
             KeyCode::Home => self.cur = self.line_start(),
             KeyCode::End => self.cur = self.line_end(),
             KeyCode::Up => {
@@ -2601,6 +2696,36 @@ impl Ui {
             }
             _ => {}
         }
+    }
+
+    fn on_key_exit(&mut self, k: KeyEvent, ctrl: bool) {
+        // With the jobs finished meanwhile there is nothing to stop: the middle answer is gone.
+        let step = if (self.jobs)().is_empty() { 2 } else { 1 };
+        let Some(exit) = &mut self.leaving else { return };
+        let answer = match k.code {
+            KeyCode::Up => {
+                exit.sel = exit.sel.saturating_sub(step);
+                return;
+            }
+            KeyCode::Down => {
+                exit.sel = (exit.sel + step).min(2);
+                return;
+            }
+            KeyCode::Enter if exit.shown_at.elapsed() >= ASK_ENTER_GUARD => exit.sel,
+            KeyCode::Char('1' | 'k' | 'K') if !ctrl => 0,
+            KeyCode::Char('2' | 's' | 'S') if !ctrl => 1,
+            KeyCode::Char('3' | 'n' | 'N') | KeyCode::Esc if !ctrl => 2,
+            KeyCode::Char('c') if ctrl => 2,
+            _ => return,
+        };
+        self.leaving = None;
+        if answer < 2 {
+            (self.keep_jobs, self.quit) = (answer == 0, true);
+        }
+        // A question that came up meanwhile is seen only now: this key mustn't answer it too.
+        let now = Instant::now();
+        self.ask.iter_mut().for_each(|a| a.shown_at = now);
+        self.reply.iter_mut().for_each(|r| r.shown_at = now);
     }
 
     fn on_key_ask(&mut self, k: KeyEvent, ctrl: bool) {
@@ -2650,6 +2775,7 @@ impl Ui {
             _ => return,
         };
         if let Some(ask) = self.ask.take() {
+            self.toast = None;
             let _ = ask.tx.send(a);
             if a == 'a' {
                 self.auto.store(true, Relaxed);
@@ -2659,12 +2785,14 @@ impl Ui {
 
     fn finish_reply(&mut self, answer: Option<String>) {
         if let Some(rp) = self.reply.take() {
+            self.toast = None;
             let _ = rp.tx.send(answer);
         }
         self.input.clear();
         self.cur = 0;
         if let Some(next) = self.reply_queue.pop_front() {
-            self.reply = Some(next);
+            // The click or key that answered this one can't answer the next as well.
+            self.reply = Some(ReplyPrompt { shown_at: Instant::now(), ..next });
             self.status = "waiting for your input".into();
         } else {
             (self.input, self.cur) = std::mem::take(&mut self.set_aside);
@@ -3029,7 +3157,7 @@ impl Ui {
 
     fn submit(&mut self, t: String) {
         self.remember(&t);
-        self.scroll = 0;
+        self.scroll_to(0);
         if let Some(c) = t.strip_prefix('/') {
             return self.command(c);
         }
@@ -3064,7 +3192,7 @@ impl Ui {
             self.remember(&t);
             self.queue.push_back(t);
         }
-        self.scroll = 0;
+        self.scroll_to(0);
         if self.queue.is_empty() {
             return;
         }
@@ -3217,7 +3345,7 @@ impl Ui {
     fn command(&mut self, c: &str) {
         let (name, arg) = c.split_once(' ').map_or((c, ""), |(a, b)| (a, b.trim()));
         match name {
-            "preview" => self.preview(arg),
+            "selftest" => self.simulate([1, 10, 100, 1_000, 10_000, 100_000], Duration::from_secs(1)),
             "palette" => self.panel = Some(self.palette()),
             "workspace" => {
                 self.workspace = if self.workspace.is_some() && arg.is_empty() { None } else { Some(arg.to_string()) };
@@ -3248,7 +3376,7 @@ impl Ui {
                 }
                 self.note(KEYS);
             }
-            "exit" | "quit" | "q" => self.quit = true,
+            "exit" | "quit" | "q" => self.exit(),
             "agents" => {
                 for l in crate::team::list().lines() {
                     self.note(l.to_string());
@@ -3286,6 +3414,24 @@ impl Ui {
                 }
             }
             "goal" => self.goal_cmd(arg),
+            "swarm" => match arg {
+                "" => {
+                    for l in crate::swarm::status().lines() {
+                        self.note(l.to_string());
+                    }
+                    self.note(format!("swarms are {} · /swarm TEXT starts one, /swarm on|off|stop", if crate::swarm::enabled() { "on" } else { "off" }));
+                }
+                "on" | "off" => {
+                    crate::swarm::enable(arg == "on");
+                    self.note(if arg == "on" { "swarms on: the model may start one when a job is big enough" } else { "swarms off" });
+                }
+                "stop" => self.note(crate::swarm::stop_by_user()),
+                _ if self.running => self.note("busy; press esc to interrupt first"),
+                goal => {
+                    crate::swarm::enable(true);
+                    self.start(crate::swarm::lead(goal));
+                }
+            },
             _ if self.running => self.note("busy; press esc to interrupt first"),
             "context"|"pin"|"unpin"|"drop"|"route"|"remember"|"forget"=>self.send(Cmd::Configure(name.into(),arg.into())),
             "clear" | "new" => self.send(Cmd::Clear),
@@ -3491,23 +3637,23 @@ impl Ui {
     }
 
     /// The transcript point under the mouse, kept inside the transcript.
-    fn point(&self, col: u16, row: u16) -> (usize, usize) {
+    fn point(&self, col: usize, row: usize) -> (usize, usize) {
         let v = self.view_map;
-        let r = (row as usize).saturating_sub(v.top).min(v.rows.saturating_sub(1));
-        (v.start + r, (col as usize).min(v.width.saturating_sub(1)))
+        let r = row.saturating_sub(v.top).min(v.rows.saturating_sub(1));
+        (v.start + r, col.min(v.width.saturating_sub(1)))
     }
 
-    /// The selected transcript text, as plain text without trailing spaces.
+    /// The selected transcript text, as plain text without gutters or trailing spaces.
     fn selected_text(&self, sel: Select) -> String {
-        let ((s, sc), (e, ec)) = sel.span();
+        let ((s, _), (e, _)) = sel.span();
         let lines = self.items.iter().flat_map(|it| it.lines.iter()).enumerate().skip(s).take(e + 1 - s);
-        let picked: Vec<String> = lines
+        let text: Vec<String> = lines
             .map(|(n, l)| {
-                let (from, to) = (if n == s { sc } else { 0 }, if n == e { ec + 1 } else { usize::MAX });
-                split_cols(&strip_ansi(l), from, to).1.trim_end().to_string()
+                let (from, to) = sel.columns(n);
+                picked(l, from, to).into_iter().map(|p| p.1).collect::<String>().trim_end().to_string()
             })
             .collect();
-        picked.join("\n").trim_matches('\n').to_string()
+        text.join("\n").trim_matches('\n').to_string()
     }
 
     /// Runs the cooked-mode login prompt on the main screen, then swaps the provider.
@@ -3521,8 +3667,7 @@ impl Ui {
         leave();
         let r = config::login();
         let _ = enter();
-        self.prev.clear();
-        self.prev_cursor = None;
+        self.wipe = true;
         self.paused.store(false, Relaxed);
         match r.map(|_| config::load()) {
             Ok(Some(c)) => {
@@ -3549,35 +3694,52 @@ impl Ui {
         self.last_h = h;
 
         let (mut rows, (cx, cy)) = self.frame(w, h);
-        if !color_enabled() {
-            for r in &mut rows {
-                *r = strip_ansi(r);
-            }
-        }
-        if color_enabled() && let Some(theme)=crate::plugins::session().themes.get(&self.theme) {
-            for (key,old) in [("cyan",CYAN),("accent",ACCENT),("muted",PLUM_MUTED)] {
-                if let Some(new)=theme.get(key){for row in &mut rows{*row=row.replace(old,new)}}
-            }
-        }
         if color_enabled() {
+            if let Some(theme) = crate::plugins::session().themes.get(&self.theme) {
+                for (key, old) in [("cyan", CYAN), ("accent", ACCENT), ("muted", PLUM_MUTED)] {
+                    if let Some(new) = theme.get(key) {
+                        for row in &mut rows {
+                            *row = row.replace(old, new);
+                        }
+                    }
+                }
+            }
             let tints = glow::tints();
             for r in &mut rows {
                 *r = glow::tint(r, &tints);
             }
+        } else {
+            for r in &mut rows {
+                *r = strip_ansi(r);
+            }
         }
-        let cursor_vis = self.ask.is_none() && self.panel.is_none();
+        static DEPTH: OnceLock<Option<glow::Depth>> = OnceLock::new();
+        let var = |k: &str| std::env::var(k).ok();
+        // A dumb terminal gets the plain rows.
+        if let Some(depth) = *DEPTH.get_or_init(|| (var("TERM").as_deref() != Some("dumb")).then(|| glow::depth(var))) {
+            self.shine(&mut rows, (cx, cy));
+            if depth != glow::Depth::Full {
+                for r in &mut rows {
+                    *r = glow::fewer_colours(r, depth);
+                }
+            }
+        }
+        let cursor_vis = self.leaving.is_none() && self.ask.is_none() && self.panel.is_none();
         let cur_state = (cx, cy, cursor_vis);
-        if rows == self.prev && self.prev_cursor == Some(cur_state) {
+        if rows == self.prev && self.prev_cursor == Some(cur_state) && !self.wipe {
             return;
         }
 
         let mut o: Vec<u8> = Vec::with_capacity(16 << 10);
         let _ = queue!(o, BeginSynchronizedUpdate, cursor::Hide);
-        if self.prev.len() != rows.len() || self.prev_w != w {
+        if std::mem::take(&mut self.wipe) {
             self.prev.clear();
-            self.prev_w = w;
             let _ = queue!(o, Clear(ClearType::All));
+        } else if self.prev.len() != rows.len() || self.prev_w != w {
+            // Every row is written over the old one: a cleared screen would flash while resizing.
+            self.prev.clear();
         }
+        self.prev_w = w;
         for (i, r) in rows.iter().enumerate() {
             if self.prev.get(i) == Some(r) {
                 continue;
@@ -3595,9 +3757,10 @@ impl Ui {
         self.prev_cursor = Some(cur_state);
     }
 
-    /// The model's light, faded over from the last model's.
+    /// The model's light, faded over from the last model's. It greys while another window has the keyboard.
     fn light_up(&mut self) {
-        let want = glow::model_glow(&self.o.model);
+        let own = glow::model_glow(&self.o.model);
+        let want = if self.focused { own } else { lerp_rgb(own, (124, 128, 142), 0.7) };
         let t = self.light.2.map_or(1.0, |t| t.elapsed().as_secs_f64() / glow::FADE.as_secs_f64());
         let now = lerp_rgb(self.light.0, self.light.1, ease_out_cubic(t));
         if want != self.light.1 {
@@ -3609,45 +3772,39 @@ impl Ui {
 
     fn frame(&mut self, w: usize, h: usize) -> (Vec<String>, (u16, u16)) {
         self.light_up();
-        if self.panel.is_some() {
-            return (self.panel_rows(w, h), (0, 0));
-        }
+        let (mut rows, caret) = if self.panel.is_some() && self.leaving.is_none() {
+            self.view_map = ViewMap::default();
+            self.view_rows.clear();
+            (self.panel_rows(w, h), (0, 0))
+        } else {
+            self.chat_rows(w, h)
+        };
+        self.pointer.spots = pointer::lift(&mut rows);
+        (rows, caret)
+    }
+
+    fn chat_rows(&mut self, w: usize, h: usize) -> (Vec<String>, (u16, u16)) {
         let show_rule = h >= 12;
         let todo = if h >= 8 { self.todo_bar(w) } else { None };
         let fixed_chrome = 3 + usize::from(show_rule) + usize::from(todo.is_some());
         let max_box_h = h.saturating_sub(fixed_chrome).max(3);
         let (mut boxed, cr, cc) = self.input_box(w, max_box_h);
-        let status = self.status_row(w);
-        let footer = self.footer(w);
         let body = h.saturating_sub(fixed_chrome + boxed.len());
-        let left=if self.workspace.is_some() && w>=84{w*3/5}else{w};
+        let left = if self.workspace.is_some() && w >= 84 { w * 3 / 5 } else { w };
         let menu = self.menu_rows(w, body);
-        // The welcome atom fits itself above an open menu; a transcript stays put behind it.
         let above = body.saturating_sub(menu.len());
-        let mut view = self.viewport(left, if self.items.is_empty() { above } else { body });
-        (self.view_map.top, self.view_map.width) = (1 + usize::from(show_rule), left);
-        if let Some(sel) = self.select {
-            let ((s, sc), (e, ec)) = sel.span();
-            for (j, row) in view.iter_mut().enumerate() {
-                let n = self.view_map.start + j;
-                if (s..=e).contains(&n) {
-                    let (from, to) = (if n == s { sc } else { 0 }, if n == e { ec + 1 } else { usize::MAX });
-                    let (a, b, c) = split_cols(&strip_ansi(row), from, to);
-                    *row = format!("{a}\x1b[7m{b}{RST}{c}");
-                }
-            }
+        let mut queued = self.queued_rows(w);
+        queued.truncate(body.saturating_sub(1));
+        self.view_map.top = 1 + usize::from(show_rule);
+        // The welcome atom fits itself above an open menu; a transcript stays put behind it.
+        let mut view = self.viewport(left, if self.items.is_empty() { above } else { body - queued.len() });
+        if left < w {
+            self.split_workspace(&mut view, left, w - left - 3);
         }
-        if left<w {self.split_workspace(&mut view,left,w-left-3)}
+        view.extend(queued);
         if !menu.is_empty() {
             view.truncate(above);
-            self.click_rows.truncate(above);
-        }
-        let overlay = if menu.is_empty() { self.queued_rows(w) } else { vec![] };
-        let k = overlay.len().min(view.len());
-        let start = view.len() - k;
-        self.click_rows.truncate(start);
-        for (j, m) in overlay.into_iter().take(k).enumerate() {
-            view[start + j] = m;
+            self.view_rows.truncate(above);
         }
         let mut rows = Vec::with_capacity(h);
         rows.push(self.header(w));
@@ -3657,38 +3814,26 @@ impl Ui {
             rows.push(glow::context_rail(w, used, ripple.filter(|p| *p < 1.0)));
         }
         rows.extend(view);
-        if let Some(tb) = todo {
-            rows.push(tb);
-        }
-        rows.push(status);
+        rows.extend(todo);
+        rows.push(self.status_row(w));
         if menu.first().is_some_and(|r| r.contains('╭')) {
             boxed[0] = boxed[0].replacen('╭', "├", 1).replacen('╮', "┤", 1);
         }
         rows.extend(menu);
         let top = rows.len();
+        if !self.asking() {
+            self.composer.0 = top + 1;
+            boxed.iter_mut().for_each(|r| *r = touch(Hit::Composer, r));
+        }
         rows.extend(boxed);
-        rows.push(footer);
+        rows.push(self.footer(w));
         rows.truncate(h);
         (rows, (cc.min(w - 1) as u16, (top + cr).min(h - 1) as u16))
     }
 
     fn header(&self, w: usize) -> String {
         let s = &self.stats;
-        let (emblem, grad_phase) = if self.running && !self.reduced_motion {
-            let ms = self.started.elapsed().as_millis();
-            let g = ORBIT_EMBLEM[(ms / 160) as usize % ORBIT_EMBLEM.len()];
-            let col = fg_rgb(spectrum((ms as f64) / 1800.0));
-            (format!("{col}{g}{RST}"), (ms as f64) / 2600.0)
-        } else if self.items.is_empty() {
-            let t = self.boot_time();
-            let g = ORBIT_EMBLEM[((t * 3.0) as usize) % ORBIT_EMBLEM.len()];
-            let col = fg_rgb(spectrum(t * 0.22));
-            (format!("{col}{g}{RST}"), t * 0.18)
-        } else {
-            (format!("{ACCENT}✦{RST}"), 0.08)
-        };
-        let atom_word = format!("{BOLD}{}", gradient_text("atom", grad_phase, 0.36));
-        let brand = format!(" {emblem} {atom_word}");
+        let brand = format!("  {ACCENT}✦{RST} {BOLD}{}", gradient_text("atom", 0.08, 0.36));
         let brand_w = vis(&brand);
 
         // Right-side telemetry segments (prioritized: verified, active LSP, ctx gauge, cache, cost).
@@ -3730,8 +3875,7 @@ impl Ui {
         let mut right = String::new();
         for part in &right_parts {
             let sep = if right.is_empty() { "" } else { " · " };
-            let candidate_w = vis(&right) + vis(sep) + vis(part) + 1;
-            if candidate_w <= right_budget {
+            if vis(&right) + vis(sep) + vis(part) + 2 <= right_budget {
                 if !sep.is_empty() {
                     right.push_str(&format!("{PLUM_FAINT}{sep}{RST}"));
                 }
@@ -3739,7 +3883,7 @@ impl Ui {
             }
         }
         if !right.is_empty() {
-            right.push(' ');
+            right = format!("{}  ", touch(SESSION, &right));
         }
         let right_w = vis(&right);
 
@@ -3810,17 +3954,12 @@ impl Ui {
         }
         bar.push_str(RST);
 
-        let pulse_col = if self.running {
-            fg_rgb(spectrum(self.started.elapsed().as_secs_f64() * 0.5))
-        } else {
-            ACCENT.to_string()
-        };
-        let prefix = format!(" {bar} {PLUM_MUTED}{done}/{total}{RST}  {pulse_col}▸{RST} ");
+        let prefix = format!("  {bar} {PLUM_MUTED}{done}/{total}{RST}  {ACCENT}▸{RST} ");
         if vis(&prefix) >= w {
-            return Some(trunc(&format!(" {done}/{total} ▸ {current}"), w));
+            return Some(trunc(&format!("  {done}/{total} ▸ {current}"), w));
         }
-        let task = trunc(&current, w.saturating_sub(vis(&prefix) + 1));
-        Some(format!("{prefix}{LAVENDER}{task}{RST}"))
+        let task = trunc(&current, w.saturating_sub(vis(&prefix) + 2));
+        Some(touch(SESSION, &format!("{prefix}{LAVENDER}{task}{RST}")))
     }
 
     fn bg_badge(&self) -> String {
@@ -3833,6 +3972,9 @@ impl Ui {
         if jobs > 0 {
             parts.push(format!("{jobs} job{}", if jobs == 1 { "" } else { "s" }));
         }
+        if let Some((done, all, at_work)) = crate::swarm::progress() {
+            parts.push(format!("swarm {done}/{all}, {at_work} at work"));
+        }
         let bg_tasks = crate::agent::bg_subagents_count();
         if bg_tasks > 0 {
             parts.push(format!("{bg_tasks} bg task{}", if bg_tasks == 1 { "" } else { "s" }));
@@ -3844,35 +3986,52 @@ impl Ui {
         }
     }
 
+    /// A short message over the status: the window's new size or a toast; true marks a warning.
+    fn flash(&self, w: usize) -> Option<(String, bool)> {
+        if self.resized.is_some_and(|t| t.elapsed() < RESIZE_NOTE) {
+            return Some((format!("{w} × {}", self.last_h), false));
+        }
+        let (msg, at, warn) = self.toast.as_ref()?;
+        (at.elapsed() < TOAST_DURATION).then(|| (msg.clone(), *warn))
+    }
+
+    /// What is going on, and at the right the way back to the newest output while scrolled away from it.
     fn status_row(&self, w: usize) -> String {
+        if self.scroll == 0 {
+            return self.status_text(w, w);
+        }
+        let keys = if w < 48 { "" } else { " · PgDn" };
+        let below = format!(" ↓ {} line{}{keys} ", self.scroll, if self.scroll == 1 { "" } else { "s" });
+        let row = self.status_text(w.saturating_sub(vis(&below) + 3), w);
+        let pad = " ".repeat(w.saturating_sub(vis(&row) + vis(&below) + 2));
+        trunc_styled(&format!("{row}{pad}{}", touch(Hit::Bottom, &format!("{BG_CARD_HDR}{ACCENT}{below}{RST}"))), w)
+    }
+
+    fn status_text(&self, w: usize, full: usize) -> String {
+        // A mark in column 2 and the words after it, like the transcript's entries.
+        let marked = |mark: &str, col: &str, words: &str| trunc_styled(&format!("  {mark}{RST} {col}{}{RST}", trunc(words, w.saturating_sub(5))), w);
         // 1. Double-Ctrl+C quit warning takes highest priority.
         if self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_WINDOW) {
-            let bg_count = crate::team::running() + crate::agent::bg_subagents_count() + tools::jobs_running_count();
+            let bg_count = crate::team::running() + crate::agent::bg_subagents_count() + crate::swarm::running() + tools::jobs_running_count();
             let msg = if bg_count > 0 {
                 format!("press Ctrl+C again to exit ({bg_count} background task{} running)", if bg_count == 1 { "" } else { "s" })
             } else {
                 "press Ctrl+C again to exit".into()
             };
-            let lead = format!(" {YELLOW}⚠{RST} ");
-            let body = trunc(&msg, w.saturating_sub(vis(&lead) + 1));
-            return format!("{lead}{YELLOW}{body}{RST}");
+            return marked(&format!("{YELLOW}⚠"), YELLOW, &msg);
         }
 
         let bg = self.bg_badge();
+        let flash = self.flash(full);
         if !self.running {
             // 2. Auto-dismissing micro-toast confirmation.
-            if let Some((msg, at, warn)) = &self.toast {
-                if at.elapsed() < TOAST_DURATION {
-                    let (icon, col) = if *warn { ("◆", YELLOW) } else { ("✦", GREEN) };
-                    let text_col = if *warn { YELLOW } else { LAVENDER };
-                    let body = trunc(msg, w.saturating_sub(4));
-                    return format!(" {col}{icon}{RST} {text_col}{body}{RST}");
-                }
+            if let Some((msg, warn)) = flash {
+                return if warn { marked(&format!("{YELLOW}◆"), YELLOW, &msg) } else { marked(&format!("{ACCENT}✦"), LAVENDER, &msg) };
             }
             if let Some(ts) = &self.transient_status {
                 let ms = self.started.elapsed().as_millis();
-                let line = trunc(&format!("{ts}{bg}"), w.saturating_sub(6));
-                return format!(" {} {}", mini_atom(ms), shimmer_text(&line, ms, dim(0.15), glow::WHITE));
+                let line = trunc(&format!("{ts}{bg}"), w.saturating_sub(5));
+                return format!("{} {}", mini_atom(ms), shimmer_text(&line, ms, dim(0.15), glow::WHITE));
             }
             let mut parts = vec![];
             if !self.queue.is_empty() {
@@ -3881,11 +4040,7 @@ impl Ui {
             if !bg.is_empty() {
                 parts.push(bg.trim_start_matches(" · ").to_string());
             }
-            return if parts.is_empty() {
-                String::new()
-            } else {
-                format!(" {PLUM_MUTED}{}{RST}", trunc(&parts.join(" · "), w.saturating_sub(2)))
-            };
+            return if parts.is_empty() { String::new() } else { marked(&format!("{PLUM_FAINT}·"), PLUM_MUTED, &parts.join(" · ")) };
         }
 
         // 3. Running: a small atom and a light sweeping over what's going on.
@@ -3893,71 +4048,66 @@ impl Ui {
         let ms = el.as_millis();
         let running: Vec<&Kind> =
             self.items.iter().map(|i| &i.kind).filter(|k| matches!(k, Kind::Tool { done: None, wait: None, .. })).collect();
-        let mut st = if let Some(ts) = &self.transient_status {
+        let st = if let Some(ts) = &self.transient_status {
             ts.clone()
         } else if running.len() > 1 {
             format!("{} tools running", running.len())
         } else if let [Kind::Tool { name, input, .. }] = running[..] {
             format!("{name} {}", sanitize_raw(&tools::summary(name, input)))
+        } else if self.status == "thinking" {
+            // A timer cannot tell us what the model is doing.
+            "Thinking".into()
         } else {
             self.status.clone()
         };
-        // A timer cannot tell us what the model is doing.
-        if st == "thinking" {
-            st = "Thinking".into();
-        }
-        let bash = self.items.iter().any(|i| matches!(&i.kind, Kind::Tool { name, done: None, wait: None, .. } if name == "bash"));
-        let keys = match (self.steer.lock().map_or(0, |s| s.len()), bash) {
-            (0, true) => "ctrl+b bg · esc stop",
-            (0, false) => "esc interrupt",
-            _ => "steering next step · esc stop",
+        let bash = running.iter().any(|k| matches!(k, Kind::Tool { name, .. } if name == "bash"));
+        let (steering, keys) = match (self.steer.lock().map_or(0, |s| s.len()), bash) {
+            (0, true) => ("", "ctrl+b background · esc stop"),
+            (0, false) => ("", "esc interrupt"),
+            _ => (" · steering next step", "esc stop"),
         };
+        let keys = hints(keys, " · ", LAVENDER, PLUM_MUTED);
         let toks = match self.turn_chars / 4 {
             0 => String::new(),
             n => format!(" · ~{} tok", k(n as u64)),
         };
-        let suffix_full = format!("{}s{toks}{bg} · {keys}", el.as_secs());
-        let suffix = trunc(&suffix_full, w.saturating_sub(14));
-        let st_budget = w.saturating_sub(8 + vis(&suffix));
-        let st_disp = format!("{}…", trunc(&sanitize_raw(&st), st_budget));
-        let shim = shimmer_text(&st_disp, ms, dim(0.15), glow::WHITE);
-        let out = format!(" {} {shim} {PLUM_MUTED}{suffix}{RST}", mini_atom(ms));
-        if vis(&out) > w { trunc_styled(&out, w) } else { out }
+        let time = match el.as_secs() {
+            s if s < 60 => format!("{s}s"),
+            s => format!("{}m {:02}s", s / 60, s % 60),
+        };
+        // The time and the way out stay; what else there is goes when it's tight.
+        let long = format!("{PLUM_MUTED}{time}{toks}{bg}{steering} · {RST}{keys}");
+        let suffix = if vis(&long) + 24 <= w { long } else { format!("{PLUM_MUTED}{time}{steering} · {RST}{keys}") };
+        let budget = w.saturating_sub(8 + vis(&suffix));
+        let row = match &flash {
+            _ if self.ask.is_some() || self.reply.is_some() => format!("  {YELLOW}◐ {}{RST}", trunc(&st, budget)),
+            Some((msg, warn)) => format!("{} {}{}{RST}", mini_atom(ms), if *warn { YELLOW } else { LAVENDER }, trunc(msg, budget)),
+            None => format!("{} {}", mini_atom(ms), shimmer_text(&format!("{}…", trunc(&sanitize_raw(&st), budget)), ms, dim(0.15), glow::WHITE)),
+        };
+        trunc_styled(&format!("{row}  {suffix}"), w)
     }
 
     fn footer(&self, w: usize) -> String {
-        let (auto_raw, astyle) = if self.auto.load(Relaxed) {
-            ("⏵⏵ auto-accept", format!("{ORCHID}{BOLD}"))
+        let quiet = |text: &str| hints(text, " · ", PLUM_MUTED, PLUM_FAINT);
+        let auto = if self.auto.load(Relaxed) {
+            let lit = format!("{ORCHID}{BOLD}");
+            hints("⏵⏵ auto-accept on", " · ", &lit, &lit)
         } else {
-            ("shift+tab: auto-accept", PLUM_MUTED.into())
+            quiet("shift+tab auto-accept")
         };
-        let auto = trunc(auto_raw, w.saturating_sub(2));
-        let lead_w = 2 + vis(&auto);
-        let rem = w.saturating_sub(lead_w + 1);
-        if rem < 4 {
-            return format!("  {astyle}{auto}{RST}");
-        }
+        let mut rest = String::new();
         if self.enhancing.is_some() {
-            let msg = trunc("✦ enhancing your prompt… · ctrl+g cancels", rem.saturating_sub(3));
-            return format!("  {astyle}{auto}{RST}{PLUM_FAINT} · {RST}{ORCHID}{msg}{RST}");
-        }
-        if self.scroll > 0 {
-            let sc = format!("↑ {} line{}", self.scroll, if self.scroll == 1 { "" } else { "s" });
-            let hint = " · PgDn/End";
-            let sc_disp = trunc(&sc, rem.saturating_sub(3));
-            let hint_disp = trunc(hint, rem.saturating_sub(3 + vis(&sc_disp)));
-            return format!("  {astyle}{auto}{RST}{PLUM_FAINT} · {RST}{ORCHID}{sc_disp}{RST}{PLUM_FAINT}{hint_disp}{RST}");
-        }
-        let expand_lbl = if self.expand_tools { "ctrl+e collapse" } else { "ctrl+e expand" };
-        let think_lbl = if self.expand { "ctrl+o hide think" } else { "ctrl+o think" };
-        let mut extra = String::new();
-        for hint in ["ctrl+p commands", "F2 status", "ctrl+r history", expand_lbl, think_lbl, "/undo", "@file"] {
-            if vis(&extra) + 3 + vis(hint) <= rem {
-                extra.push_str(" · ");
-                extra.push_str(hint);
+            rest = format!("{PLUM_FAINT} · {ORCHID}✦ enhancing your prompt…{RST}{PLUM_FAINT} · {RST}{}", quiet("ctrl+g cancel"));
+        } else {
+            let expand = if self.expand_tools { "ctrl+e collapse" } else { "ctrl+e expand" };
+            let think = if self.expand { "ctrl+o hide thinking" } else { "ctrl+o thinking" };
+            for hint in ["ctrl+p commands", "F2 status", "ctrl+r history", expand, think, "/undo", "@file"] {
+                if vis(&auto) + vis(&rest) + 3 + vis(hint) + 4 <= w {
+                    rest += &format!("{PLUM_FAINT} · {RST}{}", quiet(hint));
+                }
             }
         }
-        format!("  {astyle}{auto}{RST}{PLUM_FAINT}{extra}{RST}")
+        trunc_styled(&format!("  {auto}{rest}"), w)
     }
 
     /// What the open menu is filtered by, for highlighting it in the rows.
@@ -4047,6 +4197,7 @@ impl Ui {
                 _ => String::new(),
             };
             let row = glow::bar(&bg, &row, inner);
+            let row = if e.placeholder { row } else { touch(Hit::Menu(i), &row) };
             rows.push(if framed { glow::frame_row(&row, w, glow::thumb(i - first, shown, first, m.len())) } else { row });
         }
         rows
@@ -4055,15 +4206,11 @@ impl Ui {
     /// The bordered input box (or permission/reply modal) plus the caret's (row, col).
     fn input_box(&mut self, w: usize, max_h: usize) -> (Vec<String>, usize, usize) {
         let inner = w.saturating_sub(4).max(4);
-        let is_normal = self.ask.is_none() && self.reply.is_none();
-        let border = if let Some(ask) = &self.ask {
-            if ask.req.danger.is_some() {
-                // Subtle pulsing rose-red border on dangerous approval prompts.
-                let pulse = self.reduced_motion || (ask.shown_at.elapsed().as_millis() / 450) % 2 == 0;
-                if pulse { RED } else { PINK_GLOW }
-            } else {
-                YELLOW
-            }
+        let is_normal = !self.asking();
+        let border = if self.leaving.is_some() {
+            YELLOW
+        } else if let Some(ask) = &self.ask {
+            if ask.req.danger.is_some() { RED } else { YELLOW }
         } else if self.reply.is_some() {
             YELLOW
         } else if self.running || !self.input.is_empty() {
@@ -4084,7 +4231,54 @@ impl Ui {
         let mut rows: Vec<String> = vec![];
         let caret;
 
-        if let Some(ask) = &mut self.ask {
+        if let Some(exit) = &mut self.leaving {
+            let jobs = (self.jobs)();
+            let n = jobs.len();
+            let head = match n {
+                0 => "the background jobs have finished".into(),
+                1 => "1 background job is still running".into(),
+                _ => format!("{n} background jobs are still running"),
+            };
+            rows.push(row(format!("{BOLD}{LAVENDER}{head}{RST}"), vis(&head)));
+            let cancel = (2, "3. Cancel, stay in the session  (n / esc)");
+            let choices = match n {
+                0 => vec![(0, "1. Exit"), cancel],
+                1 => vec![(0, "1. Keep it running and exit  (k)"), (1, "2. Stop it and exit  (s)"), cancel],
+                _ => vec![(0, "1. Keep them running and exit  (k)"), (1, "2. Stop them and exit  (s)"), cancel],
+            };
+            if n == 0 && exit.sel == 1 {
+                exit.sel = 0;
+            }
+            if max_h >= choices.len() + 3 {
+                let mut room = max_h - choices.len() - 3;
+                let agents = crate::team::running() + crate::agent::bg_subagents_count() + crate::swarm::running();
+                let agents = match agents {
+                    0 => None,
+                    1 => Some("1 agent at work stops either way".to_string()),
+                    _ => Some(format!("{agents} agents at work stop either way")),
+                };
+                let agents = agents.filter(|_| room > 1);
+                room = room.saturating_sub(agents.iter().len()).min(5);
+                let shown = if n > room { room.saturating_sub(1) } else { n };
+                let more = (shown < n && room > 0).then(|| format!("and {} more", n - shown));
+                for (id, cmd) in &jobs[..shown] {
+                    let cmd = sanitize_raw(cmd).split_whitespace().collect::<Vec<_>>().join(" ");
+                    let cmd = trunc(&cmd, inner.saturating_sub(8 + id.to_string().len()));
+                    let line = format!("  {LAVENDER}job {id}{RST}  {PLUM_MUTED}{cmd}{RST}");
+                    rows.push(row(line.clone(), vis(&line)));
+                }
+                for note in more.iter().chain(&agents) {
+                    rows.push(row(format!("  {PLUM_MUTED}{note}{RST}"), 2 + vis(note)));
+                }
+                for (idx, label) in choices {
+                    rows.push(row(choice_row(idx, label, exit.sel == idx, false, inner), inner));
+                }
+            } else {
+                let keys = trunc("(k)eep running · (s)top · (n)o/esc cancel", inner);
+                rows.push(row(format!("{PLUM_MUTED}{keys}{RST}"), vis(&keys)));
+            }
+            caret = (1, 2);
+        } else if let Some(ask) = &mut self.ask {
             let dangerous = ask.req.danger.is_some();
             if let Some(reason) = &ask.req.danger {
                 let clean = sanitize_raw(reason);
@@ -4103,13 +4297,15 @@ impl Ui {
                 let end = if i + 1 == qs.len() && !q.ends_with('…') { "?" } else { "" };
                 rows.push(row(format!("{lead} {q}{end}"), 6 + vis(q) + end.len()));
             }
+            // Whether everything there is to approve is in the question already, as with a short command.
+            let asked = |text: &str| !text.contains('\n') && summary.ends_with(text) && !qs.last().is_some_and(|q| q.ends_with('…'));
 
             let use_selector = max_h >= rows.len() + choice_count + 2;
 
             if let Some(prev) = &ask.req.preview {
                 let clean_prev = sanitize_raw(prev);
                 let prev_owned: Vec<String> = clean_prev.lines().map(str::to_string).collect();
-                if !prev_owned.is_empty() {
+                if !prev_owned.is_empty() && !asked(clean_prev.trim_end()) {
                     let tail_rows = if use_selector { choice_count + 1 } else { 2 };
                     let chrome_used = rows.len() + 2 + tail_rows; // + borders, divider and choices/keys
                     let max_vis = 14usize.min(max_h.saturating_sub(chrome_used));
@@ -4128,17 +4324,13 @@ impl Ui {
                         let max_scroll = rendered_prev.len().saturating_sub(max_vis);
                         ask.scroll = ask.scroll.min(max_scroll);
                         let end = (ask.scroll + max_vis).min(rendered_prev.len());
-                        let div_txt = if rendered_prev.len() > max_vis {
-                            format!(
-                                "── preview ({}-{}/{} · PgUp/PgDn scroll) ──",
-                                ask.scroll + 1,
-                                end,
-                                rendered_prev.len()
-                            )
+                        let part = if rendered_prev.len() > max_vis {
+                            format!(" {}-{} of {} · PgUp/PgDn ", ask.scroll + 1, end, rendered_prev.len())
                         } else {
-                            "── preview ──".into()
+                            String::new()
                         };
-                        let div_txt = trunc(&div_txt, inner);
+                        let rule = "─".repeat(inner.saturating_sub(10 + vis(&part)));
+                        let div_txt = trunc(&format!("─ preview {rule}{part}"), inner);
                         rows.push(row(format!("{PLUM_FAINT}{div_txt}{RST}"), vis(&div_txt)));
                         for styled in &rendered_prev[ask.scroll..end] {
                             let sw = vis(styled);
@@ -4162,17 +4354,7 @@ impl Ui {
                     ]
                 };
                 for (idx, label, is_danger_yes) in choices {
-                    let disp = trunc(label, inner.saturating_sub(2));
-                    let dw = vis(&disp);
-                    if ask.sel == idx {
-                        let pad = " ".repeat(inner.saturating_sub(2 + dw));
-                        let tcol = if is_danger_yes { RED } else { LAVENDER };
-                        let line = format!("{BG_SELECT}{ORCHID}{BOLD}❯ {RST}{BG_SELECT}{tcol}{BOLD}{disp}{pad}{RST}");
-                        rows.push(row(line, 2 + dw + pad.len()));
-                    } else {
-                        let tcol = if is_danger_yes { RED } else { PLUM_MUTED };
-                        rows.push(row(format!("  {tcol}{disp}{RST}"), 2 + dw));
-                    }
+                    rows.push(row(choice_row(idx, label, ask.sel == idx, is_danger_yes, inner), inner));
                 }
             } else {
                 let keys_str = if dangerous {
@@ -4202,17 +4384,13 @@ impl Ui {
                     for (i, opt) in rp.options.iter().enumerate().skip(first).take(max_opts) {
                         let clean_opt = sanitize_raw(opt);
                         let disp = trunc(&clean_opt, inner.saturating_sub(2));
-                        if i == sel && self.input.is_empty() {
-                            let pad = " ".repeat(inner.saturating_sub(2 + vis(&disp)));
-                            rows.push(row(
-                                format!("{BG_SELECT}{ORCHID}{BOLD}▸ {LAVENDER}{disp}{pad}{RST}"),
-                                2 + vis(&disp) + pad.len(),
-                            ));
-                        } else if i == sel {
-                            rows.push(row(format!("{PLUM_MUTED}▸ {disp}{RST}"), 2 + vis(&disp)));
-                        } else {
-                            rows.push(row(format!("  {PLUM_MUTED}{disp}{RST}"), 2 + vis(&disp)));
-                        }
+                        // A typed answer goes before the list.
+                        let (bg, line) = match (i == sel, self.input.is_empty()) {
+                            (true, true) => (BG_SELECT, format!("{ACCENT}{BOLD}❯{RST} {LAVENDER}{BOLD}{disp}{RST}")),
+                            (true, false) => ("", format!("{PLUM_MUTED}❯ {disp}{RST}")),
+                            _ => ("", format!("  {PLUM_MUTED}{disp}{RST}")),
+                        };
+                        rows.push(row(touch(Hit::Answer(i), &glow::bar(bg, &line, inner)), inner));
                     }
                 }
             }
@@ -4239,8 +4417,8 @@ impl Ui {
             } else {
                 "↑/↓ select · enter submits · or type custom · esc declines"
             };
-            let keys = trunc(hint_str, inner);
-            rows.push(row(format!("{PLUM_MUTED}{keys}{RST}"), vis(&keys)));
+            let keys = hints(hint_str, " · ", LAVENDER, PLUM_MUTED);
+            rows.push(row(keys, vis(hint_str)));
         } else if self.input.is_empty() {
             let hint = trunc(
                 if self.running {
@@ -4262,13 +4440,16 @@ impl Ui {
                 &self.images,
             );
             let first = cr.saturating_sub(max_in - 1).min(lines.len().saturating_sub(max_in));
+            self.composer = (0, first, inner.saturating_sub(2).max(1));
             for (i, l) in lines.iter().enumerate().skip(first).take(max_in) {
                 let lead = if i == 0 { format!("{ACCENT}{BOLD}❯{RST} ") } else { "  ".into() };
                 rows.push(row(lead + l, 2 + vis(l)));
             }
             caret = (1 + cr - first, 4 + cc);
         }
-        let label = if self.ask.is_some() {
+        let label = if self.leaving.is_some() {
+            format!("{border}{BOLD}exit{RST}")
+        } else if self.ask.is_some() {
             format!("{border}{BOLD}permission{RST}")
         } else if self.reply.is_some() {
             format!("{border}{BOLD}question{RST}")
@@ -4276,7 +4457,7 @@ impl Ui {
             let mut tail = self.o.effort.as_ref().map(|e| format!(" · {e}")).unwrap_or_default();
             tail += if self.o.fast { " · fast" } else { "" };
             let name = trunc(&sanitize_raw(&self.o.model), w.saturating_sub(10 + vis(&tail)).max(1));
-            format!("{ACCENT}◉{RST} {BOLD}{LAVENDER}{name}{RST}{PLUM_MUTED}{tail}{RST}")
+            touch(MODELS, &format!("{ACCENT}◉{RST} {BOLD}{LAVENDER}{name}{RST}{PLUM_MUTED}{tail}{RST}"))
         };
         let orbiting = (is_normal && self.running && !self.reduced_motion).then(|| self.started.elapsed().as_secs_f64());
         glow::close_box(&mut rows, w, border, &label, orbiting);
@@ -4285,7 +4466,7 @@ impl Ui {
 
     /// Seconds on the welcome atom's clock; reduced motion holds it at one moment.
     fn boot_time(&self) -> f64 {
-        if self.reduced_motion { 6.5 } else { self.boot_at.elapsed().as_secs_f64() }
+        if self.reduced_motion { 6.5 } else { self.boot_at.elapsed().as_secs_f64() + self.spin.ahead }
     }
 
     fn welcome_rows(&self, w: usize, rows: usize) -> Vec<String> {
@@ -4356,8 +4537,8 @@ impl Ui {
 
         let mut block: Vec<String> = Vec::new();
         let atom_pad = " ".repeat(w.saturating_sub(atom_cols) / 2);
-        for line in render_ascii_atom(atom_cols, atom_rows, t_secs, boot_p) {
-            let row = format!("{atom_pad}{line}");
+        for line in render_ascii_atom(atom_cols, atom_rows, t_secs, boot_p, self.spin.lean) {
+            let row = format!("{atom_pad}{}", touch(Hit::Atom, &line));
             block.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
         }
 
@@ -4371,7 +4552,8 @@ impl Ui {
         }
 
         // Where atom is running and what to try, resolving out of noise as it starts.
-        let info = |text: &str, late: f64| glow::decode(text, (t_secs / 0.7 - late).clamp(0.0, 1.0));
+        let settled = |late: f64| (t_secs / 0.7 - late).clamp(0.0, 1.0);
+        let info = |text: &str, late: f64| glow::decode(text, settled(late));
         let model = trunc(&model_full, w.saturating_sub(12 + ver.len()));
         let mut place = format!("{}{}", self.cwd, branch_str.unwrap_or_default());
         if self.models_loading {
@@ -4380,12 +4562,15 @@ impl Ui {
             place += &format!(" · {} context", k(self.stats.limit));
         }
         let place = trunc(&place, w.saturating_sub(2));
-        let tips = ["/review", "/map", "/lottery", "@file", "!cmd"];
+        let tips = trunc("/review   /map   /lottery   @file   !cmd", w.saturating_sub(2));
+        // They can be clicked once they are readable.
+        let tips = if settled(0.8) < 1.0 { format!("{PLUM_FAINT}{}{RST}", info(&tips, 0.8)) } else { hints(&tips, "   ", PLUM_FAINT, PLUM_FAINT) };
+        let model = touch(MODELS, &format!("{ACCENT}{BOLD}{}{RST}", info(&model, 0.2)));
         let lines = [
-            format!("{BOLD}{LAVENDER}atom{RST} {PLUM_MUTED}v{ver} ·{RST} {ACCENT}{BOLD}{}{RST}", info(&model, 0.2)),
+            format!("{BOLD}{LAVENDER}atom{RST} {PLUM_MUTED}v{ver} ·{RST} {model}"),
             format!("{PLUM_MUTED}{}{RST}", info(&place, 0.5)),
             String::new(),
-            format!("{PLUM_FAINT}{}{RST}", info(&trunc(&tips.join("   "), w.saturating_sub(2)), 0.8)),
+            tips,
         ];
         let room = rows.saturating_sub(block.len());
         block.extend(lines.into_iter().take(if room == 3 { 2 } else { room }).map(|l| center(l.clone(), vis(&l))));
@@ -4401,17 +4586,26 @@ impl Ui {
 
     /// The visible transcript rows, re-rendering only items that changed.
     fn viewport(&mut self, w: usize, rows: usize) -> Vec<String> {
-        self.click_rows.clear();
+        self.view_rows.clear();
         if self.items.is_empty() {
-            self.last_total = 0;
-            self.scroll = 0;
+            (self.scroll, self.scroll_max, self.glide, self.anchor, self.hold) = (0, 0, 0.0, None, None);
+            // There is nothing to select.
+            (self.view_map.start, self.view_map.rows, self.view_map.width) = (0, 0, 0);
+            if !self.reduced_motion {
+                let off = |at: usize, len: usize| (2.0 * at as f64 / len.max(1) as f64 - 1.0).clamp(-1.0, 1.0);
+                let pull = self.pointer.at.map_or((0.0, 0.0), |(x, y)| (off(x, w), off(y.saturating_sub(self.view_map.top), rows)));
+                self.spin.turn(self.attended(), pull);
+            }
             return self.welcome_rows(w, rows);
         }
 
         // Reveal streamed text at an even pace on safe word/newline boundaries.
         let dt = self.last_reveal.elapsed().as_secs_f64().min(0.1);
         self.last_reveal = Instant::now();
+        // The last column is the scrollbar's.
+        let iw = w.saturating_sub(1).max(1);
         let last = self.items.len() - 1;
+        let mut after_note = false;
         for (index, it) in self.items.iter_mut().enumerate() {
             let len = it.text_len();
             if it.shown < len {
@@ -4422,75 +4616,113 @@ impl Ui {
                     _ => "",
                 };
                 it.shown = if self.reduced_motion { len } else { snap_reveal(text, raw_target) };
+                self.revealed_at = Some(self.last_reveal);
                 it.w = 0;
             }
-            // Expire brief 350ms tool-completion pulse cleanly with one final settled render.
-            if it.done_at.is_some_and(|t| t.elapsed() >= TOOL_FLASH_DURATION) {
-                it.done_at = None;
-                it.w = 0;
+            // Cooled down: one last render in the resting colours.
+            if it.done_at.is_some_and(|t| t.elapsed() >= TOOL_COOL) {
+                (it.done_at, it.w) = (None, 0);
             }
-            if it.w != w || it.live() || it.animating() {
+            let note = matches!(it.kind, Kind::Note(_) | Kind::Error(_));
+            if it.w != iw || it.live() || it.animating() {
                 let flipped = it.flipped;
-                render_item(it, w, self.expand ^ flipped, self.expand_tools ^ flipped);
-                it.w = w;
+                render_item(it, iw, self.expand ^ flipped, self.expand_tools ^ flipped);
+                // Notes in a row stay together.
+                if note && !after_note {
+                    it.lines.insert(0, String::new());
+                }
+                it.w = iw;
             }
+            after_note = note;
             // A finished reply is drawn from `lines`; its streaming rows would be a second copy.
             if (index < last || !self.running) && !it.revealing() {
                 it.cache = None;
             }
         }
-        let total: usize = self.items.iter().map(|i| i.lines.len()).sum();
-        // Keep viewport anchored smoothly when content grows OR shrinks (collapse / resize wider).
-        if self.scroll > 0 {
-            if total > self.last_total {
-                self.scroll += total - self.last_total;
-            } else if total < self.last_total {
-                self.scroll = self.scroll.saturating_sub(self.last_total - total);
-            }
-        }
-        self.last_total = total;
-        self.scroll = self.scroll.min(total.saturating_sub(rows));
-        let end = total - self.scroll;
-        let start = end.saturating_sub(rows);
-        (self.view_map.start, self.view_map.rows) = (start, rows);
+        let shown = self.place(iw, rows, dt);
+        let start = self.view_map.start;
+
         let mut out = Vec::with_capacity(rows);
         let mut at = 0;
-        let mut heading = None;
         for (index, it) in self.items.iter().enumerate() {
-            let n = it.lines.len();
-            match &it.kind {
-                Kind::Group { .. } => heading = it.lines.last(),
-                Kind::Tool { grouped: true, .. } => {}
-                _ => heading = None,
+            let left = (start + rows).saturating_sub(at.max(start));
+            for (line, text) in it.lines.iter().enumerate().skip(start.saturating_sub(at)).take(left) {
+                out.push(text.clone());
+                self.view_rows.push(Some((index, line)));
             }
-            // Keep the task visible when its calls fill the live viewport.
-            if at + n > start && at <= start && self.scroll == 0 && rows > 1
-                && matches!(it.kind, Kind::Tool { grouped: true, .. })
-                && let Some(title) = heading
-            {
-                out.push(title.clone());
-                self.click_rows.push(None);
-            }
-            if at + n > start {
-                for (j, l) in it.lines.iter().enumerate() {
-                    if (start..end).contains(&(at + j)) {
-                        out.push(l.clone());
-                        let clickable = matches!(it.kind, Kind::Tool { .. } | Kind::Think { .. }) && !l.is_empty();
-                        self.click_rows.push(clickable.then_some(index));
-                    }
-                }
-            }
-            at += n;
-            if at >= end {
+            at += it.lines.len();
+            if at >= start + rows {
                 break;
             }
         }
-        if out.len() > rows {
-            out.remove(1); // Keep the newest call below the pinned heading.
-            self.click_rows.remove(1);
+        // Keep the task visible when its calls fill the live viewport.
+        if shown == 0
+            && rows > 1
+            && let Some(&Some((item, _))) = self.view_rows.first()
+            && matches!(self.items[item].kind, Kind::Tool { grouped: true, .. })
+            && let Some(group) = self.items[..item].iter().rposition(|it| matches!(it.kind, Kind::Group { .. }))
+            && let Some(title) = self.items[group].lines.last()
+        {
+            out[0] = title.clone();
+            self.view_rows[0] = Some((group, self.items[group].lines.len() - 1));
         }
         out.resize(rows, String::new());
+        self.view_rows.resize(rows, None);
+        for (y, row) in out.iter_mut().enumerate() {
+            let hit = self.view_rows[y].map(|(i, _)| i).filter(|&i| !row.is_empty() && self.items[i].folds());
+            if hit.is_some() || self.scroll_max > 0 {
+                row.push_str(&format!("{RST}{}", " ".repeat(iw.saturating_sub(vis(row)))));
+            }
+            if let Some(i) = hit {
+                *row = touch(Hit::Item(i), row);
+            }
+            if self.scroll_max > 0 {
+                row.push_str(&self.bar_cell(y));
+            }
+        }
         out
+    }
+
+    /// Settles which transcript lines are in view after what changed since the last frame, and
+    /// moves a glide on by `dt`. Returns how many rows are hidden below.
+    fn place(&mut self, iw: usize, rows: usize, dt: f64) -> usize {
+        let above = |item: usize| self.items[..item].iter().map(|it| it.lines.len()).sum::<usize>();
+        let max = above(self.items.len()).saturating_sub(rows);
+        let known = |item: usize| item < self.items.len();
+        if let Some((item, line, row)) = self.hold.take().filter(|h| known(h.0)) {
+            // A clicked entry stays under the pointer, unless what it opened needs the room.
+            let grouped = |it: &&Item| matches!(it.kind, Kind::Tool { grouped: true, .. });
+            let calls = if matches!(self.items[item].kind, Kind::Group { .. }) { self.items[item + 1..].iter().take_while(grouped).count() } else { 0 };
+            let kept = (above(item) + line.min(self.items[item].lines.len().saturating_sub(1))).saturating_sub(row).min(max);
+            let title = above(item) + usize::from(self.items[item].lines.first().is_some_and(String::is_empty));
+            let top = above(item + 1 + calls).saturating_sub(rows).min(title).clamp(kept, max);
+            self.scroll = max - top;
+            self.glide = if self.reduced_motion { 0.0 } else { (top - kept) as f64 };
+        } else if let Some(a) = self.anchor.filter(|a| self.scroll > 0 && known(a.item)) {
+            // Scrolled away from the end: the same line stays at the top, whatever changes around it.
+            let n = self.items[a.item].lines.len();
+            let line = if self.view_map.width != iw { a.line * n / a.of.max(1) } else { a.line.min(n.saturating_sub(1)) };
+            self.scroll = (max + self.scroll).saturating_sub(above(a.item) + line + a.scroll);
+        }
+        self.scroll = self.scroll.min(max);
+        self.glide *= (-dt.min(FRAME.as_secs_f64()) / 0.045).exp();
+        if self.glide.abs() < 0.5 {
+            self.glide = 0.0;
+        }
+        let shown = ((self.scroll as f64 + self.glide).round().max(0.0) as usize).min(max);
+        (self.view_map.start, self.view_map.rows, self.view_map.width, self.scroll_max) = (max - shown, rows, iw, max);
+
+        self.anchor = None;
+        let mut line = max - self.scroll;
+        for (item, it) in self.items.iter().enumerate() {
+            let of = it.lines.len();
+            if line < of {
+                self.anchor = Some(Anchor { item, line, of, scroll: self.scroll });
+                break;
+            }
+            line -= of;
+        }
+        shown
     }
 }
 
@@ -4714,87 +4946,69 @@ fn find_finalize_cut(tail: &str) -> Option<usize> {
     last_safe
 }
 
-fn render_item(it: &mut Item, w: usize, expand: bool, expand_tools: bool) {
-    let tw = w.saturating_sub(2).max(1);
-    match &it.kind {
-        Kind::Text(t) => {
-            let visible = upto(t, it.shown);
-            // Incremental paragraph caching for O(1) streaming renders.
-            let cache_ok = it
-                .cache
-                .as_ref()
-                .is_some_and(|c| c.w == w && c.expand == expand && c.prefix_bytes <= visible.len());
-            if !cache_ok {
-                it.cache = Some(StreamCache {
-                    prefix_lines: Vec::new(),
-                    prefix_bytes: 0,
-                    w,
-                    expand,
-                });
-            }
-            let cache = it.cache.as_mut().unwrap();
-            let tail = &visible[cache.prefix_bytes..];
-            if let Some(cut) = find_finalize_cut(tail) {
-                let chunk = &tail[..cut];
-                // `chunk` always ends with '\n'; split without losing the trailing blank separator row(s).
-                let clean = sanitize_raw(&chunk[..chunk.len() - 1]);
-                let lines: Vec<&str> = clean.split('\n').collect();
-                let rendered = render_md_lines(&lines, tw);
-                if cache.prefix_lines.is_empty() {
-                    cache.prefix_lines.push(String::new());
-                }
-                for r in rendered {
-                    let lead = if cache.prefix_lines.len() == 1 {
-                        format!("{ACCENT}{BOLD}●{RST} ")
-                    } else {
-                        "  ".into()
-                    };
-                    cache.prefix_lines.push(lead + &r);
-                }
-                cache.prefix_bytes += cut;
-            }
-            let active_raw = &visible[cache.prefix_bytes..];
-            let active_clean = sanitize_raw(active_raw.trim_end_matches('\n'));
-            let active_lines: Vec<&str> = active_clean.split('\n').collect();
-            let active_rendered = render_md_lines(&active_lines, tw);
+/// What an entry's first row and the rows under it start with: its mark in column 2 and the text
+/// in column 4, or two columns less in a narrow window.
+fn leads(mark: &str, w: usize) -> (String, String) {
+    let edge = " ".repeat(text_at(w) - 2);
+    (aside(&format!("{edge}{mark}{RST} ")), aside(&format!("{edge}  ")))
+}
 
-            let mut v = if cache.prefix_lines.is_empty() {
-                let mut v = Vec::with_capacity(active_rendered.len() + 1);
-                v.push(String::new());
-                v
-            } else {
-                let mut v = Vec::with_capacity(cache.prefix_lines.len() + active_rendered.len());
-                v.extend(cache.prefix_lines.iter().cloned());
-                v
-            };
-            for r in active_rendered {
-                let lead = if v.len() == 1 {
-                    format!("{ACCENT}{BOLD}●{RST} ")
-                } else {
-                    "  ".into()
-                };
-                v.push(lead + &r);
-            }
-            // Glowing orchid typing cursor strictly while text is still streaming/revealing.
-            if it.shown < t.len() && v.len() > 1 {
-                if let Some(last) = v.last_mut() {
-                    if vis(last) < w {
-                        last.push_str(&format!("{ORCHID}{BOLD}▍{RST}"));
-                    }
-                }
-            }
-            if expand_tools && matches!(it.kind, Kind::Tool { grouped: true, .. }) {
-        for (i, line) in v.iter_mut().skip(1).enumerate() {
-            let indent = if i == 0 { "  ↳ " } else { "    " };
-            *line = trunc_styled(&format!("{indent}{line}"), w);
+fn text_at(w: usize) -> usize {
+    if w < 60 { 2 } else { 4 }
+}
+
+/// Ties a row to the title above it, bending into the last one.
+fn rail(last: bool) -> String {
+    aside(&format!("  {PLUM_FAINT}{}{RST} ", if last { '╰' } else { '│' }))
+}
+
+fn render_item(it: &mut Item, w: usize, expand: bool, expand_tools: bool) {
+    let Kind::Text(t) = &it.kind else {
+        it.lines = render(&it.kind, w, it.shown, it.done_at, expand, expand_tools);
+        return;
+    };
+    let tw = w.saturating_sub(text_at(w)).max(1);
+    let (first, rest) = leads(&format!("{ACCENT}{BOLD}●"), w);
+    let visible = upto(t, it.shown);
+    // Incremental paragraph caching for O(1) streaming renders.
+    let cache_ok = it
+        .cache
+        .as_ref()
+        .is_some_and(|c| c.w == w && c.expand == expand && c.prefix_bytes <= visible.len());
+    if !cache_ok {
+        it.cache = Some(StreamCache {
+            prefix_lines: vec![String::new()],
+            prefix_bytes: 0,
+            w,
+            expand,
+        });
+    }
+    let cache = it.cache.as_mut().unwrap();
+    let add = |v: &mut Vec<String>, rendered: Vec<String>| {
+        for r in rendered {
+            v.push(format!("{}{r}", if v.len() == 1 { &first } else { &rest }));
         }
+    };
+    let tail = &visible[cache.prefix_bytes..];
+    if let Some(cut) = find_finalize_cut(tail) {
+        // The chunk always ends with '\n'; split without losing the trailing blank separator row(s).
+        let clean = sanitize_raw(&tail[..cut - 1]);
+        let lines: Vec<&str> = clean.split('\n').collect();
+        add(&mut cache.prefix_lines, render_md_lines(&lines, tw));
+        cache.prefix_bytes += cut;
+    }
+    let active = sanitize_raw(visible[cache.prefix_bytes..].trim_end_matches('\n'));
+    let lines: Vec<&str> = active.split('\n').collect();
+    let mut v = cache.prefix_lines.clone();
+    add(&mut v, render_md_lines(&lines, tw));
+    // A cursor strictly while text is still being revealed.
+    if it.shown < t.len()
+        && let Some(last) = v.last_mut()
+        && vis(last) < w
+    {
+        last.push_str(&format!("{ACCENT}{BOLD}▍{RST}"));
     }
     it.lines = v;
-        }
-        _ => {
-            it.lines = render(&it.kind, w, it.shown, it.done_at, expand, expand_tools);
-        }
-    }
 }
 
 fn render(
@@ -4805,134 +5019,66 @@ fn render(
     expand: bool,
     expand_tools: bool,
 ) -> Vec<String> {
-    let tw = w.saturating_sub(2).max(1);
+    let tw = w.saturating_sub(text_at(w)).max(1);
     let mut v = vec![];
     match k {
         Kind::Think { text, start, end } => {
             let secs = end.unwrap_or_else(Instant::now).duration_since(*start).as_secs_f32();
-            let raw_body = upto(text, shown).trim();
-            let body = sanitize_raw(raw_body);
+            let body = sanitize_raw(upto(text, shown).trim());
+            // Under the title, beside a rail.
+            let bw = w.saturating_sub(4).max(1);
             match end {
                 // Short silent thinking isn't worth a line.
                 Some(_) if body.is_empty() && secs < 1.5 => return v,
                 None => {
-                    let rows: Vec<String> = body
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .flat_map(|l| wrap(l, tw.saturating_sub(2)))
-                        .collect();
+                    let rows: Vec<String> = body.lines().filter(|l| !l.trim().is_empty()).flat_map(|l| wrap(l, bw)).collect();
                     let ms = start.elapsed().as_millis();
                     v.push(String::new());
-                    let label = trunc(&format!("Thinking… {secs:.0}s"), w.saturating_sub(6));
-                    let shim = if still() { format!("{LAVENDER}{label}{RST}") } else { shimmer_text(&label, ms, dim(0.15), glow::WHITE) };
-                    let hdr = format!("{} {shim}", mini_atom(ms));
-                    v.push(if vis(&hdr) > w { trunc_styled(&hdr, w) } else { hdr });
+                    let label = trunc(&format!("Thinking… {secs:.0}s"), bw);
+                    let label = if still() { format!("{LAVENDER}{label}{RST}") } else { shimmer_text(&label, ms, dim(0.15), glow::WHITE) };
+                    v.push(trunc_styled(&format!("{}{label}", aside(&format!("{} ", mini_atom(ms)))), w));
                     let from = if expand { 0 } else { rows.len().saturating_sub(4) };
-                    for r in &rows[from..] {
-                        let line = format!("  {PLUM_FAINT}│{RST} {PLUM_MUTED}{ITALIC}{r}");
-                        v.push(if vis(&line) > w { trunc_styled(&line, w) } else { line });
-                    }
+                    v.extend(rows[from..].iter().map(|r| trunc_styled(&format!("{}{PLUM_MUTED}{ITALIC}{r}{RST}", rail(false)), w)));
                 }
                 Some(_) => {
                     let hint = if body.is_empty() || expand { "" } else { " · ctrl+o to expand" };
+                    let title = trunc(&format!("Thought for {secs:.0}s"), tw);
+                    let hint = trunc(hint, tw.saturating_sub(vis(&title)));
                     v.push(String::new());
-                    let title = format!("✻ Thought for {secs:.0}s");
-                    let hdr = if hint.is_empty() {
-                        format!("{PLUM_MUTED}{}{RST}", trunc(&title, w))
-                    } else {
-                        let t_disp = trunc(&title, w);
-                        let h_disp = trunc(hint, w.saturating_sub(vis(&t_disp)));
-                        format!("{PLUM_MUTED}{t_disp}{RST}{PLUM_FAINT}{h_disp}{RST}")
-                    };
-                    v.push(hdr);
+                    v.push(format!("{}{PLUM_MUTED}{title}{PLUM_FAINT}{hint}{RST}", leads(&format!("{PLUM_MUTED}✻"), w).0));
                     if expand && !body.is_empty() {
                         // Preserve paragraph blank lines and render Markdown inside expanded thinking!
-                        for r in render_md(&body, tw.saturating_sub(2)) {
-                            if vis(&r) == 0 {
-                                v.push(format!("  {PLUM_FAINT}│{RST}"));
-                            } else {
-                                let line = format!("  {PLUM_FAINT}│{RST} {DIM}{r}");
-                                v.push(if vis(&line) > w { trunc_styled(&line, w) } else { line });
-                            }
-                        }
+                        v.extend(render_md(&body, bw).iter().map(|r| trunc_styled(&format!("{}{DIM}{r}{RST}", rail(false)), w)));
                     }
                 }
             }
         }
         Kind::User(t) => {
             let clean = sanitize_raw(t);
-            let card_w = w.saturating_sub(1).max(4).min(w);
-            let inner_w = card_w.saturating_sub(5).max(1);
+            let mut rows: Vec<String> = clean.lines().flat_map(|l| wrap(l, w.saturating_sub(5).max(1))).collect();
+            rows.resize(rows.len().max(1), String::new());
             v.push(String::new());
-            let mut first = true;
-            for l in clean.lines() {
-                for r in wrap(l, inner_w) {
-                    let plain_line = strip_ansi(&r);
-                    let lw_line = vis(&plain_line);
-                    let pad = " ".repeat(card_w.saturating_sub(4 + lw_line));
-                    let row = if first {
-                        first = false;
-                        format!(
-                            "{VIOLET}{BOLD}┃{RST}{BG_VELVET} {ORCHID}{BOLD}❯{RST}{BG_VELVET} {LAVENDER}{BOLD}{plain_line}{pad}{RST}"
-                        )
-                    } else {
-                        format!("{VIOLET_DEEP}┃{RST}{BG_VELVET}   {LAVENDER}{BOLD}{plain_line}{pad}{RST}")
-                    };
-                    v.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
-                }
-            }
-            if first {
-                let pad = " ".repeat(card_w.saturating_sub(4));
-                v.push(format!(
-                    "{VIOLET}{BOLD}┃{RST}{BG_VELVET} {ORCHID}{BOLD}❯{RST}{BG_VELVET} {pad}{RST}"
-                ));
+            for (i, r) in rows.iter().enumerate() {
+                let (edge, mark) = if i == 0 { (VIOLET, '❯') } else { (VIOLET_DEEP, ' ') };
+                let lead = aside(&format!("{edge}{BOLD}┃{RST} {ACCENT}{BOLD}{mark}{RST} "));
+                v.push(glow::bar(BG_VELVET, &format!("{lead}{LAVENDER}{}{RST}", strip_ansi(r)), w));
             }
         }
-        Kind::Text(t) => {
-            v.push(String::new());
-            let clean = sanitize_raw(upto(t, shown).trim_end_matches('\n'));
-            for r in render_md(&clean, tw) {
-                let lead = if v.len() == 1 {
-                    format!("{ACCENT}{BOLD}●{RST} ")
-                } else {
-                    "  ".into()
-                };
-                v.push(lead + &r);
-            }
-            if shown < t.len() && v.len() > 1 {
-                if let Some(last) = v.last_mut() {
-                    if vis(last) < w {
-                        last.push_str(&format!("{ORCHID}{BOLD}▍{RST}"));
-                    }
-                }
-            }
+        Kind::Text(_) => unreachable!("drawn by render_item"),
+        Kind::Tool { grouped: true, name, input, wait, start, done, .. } if !expand_tools => {
+            v.push(member_line(name, input, wait.as_ref(), *start, done.as_ref(), w));
         }
-        Kind::Tool { grouped: true, name, input, wait, done, .. } if !expand_tools => {
-            let state = match (wait, done) {
-                (Some(st), _) => state_text(st),
-                (_, Some((true, _))) => "✓",
-                (_, Some((false, _))) => "✗",
-                _ => "running",
-            };
-            let arg = sanitize_raw(&tool_arg(name, input)).into_owned();
-            let mut line = format!("  {PLUM_MUTED}↳ {state} {}({arg})", tool_title(name));
-            if let Some((false, output)) = done && let Some(reason) = output.lines().next() {
-                line.push_str(": ");
-                line.push_str(&sanitize_raw(reason));
-            }
-            v.push(trunc_styled(&format!("{line}{RST}"), w));
-        }
-        Kind::Tool { name, input, wait: Some(st), .. } => {
-            v.push(String::new());
+        // A call opened inside its group stays on its row.
+        Kind::Tool { name, input, wait: Some(st), grouped, .. } => {
+            v.extend((!grouped).then(String::new));
             v.push(wait_line(name, input, st, w));
         }
         Kind::Group { label, start, stats } => {
             v.push(String::new());
-            let summary = group_line(*start, stats, w, expand_tools);
-            v.push(trunc_styled(&format!("{BOLD}{LAVENDER}{label}{RST} · {summary}"), w));
+            v.push(group_line(label, *start, stats, w, expand_tools));
         }
-        Kind::Tool { name, input, start, dur, tail, done, .. } => {
-            v.push(String::new());
+        Kind::Tool { name, input, start, dur, tail, done, grouped, .. } => {
+            v.extend((!grouped).then(String::new));
             v.extend(tool_lines_ex(
                 name,
                 input,
@@ -4946,15 +5092,15 @@ fn render(
             ));
         }
         Kind::Note(s) => {
-            let clean = sanitize_raw(s);
-            for r in clean.lines().flat_map(|l| wrap(l, tw)) {
-                v.push(format!("  {PLUM_MUTED}{r}"));
+            let (first, rest) = leads(&format!("{PLUM_FAINT}·"), w);
+            for r in sanitize_raw(s).lines().flat_map(|l| wrap(l, tw)) {
+                v.push(format!("{}{PLUM_MUTED}{r}{RST}", if v.is_empty() { &first } else { &rest }));
             }
         }
         Kind::Error(s) => {
-            let clean = sanitize_raw(s);
-            for r in clean.lines().take(20).flat_map(|l| wrap(l, tw.saturating_sub(2))) {
-                v.push(format!("  {RED}{BOLD}✗{RST} {RED}{r}"));
+            let (first, rest) = leads(&format!("{RED}{BOLD}✗"), w);
+            for r in sanitize_raw(s).lines().take(20).flat_map(|l| wrap(l, tw)) {
+                v.push(format!("{}{RED}{r}{RST}", if v.is_empty() { &first } else { &rest }));
             }
         }
     }
@@ -5068,7 +5214,7 @@ fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<
         } else if l.starts_with('-') {
             let gutter = if show_gutter {
                 let n = old_ln.map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
-                format!("{RED}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}")
+                aside(&format!("{RED}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}"))
             } else {
                 String::new()
             };
@@ -5082,7 +5228,7 @@ fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<
         } else if l.starts_with('+') {
             let gutter = if show_gutter {
                 let n = new_ln.map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
-                format!("{GREEN}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}")
+                aside(&format!("{GREEN}{DIM}{n}{RST}{PLUM_FAINT} │ {RST}"))
             } else {
                 String::new()
             };
@@ -5096,7 +5242,7 @@ fn render_diff_card_lines(diff_lines: &[String], lw: usize, cap: usize) -> (Vec<
         } else {
             let gutter = if show_gutter {
                 let n = new_ln.or(old_ln).map_or_else(|| "    ".into(), |v| format!("{v:>4}"));
-                format!("{PLUM_FAINT}{n} │ {RST}")
+                aside(&format!("{PLUM_FAINT}{n} │ {RST}"))
             } else {
                 String::new()
             };
@@ -5420,7 +5566,7 @@ fn tool_lines_ex(
     w: usize,
     expand_tools: bool,
 ) -> Vec<String> {
-    let lw = w.saturating_sub(6).max(1);
+    let lw = w.saturating_sub(4).max(1);
     let mut body: Vec<String> = Vec::new();
     let mut pill: String = String::new();
 
@@ -5428,12 +5574,8 @@ fn tool_lines_ex(
         None => {
             let clean_tail = sanitize_raw(tail);
             let lines: Vec<&str> = clean_tail.lines().collect();
-            for l in lines.iter().skip(lines.len().saturating_sub(6)) {
+            for l in lines.iter().skip(lines.len().saturating_sub(if expand_tools { 24 } else { 6 })) {
                 body.push(format!("{PLUM_MUTED}{}{RST}", trunc(l, lw)));
-            }
-            if !lines.is_empty() {
-                let pcol = fg_rgb(spectrum(start.elapsed().as_secs_f64() * 0.6));
-                body.push(format!("{pcol}⋯{RST} {PLUM_FAINT}streaming output{RST}"));
             }
         }
         Some((true, out)) if name == "edit" => {
@@ -5505,7 +5647,7 @@ fn tool_lines_ex(
                 let cut = trunc(l, code_w);
                 let hl = highlight_code_line(&cut, lang);
                 if show_gutter {
-                    body.push(format!("{PLUM_FAINT}{:>4} │ {RST}{hl}", idx + 1));
+                    body.push(aside(&format!("{PLUM_FAINT}{:>4} │ {RST}", idx + 1)) + &hl);
                 } else {
                     body.push(hl);
                 }
@@ -5530,14 +5672,9 @@ fn tool_lines_ex(
             if !clean_out.starts_with('(') {
                 pill = format!("{PLUM_MUTED}{n} line{}{RST}", if n == 1 { "" } else { "s" });
             }
-            if !expand_tools {
-                let msg = if clean_out.starts_with('(') {
-                    trunc(&clean_out, lw)
-                } else {
-                    trunc(&format!("{n} lines · ctrl+e to view"), lw)
-                };
-                body.push(format!("{PLUM_MUTED}{msg}{RST}"));
-            } else {
+            if clean_out.starts_with('(') {
+                body.push(format!("{PLUM_MUTED}{}{RST}", trunc(clean_out.lines().next().unwrap_or(""), lw)));
+            } else if expand_tools {
                 let lines: Vec<&str> = clean_out.lines().collect();
                 for l in lines.iter().take(80) {
                     body.push(format!("{DIM}{}{RST}", trunc(l, lw)));
@@ -5703,9 +5840,6 @@ fn tool_lines_ex(
             }
         }
         Some((ok, out)) => {
-            if !*ok {
-                pill = format!("{RED}✗ error{RST}");
-            }
             let clean_out = sanitize_raw(out);
             let col = if *ok { DIM } else { RED };
             let lines: Vec<&str> = clean_out.lines().collect();
@@ -5721,11 +5855,9 @@ fn tool_lines_ex(
         }
     }
 
-    // Build header with semantic icon, shimmering title while running, 350ms completion glow, inline pill & duration.
+    // The state in column 0, the tool's icon in column 2 and its title in column 4.
     let (icon, icon_col) = tool_badge(name);
-    let flash = done_at.is_some_and(|t| t.elapsed() < TOOL_FLASH_DURATION);
     let title = trunc(&tool_title(name), w.saturating_sub(12).max(4));
-
     let dur_str = match done {
         None => format!("{}s", start.elapsed().as_secs()),
         Some(_) => dur.map(fmt_dur).unwrap_or_default(),
@@ -5736,46 +5868,30 @@ fn tool_lines_ex(
         (true, false) => format!("  {PLUM_FAINT}{dur_str}{RST}"),
         (false, false) => format!("  {pill} {PLUM_FAINT}· {dur_str}{RST}"),
     };
-    let meta_w = vis(&meta);
-    let icon_w = vis(icon);
-    let prefix_w = 2 + icon_w + 1 + vis(&title) + 2; // "<st> <icon> <title>()"
-    let sum = tool_arg(name, input);
-    let arg_raw = sanitize_raw(&sum);
-    let arg_budget = w.saturating_sub(prefix_w + meta_w);
-    let arg = trunc(&arg_raw, arg_budget);
+    let arg = trunc(&sanitize_raw(&tool_arg(name, input)), w.saturating_sub(6 + vis(&title) + vis(&meta)));
 
-    let head = match done {
-        None => {
-            let ms = start.elapsed().as_millis();
-            let f = spin(ms);
-            let scol = fg_rgb(spectrum((ms as f64) / 2000.0));
-            let shim_title = if still() { format!("{LAVENDER}{title}{RST}") } else { shimmer_text(&title, ms, (196, 152, 255), (252, 240, 255)) };
-            format!("{scol}{f}{RST} {icon_col}{icon}{RST} {BOLD}{shim_title}{PLUM_MUTED}({arg}){RST}{meta}")
-        }
-        Some((ok, _)) => {
-            let (st_glyph, st_col) = if *ok {
-                if flash { ("✓", LAVENDER) } else { ("✓", GREEN) }
-            } else {
-                ("✗", RED)
-            };
-            let badge_col = if flash { LAVENDER } else { icon_col };
-            let title_col = if flash { ORCHID } else { LAVENDER };
-            format!(
-                "{st_col}{BOLD}{st_glyph}{RST} {badge_col}{icon}{RST} {BOLD}{title_col}{title}{RST}{PLUM_MUTED}({arg}){RST}{meta}"
-            )
-        }
+    // A finished call cools from its glow to its resting colours.
+    let cool = |rest: glow::Rgb| {
+        let t = done_at.map_or(1.0, |t| t.elapsed().as_secs_f64() / TOOL_COOL.as_secs_f64());
+        fg_rgb(lerp_rgb(hot(0.5), rest, ease_out_cubic(t)))
     };
-    let head = if vis(&head) > w { trunc_styled(&head, w) } else { head };
-
+    let (state, title) = match done {
+        None => (spinner(start), if still() { format!("{LAVENDER}{title}") } else { shimmer_text(&title, start.elapsed().as_millis(), dim(0.15), glow::WHITE) }),
+        Some((true, _)) => (format!("{}{BOLD}✓", cool((182, 203, 169))), format!("{}{title}", cool((242, 242, 242)))),
+        Some((false, _)) => (format!("{}{BOLD}✗", cool((231, 165, 165))), format!("{}{title}", cool((242, 242, 242)))),
+    };
+    let lead = aside(&format!("{state}{RST} {icon_col}{icon}{RST} "));
     let mut v = Vec::with_capacity(body.len() + 1);
-    v.push(head);
-    let last_idx = body.len().saturating_sub(1);
-    for (i, b) in body.into_iter().enumerate() {
-        let conn = if i == last_idx { "  └─ " } else { "  │  " };
-        let row = format!("{PLUM_FAINT}{conn}{RST}{b}{RST}");
-        v.push(if vis(&row) > w { trunc_styled(&row, w) } else { row });
-    }
+    v.push(trunc_styled(&format!("{lead}{BOLD}{title}{RST}{PLUM_MUTED}({arg}){RST}{meta}"), w));
+    let last = body.len().saturating_sub(1);
+    v.extend(body.into_iter().enumerate().map(|(i, b)| trunc_styled(&format!("{}{b}{RST}", rail(i == last && done.is_some())), w)));
     v
+}
+
+/// The mark of something still running.
+fn spinner(start: Instant) -> String {
+    let ms = start.elapsed().as_millis();
+    format!("{}{}", fg_rgb(spectrum(ms as f64 / 2000.0)), spin(ms))
 }
 
 fn tool_title(name: &str) -> String {
@@ -5796,37 +5912,61 @@ fn tool_arg(name: &str, input: &Value) -> String {
     format!("{} {target}", act.unwrap_or("")).trim().to_string()
 }
 
-/// A call that is not running: queued (with why), awaiting approval, or never run.
-fn wait_line(name: &str, input: &Value, st: &CallState, w: usize) -> String {
-    let (glyph, col) = match st {
+fn wait_mark(st: &CallState) -> (&'static str, &'static str) {
+    match st {
         CallState::Queued(_) => ("○", PLUM_FAINT),
         CallState::Approval => ("◐", YELLOW),
         CallState::Denied => ("⊘", RED),
         CallState::Skipped | CallState::Cancelled => ("–", PLUM_FAINT),
+    }
+}
+
+/// A folded call of a group: quiet when all went well, else with what is going on or went wrong.
+fn member_line(name: &str, input: &Value, wait: Option<&CallState>, start: Instant, done: Option<&(bool, String)>, w: usize) -> String {
+    let (mark, note) = match (wait, done) {
+        (Some(st), _) => {
+            let (glyph, col) = wait_mark(st);
+            (format!("{col}{glyph}"), format!("{col}{}", state_text(st)))
+        }
+        (_, Some((true, _))) => (" ".into(), String::new()),
+        (_, Some((false, out))) => (format!("{RED}{BOLD}✗"), format!("{RED}{}", sanitize_raw(out.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed")))),
+        _ => (spinner(start), String::new()),
     };
+    // Both the call and the note get at least half of the row.
+    let note_w = if note.is_empty() { 0 } else { (vis(&note) + 2).min(w / 2) };
+    let call = format!("{}({})", tool_title(name), sanitize_raw(&tool_arg(name, input)).replace(['\n', '\r'], " "));
+    let call = trunc(&call, w.saturating_sub(4 + note_w));
+    trunc_styled(&format!("{}{PLUM_MUTED}{call}{RST}  {note}{RST}", aside(&format!("{mark}{RST} {PLUM_FAINT}↳{RST} "))), w).trim_end().to_string()
+}
+
+/// A call that is not running: queued (with why), awaiting approval, or never run.
+fn wait_line(name: &str, input: &Value, st: &CallState, w: usize) -> String {
+    let (glyph, col) = wait_mark(st);
     let (icon, icon_col) = tool_badge(name);
     let title = trunc(&tool_title(name), w.saturating_sub(12).max(4));
     let what = state_text(st);
     let budget = w.saturating_sub(2 + vis(icon) + 1 + vis(&title) + 2 + 2 + vis(what));
     let arg = trunc(&sanitize_raw(&tool_arg(name, input)), budget);
-    trunc_styled(&format!("{col}{glyph}{RST} {icon_col}{icon}{RST} {PLUM_MUTED}{title}({arg}){RST}  {col}{what}{RST}"), w)
+    let lead = aside(&format!("{col}{glyph}{RST} {icon_col}{icon}{RST} "));
+    trunc_styled(&format!("{lead}{PLUM_MUTED}{title}({arg}){RST}  {col}{what}{RST}"), w)
 }
 
-/// One row for a group of calls: progress, elapsed time and the first failure.
-fn group_line(start: Instant, s: &GroupStats, w: usize, expanded: bool) -> String {
+/// The title of a group of calls: what they are for and how far they are. Their rows below say the rest.
+fn group_line(label: &str, start: Instant, s: &GroupStats, w: usize, expanded: bool) -> String {
     let elapsed = s.end.unwrap_or_else(Instant::now).duration_since(start);
-    let glyph = match s.end {
-        None => {
-            let ms = start.elapsed().as_millis();
-            format!("{}{}{RST}", fg_rgb(spectrum(ms as f64 / 2000.0)), spin(ms))
-        }
-        Some(_) if s.failed + s.stopped > 0 => format!("{RED}{BOLD}✗{RST}"),
-        Some(_) => format!("{GREEN}{BOLD}✓{RST}"),
+    let state = match s.end {
+        None => spinner(start),
+        Some(_) if s.failed + s.stopped > 0 => format!("{RED}{BOLD}✗"),
+        Some(_) => format!("{GREEN}{BOLD}✓"),
     };
-    let mut meta = vec![];
-    if s.end.is_none() {
-        meta.push(format!("{}/{} done", s.done, s.calls));
-    }
+    let (icon, icon_col) = tool_badge(match label {
+        "Explore code" => "grep",
+        "Update files" => "edit",
+        "Research online" => "search",
+        "Run checks" | "Git operations" | "Run commands" => "bash",
+        name => name,
+    });
+    let mut meta = vec![if s.end.is_none() { format!("{}/{} calls", s.done, s.calls) } else { format!("{} calls", s.calls) }];
     if s.end.is_none() || !s.busy.is_zero() {
         meta.push(fmt_dur(elapsed));
     }
@@ -5840,17 +5980,12 @@ fn group_line(start: Instant, s: &GroupStats, w: usize, expanded: bool) -> Strin
     if s.stopped > 0 {
         meta.push(format!("{} not run", s.stopped));
     }
-    let detail = match (s.failed > 0, s.detail.is_empty()) {
-        (true, _) => format!(" · {RED}✗ {}{RST}", s.detail),
-        (false, false) => format!(" · {}", s.detail),
-        (false, true) => format!(" · {}", s.kinds),
-    };
+    if !s.kinds.is_empty() {
+        meta.push(s.kinds.clone());
+    }
     let hint = if expanded { "" } else { " · ctrl+e" };
-    let row = format!(
-        "{glyph} {BOLD}{LAVENDER}{} calls{RST}{PLUM_MUTED} · {}{detail}{RST}{PLUM_FAINT}{hint}{RST}",
-        s.calls,
-        meta.join(" · ")
-    );
+    let lead = aside(&format!("{state}{RST} {icon_col}{icon}{RST} "));
+    let row = format!("{lead}{BOLD}{LAVENDER}{}{RST}  {PLUM_MUTED}{}{RST}{PLUM_FAINT}{hint}{RST}", tool_title(label), meta.join(" · "));
     trunc_styled(&row, w)
 }
 
@@ -5955,6 +6090,15 @@ fn align_cell(styled: &str, col_w: usize, align: Align) -> String {
     }
 }
 
+/// One of a prompt's answers: what it does, then its keys in a quieter colour.
+fn choice_row(idx: usize, label: &str, picked: bool, danger: bool, w: usize) -> String {
+    let label = trunc(label, w.saturating_sub(2));
+    let (what, keys) = label.split_once("  ").map_or((label.as_str(), String::new()), |(a, b)| (a, format!("  {PLUM_MUTED}{b}")));
+    let col = if danger { RED } else if picked { LAVENDER } else { PLUM_MUTED };
+    let (lead, bold) = if picked { (format!("{ACCENT}{BOLD}❯{RST} "), BOLD) } else { ("  ".into(), "") };
+    touch(Hit::Choice(idx), &glow::bar(if picked { BG_SELECT } else { "" }, &format!("{lead}{col}{bold}{what}{RST}{keys}{RST}"), w))
+}
+
 /// Truncate an already-ANSI-styled string cleanly to `max_w` display columns, closing with `RST`.
 fn trunc_styled(s: &str, max_w: usize) -> String {
     if max_w == 0 {
@@ -5969,6 +6113,7 @@ fn trunc_styled(s: &str, max_w: usize) -> String {
     let mut out = String::new();
     let mut n = 0usize;
     let mut in_osc8 = false;
+    let mut open = 0usize;
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -5983,6 +6128,10 @@ fn trunc_styled(s: &str, max_w: usize) -> String {
                     .trim_end_matches("\x1b\\");
                 let url = inner.split_once(';').map_or("", |(_, u)| u);
                 in_osc8 = !url.is_empty();
+            } else if seq == END {
+                open = open.saturating_sub(1);
+            } else if seq.ends_with('z') {
+                open += 1;
             }
             out.push_str(seq);
             i += end;
@@ -6002,6 +6151,7 @@ fn trunc_styled(s: &str, max_w: usize) -> String {
         out.push_str("\x1b]8;;\x1b\\");
     }
     out.push_str(RST);
+    out.push_str(&END.repeat(open));
     out
 }
 
@@ -6093,13 +6243,14 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         if let Some((fc, fl, ref lang)) = fence {
             let run = trimmed.chars().take_while(|&c| c == fc).count();
             if run >= fl && trimmed[run * fc.len_utf8()..].trim().is_empty() {
-                out.push(format!("{PLUM_MUTED}╰───{RST}"));
+                out.push(aside(&format!("{PLUM_FAINT}╰───{RST}")));
                 fence = None;
             } else {
                 let code_w = tw.saturating_sub(2).max(1);
                 let hl = highlight_code_line(line, lang);
+                let gutter = aside(&format!("{PLUM_FAINT}│{RST} "));
                 for r in wrap(&hl, code_w) {
-                    out.push(format!("{PLUM_FAINT}│{RST} {r}"));
+                    out.push(format!("{gutter}{r}"));
                 }
             }
             i += 1;
@@ -6110,7 +6261,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         if let Some((fc, fl, info)) = parse_fence_open(trimmed) {
             let lang = info.split_whitespace().next().unwrap_or("").to_string();
             if lang.is_empty() {
-                out.push(format!("{PLUM_MUTED}╭───{RST}"));
+                out.push(aside(&format!("{PLUM_FAINT}╭───{RST}")));
             } else {
                 let lbl = trunc(&lang, tw.saturating_sub(4));
                 let rem = tw.saturating_sub(4 + vis(&lbl)).min(16);
@@ -6119,7 +6270,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
                 } else {
                     String::new()
                 };
-                out.push(format!("{PLUM_MUTED}╭─{RST} {CYAN}{BOLD}{lbl}{RST}{tail_rule}"));
+                out.push(aside(&format!("{PLUM_FAINT}╭─{RST} {CYAN}{lbl}{RST}{tail_rule}")));
             }
             fence = Some((fc, fl, lang));
             i += 1;
@@ -6168,7 +6319,7 @@ fn render_md_lines(lines: &[&str], tw: usize) -> Vec<String> {
         if let Some(q) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
             let styled = format!("{PLUM_MUTED}{}{RST}", md_inline_with_base(q, PLUM_MUTED));
             for r in wrap(&styled, tw.saturating_sub(2).max(1)) {
-                out.push(format!("{ACCENT}│{RST} {r}"));
+                out.push(aside(&format!("{ACCENT}│{RST} ")) + &r);
             }
             i += 1;
             continue;
@@ -6265,7 +6416,7 @@ fn md_inline_with_base(s: &str, base: &str) -> String {
         if bytes[i] == b'`' {
             if let Some(rel) = s[i + 1..].find('`') {
                 let code_txt = &s[i + 1..i + 1 + rel];
-                o.push_str("\x1b[36m");
+                o.push_str(CYAN);
                 o.push_str(code_txt);
                 o.push_str("\x1b[39m");
                 if !base.is_empty() {
@@ -7522,7 +7673,9 @@ mod tests {
             anthropic: true,
             slim: false,
         };
-        let ui = Ui::new(ctx, auto, cancel, paused, pause_ack, opts, Stats::default());
+        let mut ui = Ui::new(ctx, auto, cancel, paused, pause_ack, opts, Stats::default());
+        // Other tests have jobs running.
+        ui.jobs = Vec::new;
         (ui, crx)
     }
 
@@ -7809,7 +7962,7 @@ mod tests {
     fn markdown() {
         let mut c = false;
         assert_eq!(md("## Title", &mut c), format!("{BOLD}Title{RST}"));
-        assert_eq!(md("- a **b** `c`", &mut c), "• a \x1b[1mb\x1b[22m \x1b[36mc\x1b[39m");
+        assert_eq!(md("- a **b** `c`", &mut c), format!("• a \x1b[1mb\x1b[22m {CYAN}c\x1b[39m"));
         md("```rust", &mut c);
         assert!(c);
         assert_eq!(md("**not bold**", &mut c), "**not bold**");
@@ -8106,6 +8259,77 @@ See [atom](https://example.com) now.";
     }
 
     #[test]
+    fn leaving_with_background_jobs_asks_what_becomes_of_them() {
+        let (mut ui, _crx) = test_ui();
+        ui.jobs = || vec![(1, "npm run dev".into()), (4, "cargo build\n  --release".into())];
+        let press = |ui: &mut Ui, code| ui.on_key(key(code, KeyModifiers::NONE));
+        let ctrl = |ui: &mut Ui, c| ui.on_key(key(KeyCode::Char(c), KeyModifiers::CONTROL));
+        let enter = |ui: &mut Ui| {
+            ui.leaving.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
+            press(ui, KeyCode::Enter);
+        };
+        let shown = |ui: &mut Ui, h| strip_ansi(&ui.frame(60, h).0.join("\n"));
+
+        // Every way out asks, and "no" leads back to the session.
+        ui.command("exit");
+        assert!(ui.leaving.is_some() && !ui.quit);
+        press(&mut ui, KeyCode::Esc);
+        assert!(ui.leaving.is_none() && !ui.quit);
+        ctrl(&mut ui, 'd');
+        assert!(ui.leaving.is_some() && !ui.quit);
+        press(&mut ui, KeyCode::Char('n'));
+        assert!(ui.leaving.is_none() && !ui.quit);
+        ctrl(&mut ui, 'c');
+        ctrl(&mut ui, 'c');
+        assert!(ui.leaving.is_some() && !ui.quit);
+        ctrl(&mut ui, 'c');
+        assert!(ui.leaving.is_none() && !ui.quit);
+
+        // It names what is running; a short terminal keeps the keys.
+        ui.exit();
+        let text = shown(&mut ui, 30);
+        for want in ["2 background jobs are still running", "job 1  npm run dev", "job 4  cargo build --release", "❯ 1. Keep them running and exit", "2. Stop them and exit", "3. Cancel"] {
+            assert!(text.contains(want), "{want:?} is missing: {text}");
+        }
+        assert!(shown(&mut ui, 6).contains("(k)eep running · (s)top"));
+
+        // An approval that comes up meanwhile waits behind it, and the key that cancels doesn't answer it.
+        press(&mut ui, KeyCode::Enter);
+        assert!(ui.leaving.is_some(), "Enter right after it came up");
+        let (tx, rx) = mpsc::channel();
+        ui.on_ev(Ev::Ask(AskReq { summary: "bash ls".into(), preview: None, danger: None }, tx));
+        ui.ask.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
+        assert!(shown(&mut ui, 30).contains("still running"));
+        press(&mut ui, KeyCode::Esc);
+        press(&mut ui, KeyCode::Enter);
+        assert!(rx.try_recv().is_err() && shown(&mut ui, 30).contains("1. Yes"));
+        press(&mut ui, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv(), Ok('y'));
+
+        ui.exit();
+        press(&mut ui, KeyCode::Down);
+        enter(&mut ui);
+        assert!(ui.quit && !ui.keep_jobs, "stop");
+        ui.quit = false;
+        ui.exit();
+        enter(&mut ui);
+        assert!(ui.quit && ui.keep_jobs, "keep");
+
+        // The jobs finish while it's open.
+        ui.quit = false;
+        ui.exit();
+        ui.jobs = Vec::new;
+        let text = shown(&mut ui, 30);
+        assert!(text.contains("have finished") && !text.contains("2. "), "{text}");
+        press(&mut ui, KeyCode::Down);
+        shown(&mut ui, 30);
+        enter(&mut ui);
+        assert!(ui.leaving.is_none() && !ui.quit);
+        ui.exit();
+        assert!(ui.quit, "nothing to ask about");
+    }
+
+    #[test]
     fn editor_word_motion_kill_ring_queue_and_fork_session() {
         let (mut ui, crx) = test_ui();
         ui.set_input("alpha beta gamma");
@@ -8388,7 +8612,7 @@ See [atom](https://example.com) now.";
         for (cols, rows) in [(14, 4), (22, 7), (30, 10), (44, 13)] {
             let mut glyph_counts = Vec::new();
             for boot_p in [0.0, 0.4, 1.0] {
-                let art = render_ascii_atom(cols, rows, 1.75, boot_p);
+                let art = render_ascii_atom(cols, rows, 1.75, boot_p, (0.0, 0.0));
                 assert_eq!(art.len(), rows);
                 let mut count = 0usize;
                 for r in &art {
@@ -8498,7 +8722,7 @@ See [atom](https://example.com) now.";
         let eplain = strip_ansi(&ejoined);
         assert!(eplain.contains("+2 -1"), "expected +2 -1 diff stat in edit header: {eplain}");
         assert!(eplain.contains("18ms"));
-        assert!(eplain.contains("└─ "), "expected structured tree terminator: {eplain}");
+        assert!(eplain.contains("\n  ╰ "), "expected structured tree terminator: {eplain}");
         assert!(ejoined.contains(BG_DIFF_ADD) && ejoined.contains(BG_DIFF_DEL) && ejoined.contains(BG_DIFF_HUNK));
         for r in &elines {
             assert!(vis(r) <= 80, "edit card overflowed: {}", strip_ansi(r));
@@ -9177,14 +9401,14 @@ edited src/tui.rs
         }
         let (rows, _) = ui.frame(120, 24);
         let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
-        assert!(text.contains("8 calls · 5/8 done") && text.contains("1 failed"), "{text}");
-        assert!(text.contains("file_2.rs): error: no such file"), "first failure shown: {text}");
+        assert!(text.contains("5/8 calls") && text.contains("1 failed"), "{text}");
+        assert!(text.contains("file_2.rs)  error: no such file"), "the failure is explained: {text}");
 
         // The rest never run: the group settles with every call accounted for.
         ui.on_ev(Ev::Done);
         let (rows, _) = ui.frame(120, 24);
         let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
-        assert!(text.contains("✗ 8 calls") && text.contains("1 failed · 3 not run"), "{text}");
+        assert!(text.contains("✗ ⌕ Explore code  8 calls") && text.contains("1 failed · 3 not run"), "{text}");
 
         // Expanded, each call shows its own row with its state.
         ui.toggle_expand_tools();
@@ -9240,7 +9464,8 @@ edited src/tui.rs
         assert_eq!(kinds, ["user", "group", "tool", "tool", "tool", "text"]);
         let (rows, _) = ui.frame(100, 20);
         let text: String = rows.iter().map(|r| strip_ansi(r) + "\n").collect();
-        assert!(text.contains("✗ 3 calls · 1 failed · 1 not run · ✗ Read(src/b.rs): src/b.rs: No such file"), "{text}");
+        assert!(text.contains("✗ ⌕ Explore code  3 calls · 1 failed · 1 not run"), "{text}");
+        assert!(text.contains("✗ ↳ Read(src/b.rs)  src/b.rs: No such file"), "{text}");
         assert!(!text.contains("0ms"), "no made-up timing for resumed calls: {text}");
     }
 
@@ -9249,8 +9474,8 @@ edited src/tui.rs
         let now = Instant::now();
         let start = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
         let stats = GroupStats { calls: 4, done: 4, busy: Duration::from_secs(4), end: Some(now), kinds: "grep 4".into(), ..Default::default() };
-        let row = strip_ansi(&group_line(start, &stats, 120, false));
-        assert!(row.starts_with("✓ 4 calls · 1.0s · 4.0× parallel · grep 4"), "{row}");
+        let row = strip_ansi(&group_line("Explore code", start, &stats, 120, false));
+        assert!(row.starts_with("✓ ⌕ Explore code  4 calls · 1.0s · 4.0× parallel · grep 4"), "{row}");
     }
 
     #[test]
@@ -9280,6 +9505,7 @@ edited src/tui.rs
         let (mut ui, _rx) = test_ui();
         ui.items.push(Item::new(Kind::User("hello world".into())));
         ui.items.push(Item::new(Kind::Text("first line\nsecond line".into())));
+        ui.items.iter_mut().for_each(|it| it.born = None);
         let (rows, _) = ui.frame(60, 20);
         let plain: Vec<String> = rows.iter().map(|r| strip_ansi(r)).collect();
         let r1 = plain.iter().position(|r| r.contains("first line")).unwrap();
@@ -9290,15 +9516,26 @@ edited src/tui.rs
         mouse(&mut ui, MouseEventKind::Down(MouseButton::Left), c1, r1);
         mouse(&mut ui, MouseEventKind::Drag(MouseButton::Left), c2, r2);
         mouse(&mut ui, MouseEventKind::Up(MouseButton::Left), c2, r2);
-        assert_eq!(copied(), "first line\n  second");
-        assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("copied 19 chars (selection)")));
-        // The selection stays highlighted until the next key.
-        let (rows, _) = ui.frame(60, 20);
-        assert!(rows[r1].contains("\x1b[7mfirst line") && rows[r2].contains("\x1b[7m  second"), "{:?}", &rows[r1..=r2]);
+        assert_eq!(copied(), "first line\nsecond");
+        assert!(ui.toast.as_ref().is_some_and(|t| t.0.contains("copied 17 chars (selection)")));
+        // What was copied stays highlighted until the next key.
+        let (rows, caret) = ui.frame(60, 20);
+        let mut lit = rows.clone();
+        ui.shine(&mut lit, caret);
+        let styles = |row: &str| {
+            let mut all = vec![];
+            glow::restyle(row, |_, _, st| all.push(*st));
+            all
+        };
+        let marked = |y: usize| -> Vec<usize> {
+            let (a, b) = (styles(&rows[y]), styles(&lit[y]));
+            (0..a.len()).filter(|&x| a[x] != b[x]).collect()
+        };
+        assert_eq!((marked(r1), marked(r2)), ((c1..c1 + 10).collect(), (c1..=c2).collect()));
         // Ctrl+C copies the selection instead of interrupting or quitting.
         COPIED.with(|c| c.borrow_mut().clear());
         ui.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert_eq!(copied(), "first line\n  second");
+        assert_eq!(copied(), "first line\nsecond");
         assert!(ui.select.is_none() && ui.ctrl_c_at.is_none() && !ui.quit);
         // A click without a drag selects nothing.
         mouse(&mut ui, MouseEventKind::Down(MouseButton::Left), c1, r1);

@@ -111,12 +111,12 @@ pub(super) fn bar(bg: &str, row: &str, w: usize) -> String {
 
 /// The top edge of a frame, with a title on the left and a note on the right when it fits.
 pub(super) fn frame_top(w: usize, title: &str, note: &str) -> String {
-    let inner = w.saturating_sub(3);
+    let inner = w.saturating_sub(2);
     let title = trunc_styled(title, inner.saturating_sub(2));
     let title_w = vis(&title) + 2;
-    let note_w = if note.is_empty() || title_w + vis(note) + 4 > inner { 0 } else { vis(note) + 3 };
-    let note = if note_w == 0 { String::new() } else { format!(" {PLUM_MUTED}{note}{RST}{VIOLET} ─") };
-    format!("{VIOLET}╭─ {title}{RST}{VIOLET} {}{note}╮{RST}", "─".repeat(inner.saturating_sub(title_w + note_w)))
+    let note_w = if note.is_empty() || title_w + vis(note) + 3 > inner { 0 } else { vis(note) + 2 };
+    let note = if note_w == 0 { String::new() } else { format!(" {PLUM_MUTED}{note}{RST}{VIOLET} ") };
+    format!("{VIOLET}╭ {title}{RST}{VIOLET} {}{note}╮{RST}", "─".repeat(inner.saturating_sub(title_w + note_w)))
 }
 
 /// A row between a frame's sides; `lit` marks the scrollbar's thumb on the right one.
@@ -125,14 +125,18 @@ pub(super) fn frame_row(row: &str, w: usize, lit: bool) -> String {
     format!("{VIOLET}│{RST}{}{right}{RST}", bar("", row, w.saturating_sub(2)))
 }
 
-/// Whether visible row `i` lies on the scrollbar's thumb.
-pub(super) fn thumb(i: usize, shown: usize, first: usize, total: usize) -> bool {
+/// Where a scrollbar's thumb starts and how long it is, when there is something to scroll.
+pub(super) fn thumb_span(shown: usize, first: usize, total: usize) -> Option<(usize, usize)> {
     if total <= shown || shown == 0 {
-        return false;
+        return None;
     }
     let size = (shown * shown / total).max(1);
-    let at = (first * (shown - size)).div_ceil(total - shown);
-    (at..at + size).contains(&i)
+    Some(((first * (shown - size)).div_ceil(total - shown).min(shown - size), size))
+}
+
+/// Whether visible row `i` lies on the scrollbar's thumb.
+pub(super) fn thumb(i: usize, shown: usize, first: usize, total: usize) -> bool {
+    thumb_span(shown, first, total).is_some_and(|(at, size)| (at..at + size).contains(&i))
 }
 
 /// `text` in the `base` style with the first match of the lowercase `query` picked out.
@@ -257,9 +261,7 @@ pub(super) fn close_box(rows: &mut Vec<String>, w: usize, border: &str, label: &
     let inner = w.saturating_sub(2);
     let Some(secs) = secs.filter(|_| w >= 4) else {
         let title = if label.is_empty() { String::new() } else { format!(" {label}{border} ") };
-        let lead = usize::from(!label.is_empty());
-        let rest = "─".repeat(inner.saturating_sub(lead + label_w));
-        rows.insert(0, format!("{border}╭{}{title}{rest}╮{RST}", "─".repeat(lead)));
+        rows.insert(0, format!("{border}╭{title}{}╮{RST}", "─".repeat(inner.saturating_sub(label_w))));
         rows.push(format!("{border}╰{}╯{RST}", "─".repeat(inner)));
         return;
     };
@@ -276,8 +278,8 @@ pub(super) fn close_box(rows: &mut Vec<String>, w: usize, border: &str, label: &
     };
     let mut top = Ink::default();
     for x in 0..w {
-        if label_w > 0 && (2..2 + label_w).contains(&x) {
-            if x == 2 {
+        if label_w > 0 && (1..1 + label_w).contains(&x) {
+            if x == 1 {
                 top.raw(&format!(" {label}{RST} "));
             }
             continue;
@@ -302,7 +304,7 @@ pub(super) fn close_box(rows: &mut Vec<String>, w: usize, border: &str, label: &
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct Style {
+pub(super) struct Style {
     /// 0 is the terminal's default; otherwise a tag in the top byte and the colour below it.
     fg: u32,
     bg: u32,
@@ -312,7 +314,41 @@ struct Style {
 const RGB_TAG: u32 = 1 << 24;
 const INDEX_TAG: u32 = 2 << 24;
 
+fn unpack(color: u32) -> Option<Rgb> {
+    (color & RGB_TAG != 0).then_some(((color >> 16) as u8, (color >> 8) as u8, color as u8))
+}
+
+fn pack(rgb: Rgb) -> u32 {
+    RGB_TAG | u32::from(rgb.0) << 16 | u32::from(rgb.1) << 8 | u32::from(rgb.2)
+}
+
 impl Style {
+    /// Moves the text colour towards `to`; the terminal's own colour counts as a light grey.
+    pub(super) fn warm(&mut self, to: Rgb, t: f64) {
+        self.fg = pack(lerp_rgb(unpack(self.fg).unwrap_or((214, 217, 228)), to, t));
+    }
+
+    /// Moves the background towards `to`; none counts as the night.
+    pub(super) fn wash(&mut self, to: Rgb, t: f64) {
+        self.bg = pack(lerp_rgb(unpack(self.bg).unwrap_or(NIGHT), to, t));
+    }
+
+    /// Moves the text and its own background towards `to`.
+    pub(super) fn veil(&mut self, to: Rgb, t: f64) {
+        self.warm(to, t);
+        if self.bg != 0 {
+            self.wash(to, t);
+        }
+    }
+
+    pub(super) fn underline(&mut self) {
+        self.attr |= 1 << 4;
+    }
+
+    pub(super) fn reverse(&mut self) {
+        self.attr |= 1 << 7;
+    }
+
     /// Applies the parameters of one `ESC [ … m`; false when it holds something unknown.
     fn apply(&mut self, params: &str) -> bool {
         let mut it = params.split(';').map(|p| if p.is_empty() { Ok(0) } else { p.parse::<u32>() });
@@ -367,15 +403,126 @@ impl Style {
             if !code.ends_with('[') {
                 code.push(';');
             }
-            if now & RGB_TAG != 0 {
-                code.push_str(&format!("{base};2;{};{};{}", now >> 16 & 255, now >> 8 & 255, now & 255));
-            } else {
-                code.push_str(&format!("{base};5;{}", now & 255));
+            match now & 255 {
+                _ if now & RGB_TAG != 0 => code.push_str(&format!("{base};2;{};{};{}", now >> 16 & 255, now >> 8 & 255, now & 255)),
+                // The short codes are the ones every terminal knows.
+                i @ 0..=7 => code.push_str(&format!("{}", base - 8 + i)),
+                i @ 8..=15 => code.push_str(&format!("{}", base + 44 + i)),
+                i => code.push_str(&format!("{base};5;{i}")),
             }
         }
         code.push('m');
         o.extend_from_slice(code.as_bytes());
     }
+}
+
+/// `row` with every visible character's style passed through `f(column, character, style)`.
+pub(super) fn restyle(row: &str, mut f: impl FnMut(usize, char, &mut Style)) -> String {
+    let mut out = Vec::with_capacity(row.len() + 64);
+    let (mut st, mut pen) = (Style::default(), Style::default());
+    let (mut i, mut x) = (0, 0);
+    while let Some(c) = row[i..].chars().next() {
+        if c == '\x1b' {
+            let seq = &row[i..i + ansi_seq_len(row.as_bytes(), i)];
+            i += seq.len();
+            let known = seq.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m')).is_some_and(|p| st.apply(p));
+            if !known {
+                out.extend_from_slice(seq.as_bytes());
+            }
+            continue;
+        }
+        let mut now = st;
+        f(x, c, &mut now);
+        if now != pen {
+            now.write(pen, &mut out);
+            pen = now;
+        }
+        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        x += cw(c);
+        i += c.len_utf8();
+    }
+    out.extend_from_slice(RST.as_bytes());
+    String::from_utf8(out).unwrap_or_else(|_| row.to_string())
+}
+
+/// How many colours the terminal shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Depth {
+    Full,
+    Cube,
+    Basic,
+}
+
+/// What the environment says about the terminal's colours.
+pub(super) fn depth(var: impl Fn(&str) -> Option<String>) -> Depth {
+    let has = |k: &str| var(k).is_some_and(|v| !v.is_empty());
+    let is = |k: &str, names: &[&str]| var(k).is_some_and(|v| names.iter().any(|n| v.to_lowercase().contains(n)));
+    if cfg!(windows) || is("COLORTERM", &["truecolor", "24bit"]) {
+        return Depth::Full;
+    }
+    if is("TERM_PROGRAM", &["apple_terminal"]) {
+        return Depth::Cube;
+    }
+    // tmux converts colours itself; SSH doesn't pass on what the terminal can do.
+    let modern = ["direct", "kitty", "ghostty", "alacritty", "wezterm", "foot", "contour", "rio", "tmux"];
+    let apps = ["iterm", "wezterm", "vscode", "ghostty", "hyper", "rio", "warp", "tabby", "tmux"];
+    if is("TERM", &modern) || is("TERM_PROGRAM", &apps) {
+        return Depth::Full;
+    }
+    if ["TMUX", "VTE_VERSION", "WT_SESSION", "KONSOLE_VERSION", "KITTY_WINDOW_ID", "SSH_CONNECTION", "SSH_TTY"].iter().any(|k| has(k)) {
+        return Depth::Full;
+    }
+    match var("TERM").unwrap_or_default().as_str() {
+        "linux" | "ansi" | "cygwin" | "xterm-16color" => Depth::Basic,
+        t if t.starts_with("vt") => Depth::Basic,
+        _ => Depth::Cube,
+    }
+}
+
+fn apart(a: Rgb, b: Rgb) -> u32 {
+    let d = |x: u8, y: u8| u32::from(x.abs_diff(y)).pow(2);
+    d(a.0, b.0) + d(a.1, b.1) + d(a.2, b.2)
+}
+
+/// The nearest colour of the 256-colour palette.
+fn cube(rgb: Rgb) -> u32 {
+    const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let near = |v: u8| (0..6).min_by_key(|&i| v.abs_diff(STEPS[i])).unwrap_or(0);
+    let (r, g, b) = (near(rgb.0), near(rgb.1), near(rgb.2));
+    let grey = ((u32::from(rgb.0) + u32::from(rgb.1) + u32::from(rgb.2)) / 3).saturating_sub(3) / 10;
+    let grey = grey.min(23);
+    let level = (8 + 10 * grey) as u8;
+    if apart(rgb, (level, level, level)) < apart(rgb, (STEPS[r], STEPS[g], STEPS[b])) { 232 + grey } else { (16 + 36 * r + 6 * g + b) as u32 }
+}
+
+/// The nearest of the 16 basic colours, leaving out black for text.
+fn basic(rgb: Rgb) -> u32 {
+    const BASIC: [(u32, Rgb); 13] = [
+        (1, (170, 40, 40)), (2, (60, 160, 60)), (3, (190, 150, 60)), (4, (70, 90, 210)), (5, (170, 80, 170)), (6, (60, 170, 180)), (7, (190, 190, 190)),
+        (8, (110, 110, 120)), (9, (240, 120, 120)), (10, (140, 220, 140)), (11, (240, 220, 130)), (14, (130, 220, 230)), (15, (245, 245, 245)),
+    ];
+    BASIC.iter().min_by_key(|(_, c)| apart(rgb, *c)).map_or(7, |c| c.0)
+}
+
+/// `row` in colours a terminal without 24-bit colour shows.
+pub(super) fn fewer_colours(row: &str, depth: Depth) -> String {
+    if depth == Depth::Full {
+        return row.to_string();
+    }
+    restyle(row, |_, _, st| {
+        if let Some(rgb) = unpack(st.fg) {
+            st.fg = INDEX_TAG | if depth == Depth::Cube { cube(rgb) } else { basic(rgb) };
+        }
+        if let Some(rgb) = unpack(st.bg) {
+            // Sixteen colours have no quiet tints: only the brighter ones (a selection) are kept.
+            let bright = u32::from(rgb.0) + u32::from(rgb.1) + u32::from(rgb.2) > 150;
+            st.bg = match depth {
+                Depth::Cube => INDEX_TAG | cube(rgb),
+                _ if bright => INDEX_TAG | 8,
+                _ => 0,
+            };
+        }
+    })
 }
 
 type Glyph = (char, Style);

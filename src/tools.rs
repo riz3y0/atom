@@ -753,8 +753,8 @@ pub(crate) fn all_defs(eager: bool, task: bool) -> Value {
     // Teams: every agent can message, check status and vote; the tool sorts out who may spawn.
     d.as_array_mut().unwrap().push(crate::team::def());
     if task {
-        d.as_array_mut().unwrap().push(json!({"name": "task", "description": "Delegate a large, independent piece of work to a subagent; only its final report comes back, so your context stays small. Use it for broad research or exploring unfamiliar code, not for work you could finish in a few tool calls, and not for review or verification. fork: true starts it from a copy of your whole conversation, sharing your prompt cache: cheap, and it knows everything you know; use it for side work that needs your context. Without fork it starts fresh: give it the goal, relevant paths and what to report. Several task calls in one response run in parallel; background: true returns at once — background tasks push their report automatically when done, so NEVER poll or sleep waiting for them; continue other work or stop and let them wake you. Without auto-accept, subagents can only use read-only tools.",
-            "input_schema": obj(json!({"prompt": {"type": "string"}, "fork": {"type": "boolean"}, "background": {"type": "boolean"}, "model": {"type": "string", "description": "model id; default the configured subagent model, or yours for a fork"}}), &["prompt"])}));
+        d.as_array_mut().unwrap().push(json!({"name": "task", "description": "Delegate a large, independent piece of work to a subagent; only its final report comes back, so your context stays small. Use it for broad research or exploring unfamiliar code, not for work you could finish in a few tool calls, and not for review or verification: a fresh subagent starts from nothing and re-reads what you already know. fork: true starts it from a copy of your whole conversation, sharing your prompt cache: cheap, and it knows everything you know; use it for side work that needs your context. Without fork it starts fresh: give it the goal, the paths and facts you already have, and what to report; pick a cheaper `model` or effort low for lookups and mechanical work. Several task calls in one response run in parallel; background: true returns at once — background tasks push their report automatically when done, so NEVER poll or sleep waiting for them; continue other work or stop and let them wake you. Without auto-accept, subagents can only use read-only tools.",
+            "input_schema": obj(json!({"prompt": {"type": "string"}, "fork": {"type": "boolean"}, "background": {"type": "boolean"}, "model": {"type": "string", "description": "model id; default the configured subagent model, or yours for a fork"}, "effort": {"type": "string", "description": "low, medium, high or max; default yours, at most medium. Ignored for a fork"}}), &["prompt"])}));
         d.as_array_mut().unwrap().push(json!({"name": "memory", "description": "Persist concise project-specific facts (build/test commands, architecture invariants, non-obvious quirks, conventions) in atom's local data directory (never modifies repo/git files). Loaded automatically in future sessions for this repository. Actions: list, save {key, note}, delete {key}.",
             "input_schema": obj(json!({"action": {"type": "string", "enum": ["list", "save", "delete"]}, "key": {"type": "string", "description": "short slug/topic (required for save/delete, max 80 chars)"}, "note": {"type": "string", "description": "concise project-specific fact, build quirk, test command, or invariant (required for save, max 500 chars)"}}), &["action"])}));
         d.as_array_mut().unwrap().push(json!({"name": "make_tool", "description": "Make your own tool for this project: a shell command run with named parameters (as $P_NAME, safely quoted). Use it for a multi-step workflow you'd otherwise repeat (a build-and-test cycle, a deploy check, a data extraction): one call instead of many saves steps and tokens. It appears as my_<name> from your next step and stays for later sessions here. Running one asks for approval like bash. action: define {name, description, command, params: {name: description}}, remove {name}, list.",
@@ -967,6 +967,7 @@ pub fn summary(name: &str, i: &Value) -> String {
             if s == "{}" { "show".into() } else { s.chars().take(120).collect() }
         }
         "agent" => crate::team::summary(i),
+        "swarm" => crate::swarm::summary(i),
         "search" => i["query"].as_str().unwrap_or("").to_string(),
         "python" => i["code"].as_str().unwrap_or("").lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string(),
         "patch" => format!("{} files", i["diff"].as_str().unwrap_or("").lines().filter(|l| l.starts_with("+++ ")).count()),
@@ -1437,7 +1438,15 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
             Ok(s) if s.starts_with(crate::media::MARK) => Ok(s),
             r => r.map(|s| cap(s, ctx)).map_err(|s| cap(s, ctx)),
         },
-        _ => Err(format!("unknown tool: {name}")),
+        _ => {
+            let known = defs(false, true);
+            let known: Vec<&str> = known.as_array().into_iter().flatten().filter_map(|d| d["name"].as_str()).collect();
+            let close = known.iter().find(|k| name.contains(**k) || (name.len() > 2 && k.contains(name)));
+            Err(match close {
+                Some(k) => format!("unknown tool: {name}. Did you mean `{k}`?"),
+                None => format!("unknown tool: {name}. The tools are: {}", known.join(", ")),
+            })
+        }
     };
     let (ok, out) = match r {
         Ok(s) => (true, s),
@@ -2439,6 +2448,8 @@ struct Shell {
     len: Arc<AtomicU64>,
     /// The output pipe closed.
     done: Arc<AtomicBool>,
+    logger: process::Logger,
+    _waited: Waited,
 }
 
 /// The shell commands run in: bash (on Windows Git Bash when it's installed),
@@ -2805,7 +2816,7 @@ fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Com
         for p in &rw_binds {
             c.arg("--bind").arg(p).arg(p);
         }
-        c.args(["--dev", "/dev", "--proc", "/proc", "--die-with-parent"])
+        c.args(["--dev", "/dev", "--proc", "/proc"])
             .arg("--chdir")
             .arg(&cwd_real)
             .args(["--", "bash", "-c", cmd])
@@ -2886,9 +2897,16 @@ fn build_shell_command(cmd: &str, ctx: &Ctx, dir: &Path, sandboxed: bool) -> Com
 fn spawn_shell(cmd: &str, ctx: &Ctx) -> Res<Shell> {
     let dir = scratch(ctx);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let log = dir.join(format!("out-{}.log", ctx.n.fetch_add(1, Relaxed) + 1));
-    let mut file = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
-    let (mut r, w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let (log, file) = loop {
+        let log = dir.join(format!("out-{}.log", ctx.n.fetch_add(1, Relaxed) + 1));
+        match fs::File::create_new(&log) {
+            Ok(f) => break (log, f),
+            // From before this session was resumed. A job kept back then may still be writing it.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", log.display())),
+        }
+    };
+    let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
     let w2 = w.try_clone().map_err(|e| e.to_string())?;
     let sandboxed = ctx.sandbox.load(Relaxed) && sandbox_available();
     let mut c = build_shell_command(cmd, ctx, &dir, sandboxed);
@@ -2904,22 +2922,32 @@ fn spawn_shell(cmd: &str, ctx: &Ctx) -> Res<Shell> {
     no_prompts(&mut c);
     // Nothing to prompt the command with: its stdin is empty.
     detach(&mut c);
-    let child = c.spawn().map_err(|e| format!("spawn {}: {e}", shell().2))?;
+    let child = {
+        let mut waited = WAITED.lock().unwrap();
+        let pids = waited.as_mut().ok_or("atom is closing")?;
+        let child = c.spawn().map_err(|e| format!("spawn {}: {e}", shell().2))?;
+        pids.push(child.id());
+        child
+    };
+    let _waited = Waited(child.id());
     let len = Arc::new(AtomicU64::new(0));
     let done = Arc::new(AtomicBool::new(false));
-    let (l, d) = (len.clone(), done.clone());
-    thread::spawn(move || {
-        use std::io::Write as _;
-        let mut c = [0u8; 16 << 10];
-        while let Ok(n) = r.read(&mut c) {
-            if n == 0 || file.write_all(&c[..n]).is_err() {
-                break;
-            }
-            l.fetch_add(n as u64, Relaxed);
+    let logger = process::Logger::start(r, file, len.clone(), done.clone());
+    Ok(Shell { child, log, len, done, logger, _waited })
+}
+
+/// Commands a tool call is waiting for, by pid. None once atom is closing: no more are started.
+static WAITED: Mutex<Option<Vec<u32>>> = Mutex::new(Some(Vec::new()));
+
+/// Listed in `WAITED` for as long as this lives.
+struct Waited(u32);
+
+impl Drop for Waited {
+    fn drop(&mut self) {
+        if let Some(pids) = &mut *WAITED.lock().unwrap() {
+            pids.retain(|p| *p != self.0);
         }
-        d.store(true, Relaxed);
-    });
-    Ok(Shell { child, log, len, done })
+    }
 }
 
 /// Windows: a child of a CREATE_NO_WINDOW process still has a (hidden) console,
@@ -2951,6 +2979,7 @@ mod win32 {
         pub fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
         pub fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
         pub fn GetFileType(h: Handle) -> u32;
+        pub fn CancelSynchronousIo(thread: Handle) -> i32;
     }
     pub fn std_handle(n: u32) -> Option<Handle> {
         // SAFETY: GetStdHandle only reads the process's handle table.
@@ -3069,6 +3098,7 @@ struct BgJob {
     cmd: String,
     child: std::process::Child,
     log: PathBuf,
+    logger: process::Logger,
     /// Log bytes already returned to the model.
     seen: u64,
     /// The model has been told this job ended.
@@ -3083,7 +3113,7 @@ fn to_background(cmd: &str, sh: Shell, why: &str, session_id: u64) -> String {
     let size = sh.len.load(Relaxed);
     let id = NEXT_JOB_ID.fetch_add(1, Relaxed);
     let mut js = jobs().lock().unwrap();
-    js.push(BgJob { id, session_id, cmd: cmd.to_string(), child: sh.child, log: sh.log.clone(), seen: 0, reported: false });
+    js.push(BgJob { id, session_id, cmd: cmd.to_string(), child: sh.child, log: sh.log.clone(), logger: sh.logger, seen: 0, reported: false });
     let so_far = if size == 0 { "no output yet".to_string() } else { format!("{} KB of output so far", size.div_ceil(1024)) };
     format!(
         "[{why} as job {id}: {so_far}, streaming to {} (not shown here). Its stdout, stderr and exit status arrive as a message when it exits.]",
@@ -3180,16 +3210,61 @@ fn kill_session_jobs(session_id: u64) {
     }
 }
 
-/// Kill every background job and Python session (on exit).
+/// Stop every background job and Python session (on exit).
 pub fn kill_jobs() {
-    for j in jobs().lock().unwrap().iter_mut() {
-        if matches!(j.child.try_wait(), Ok(None)) {
-            kill_group(&mut j.child);
-        }
-    }
+    stop_with_jobs(vec![]);
+}
+
+fn stop_with_jobs(mut pids: Vec<u32>) {
+    let mut js = jobs().lock().unwrap();
+    pids.extend(js.iter_mut().filter_map(running_pid));
+    process::stop(&pids);
     for pid in PY_PIDS.lock().unwrap().drain(..) {
         kill_tree(pid);
     }
+}
+
+fn running_pid(j: &mut BgJob) -> Option<u32> {
+    matches!(j.child.try_wait(), Ok(None)).then(|| j.child.id())
+}
+
+/// Running background jobs, by id and command.
+pub fn running_jobs() -> Vec<(usize, String)> {
+    jobs().lock().unwrap().iter_mut().filter_map(|j| running_pid(j).map(|_| (j.id, j.cmd.clone()))).collect()
+}
+
+/// The session ends: from here on no command starts. Returns the ones that calls still wait for,
+/// each with all it started. Cancelling a call ends only its command, and nothing leads from there
+/// to a child that moved away.
+pub fn last_commands() -> Vec<Vec<u32>> {
+    let waited = WAITED.lock().unwrap().take().unwrap_or_default();
+    waited.into_iter().map(process::family).collect()
+}
+
+/// Ends the last `commands`. Background jobs stop as well, or with `keep` go on without atom; this
+/// returns a line for the user about each of those.
+pub fn close(mut commands: Vec<Vec<u32>>, keep: bool) -> Vec<String> {
+    let mut kept = if keep { std::mem::take(&mut *jobs().lock().unwrap()) } else { vec![] };
+    kept.retain_mut(|j| running_pid(j).is_some());
+    kept.iter().for_each(|j| j.logger.let_go());
+    let mut told = vec![];
+    for j in kept {
+        let pid = j.child.id();
+        // One of the last commands may have become a job since.
+        commands.retain(|c| c[0] != pid);
+        told.push(match j.logger.outlive_atom(&j.log) {
+            Ok(()) => {
+                let end = if cfg!(windows) { "taskkill /T /F /PID " } else { "kill -- -" };
+                format!("job {} keeps running · log {} · `{end}{pid}` ends it", j.id, j.log.display())
+            }
+            Err(e) => {
+                commands.push(vec![pid]);
+                format!("job {} had to stop, its output couldn't be kept: {e}", j.id)
+            }
+        });
+    }
+    stop_with_jobs(commands.concat());
+    told
 }
 
 fn job_status(j: &mut BgJob) -> String {
@@ -6220,6 +6295,9 @@ pub fn memory_list_text(cwd: &Path) -> String {
     }
     out.trim_end().to_string()
 }
+
+mod process;
+pub use process::{COPY, copy_stdin};
 
 mod learning;
 pub use learning::{learn_check,patterns};

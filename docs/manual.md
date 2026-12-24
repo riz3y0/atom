@@ -40,20 +40,22 @@ All providers' models are in one `/model` list: pick a name and atom switches to
 | `ctrl+x` | pop the last queued message back into the editor |
 | `esc` | interrupt |
 | `ctrl+b` | move a running command to the background |
+| `ctrl+c` twice, `ctrl+d`, `/exit` | quit; with background jobs running atom asks: keep them running (they go on writing their logs), stop them, or stay |
 | `shift+tab` | toggle auto-accept for tool calls |
 | `ctrl+e` / `alt+e` | expand or collapse tool outputs, diffs and call groups (`ctrl+e` when input is empty, `alt+e` anytime) |
 | `ctrl+o` | expand reasoning |
 | `ctrl+v` | paste a clipboard image |
 | `ctrl+g` or `/enhance [text]` | optional prompt enhancer: your current model rewrites the draft into a task atom can finish in one go (goal, files, what done looks like, how to verify, independent steps), using the project layout, past checks and the last few messages. The rewrite replaces the draft for you to review and send; `ctrl+g` again restores yours, or cancels while it's working |
-| drag over the transcript | select text; it's copied when you release (`ctrl+c` copies it again). Hold Shift while dragging to use your terminal's own selection instead |
+| click | what lights up under the mouse can be clicked: tool calls, groups and reasoning unfold, and menus, lists, answers, the scrollbar, the model's name and the keys named on screen work too. Everything has a key as well |
+| drag over the transcript | select text (a double-click takes one word); it's copied when you release, without gutters and line numbers (`ctrl+c` copies it again). Hold Shift while dragging to use your terminal's own selection instead |
 | `/copy` | copy the last reply; `/copy code` its last code block, `/copy output` the last tool output, `/copy all` the conversation. In `/tools`, `c` copies the selected call's output |
 | `ctrl+y` | yank text killed with `ctrl+u`/`k`/`w` or `alt+d` |
 | `@file` | fuzzy-complete workspace file paths |
 | `!cmd` | run a shell command yourself; its output joins the next turn |
 
-The Graphite interface opens with a rotating Braille atom that settles after five seconds. Set `ATOM_REDUCED_MOTION=1` to skip the entrance, menu slide and gradual text reveal, and to show running calls with a still mark instead of a spinner. Atom renders syntax-highlighted Markdown, aligned tables, line-numbered background-tinted diff cards (with inline LSP diagnostic and caller-impact highlights), and live header badges for verification status (`✓ verified` / `● unverified`) and active LSP servers (`⌘ lsp`). Approval prompts show diff previews and flag dangerous commands (disabling Enter and Always).
+The Graphite interface opens with a rotating Braille atom that leans towards the mouse, spins up when you click it and rests after half a minute without use. Set `ATOM_REDUCED_MOTION=1` to skip the entrance, gliding, fading, menu slide and gradual text reveal, and to show running calls with a still mark instead of a spinner. Terminals without 24-bit colour get the nearest colours they have, and `NO_COLOR=1` turns colour off. Atom renders syntax-highlighted Markdown, aligned tables, line-numbered background-tinted diff cards (with inline LSP diagnostic and caller-impact highlights), and live header badges for verification status (`✓ verified` / `● unverified`) and active LSP servers (`⌘ lsp`). Approval prompts show diff previews and flag dangerous commands (disabling Enter and Always).
 
-Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/providers`, `/mcp`, `/login`, `/help`.
+Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/swarm`, `/providers`, `/mcp`, `/login`, `/help`.
 
 - `/prune` instantly masks stale old tool outputs with zero API calls (lossless on disk).
 - `/slim [auto|on|off]` switches context diet mode: `auto` (default — cache-aware, prunes the turn the provider's cache goes cold or degrades, and slim-mines uncached providers), `on` (`slim`, always pruning stale/old tool outputs), or `off` (`cache`, strict append-only).
@@ -88,6 +90,16 @@ Restoring can overwrite later manual edits. A file created in the selected turn 
 Use `/route FAST STRONG` with two or more exact model IDs from the current provider in ascending order of capability. Atom weighs prompt length and keywords, model order, estimated rates, observed request duration and available context. Unknown windows use a conservative 16K estimate. If nothing fits, the current model stays selected. This is a heuristic and model costs can vary. Choose a model manually or use `/route off` to stop routing.
 
 Use `/remember builds Use the locked dependency graph` to save a project decision and `/forget builds` to remove it. Check `/memory` to review decisions, detected formatter files and recurring check outcomes. Atom counts passes and failures for a small list of common commands such as `cargo test`. These counters live alongside project memory outside the checkout and omit arguments and command output. New sessions use the accumulated patterns.
+
+### What a model knows about models
+
+Every model is told which model it is, its context window, price, training cutoff and whether it reads images, and it sees the price and context window of the models it can hand work to. The facts come from a table built into atom (`src/models.tsv`, made from [models.dev](https://models.dev) by `python3 scripts/models.py`) that recognizes a model under the names different providers give it. What a provider reports itself wins over the table.
+
+### Small models
+
+A model with 14 billion parameters or fewer, going by its name (`qwen3.5:0.8b`, `llama-3.1-8b-instruct`), gets a short prompt with plain steps and an example of each call, and fewer tools: up to 4 billion only the basic ones. Set `"model_tier"` in `config.json` to `"tiny"`, `"small"` or `"full"` when the name doesn't say it or you want it otherwise.
+
+For every model, atom repairs calls whose meaning is clear: another agent's names for tools and arguments (`file_path` for `path`), small JSON mistakes, numbers sent as text, and complete calls written as text. A repaired call needs the same approval as any other. A call that was cut off never runs.
 
 ## Context inspector
 
@@ -126,7 +138,8 @@ The model calls dedicated tools directly: `map` (the whole codebase, a folder or
 - **Root:** `elevate` runs a command as root. The first call asks for your password once in a desktop dialog (pkexec) and installs a session `NOPASSWD` rule; every later `elevate` (and any `sudo` inside bash) then runs with no prompt, and the rule is removed when atom exits.
 - **Python:** a persistent session, like a notebook — variables and imports survive between calls, the value of the last expression is shown, and matplotlib figures come back as images. Every script runs under a real time limit (`timeout`, default 60 s): one that outlives it is interrupted with a `Timeout` error, on Unix the variables it set are usually kept (Windows restarts the interpreter), and the UI never sits on a hung call.
 - **Web, planning, people:** `fetch`, `search`, `todo`, `memory` (persistent per-repo lessons surfaced in context) and `ask`.
-- **Self-tuning and delegation:** `settings` (effort, model, compaction point, output cap, read size, subagent model), `make_tool` (turns a repeated command sequence into a project tool `my_<name>`), `task` (subagent, optionally forked or in the background) and `agent` (teams).
+- **Self-tuning and delegation:** `settings` (effort, model, compaction point, output cap, read size, subagent model), `make_tool` (turns a repeated command sequence into a project tool `my_<name>`), `task` (subagent, optionally forked or in the background) and `agent` (teams). Fresh subagents think at `medium` effort at most unless the call asks for more, get a shorter prompt and only the tools they may use.
+- **Swarms (off by default):** `/swarm TEXT` lets the main agent lead up to hundreds of workers on one big job; `/swarm on` or `"swarm": true` in the config lets it decide to. It hands over a graph of tasks, and atom schedules it: what holds up the most goes first, tasks that edit the same files never overlap, the number of workers follows the provider's rate limits (100 at once by default, 256 at most), a broken-off task is tried once more, and a failed one stops only what depends on it. `/swarm` shows the board, `/swarm stop` ends it.
 - **MCP:** servers from your config, over stdio or streamable HTTP. Big servers sit behind one `mcp` tool so their schemas don't ride along in every request.
 
 ### Code mode (opt-in)
@@ -148,6 +161,7 @@ When the model does a dedicated tool's job through bash or python (`cat`, `grep`
 - **Automation** `atom -p "…" --json` includes `verified` (true, false, or null for neutral) and `evidence` with `modified_files`, `last_checks`, `active_error` and `edited_since_last_check`. Each check includes its command label, success flag `ok`, short summary and `stale` flag. Treat these fields as potentially sensitive command and output excerpts.
 - **Claim-vs-Evidence Truth Gate:** a pre-stop gate catches unfinished todos, unverified code edits, and replies that claim tests or builds passed without an actual passing run observed after the latest edit.
 - **Adaptive Effort Escalation:** automatically steps reasoning effort up when the agent hits repeated failures or stuck loops, then settles back once unstuck.
+- **Loop stop:** ends the turn when 10 steps in a row have only failed and the model has made the same failing call at least 5 times, or when one call has failed 12 times with the same output and no edit in between.
 - **Pauses:** when a provider sends nothing for 10 seconds, the status line names the host and counts the seconds. A connection that died silently, as after sleep or a Wi-Fi change, is noticed within about 30 seconds on Linux, macOS and Android, and the turn goes on over a new one. The same happens when a provider stops sending even its keep-alives, after at least two minutes. Interrupting closes the connection, and a tool that hasn't stopped 3 seconds later is left behind so the turn can end.
 - **Reactive Execution Rules:** background jobs and subagents push completion events directly to the model; anti-polling and anti-sleep bash rules prevent wasteful sleep-poll loops and accidental self-kill commands.
 
@@ -160,6 +174,8 @@ Plugins add namespaced slash commands and shell tools. Install a local folder wi
 ## Skills
 
 Skills are folders with a `SKILL.md`, in Claude Code's format. atom reads them from `.atom/skills` and `.claude/skills` in the project, its own `skills` folder in the config directory, and `~/.claude/skills`. The system prompt lists only each skill's name and description; the model loads a skill's text with the `skill` tool when the task calls for it, so an unused skill costs one line.
+
+atom comes with its own: `atom-code`, `atom-frontend`, `atom-docs`, `atom-debug`, `atom-test`, `atom-review`, `atom-refactor`, `atom-security`, `atom-perf`, `atom-git`, `atom-api` and `atom-plan`. They're part of the program, so there's nothing to install. A skill of the same name in one of the folders above replaces atom's.
 
 ```sh
 atom skills                     # installed and suggested skills
@@ -245,7 +261,9 @@ Every chat request re-sends the whole conversation, so the context size *is* the
 | `auth` | `claude` (Claude Code login), `anthropic` (API key), `google` (Google/Antigravity subscription), `chatgpt` (ChatGPT subscription) or `openai` (any OpenAI-compatible API) |
 | `base_url`, `api_key`, `model` | the endpoint; `api_key` may be `$ENV_VAR` |
 | `providers` | more providers by name, each with `auth`, `base_url` and `api_key`; their models join `/model` |
-| `subagent_model` | default model for subagents and agents |
+| `subagent_model` | default model for subagents, agents and swarm workers |
+| `model_tier` | `tiny`, `small` or `full`: how much prompt and how many tools the model gets; default by the size in its name ([Small models](#small-models)) |
+| `swarm` | `true` offers the model the `swarm` tool from the start; default `false` |
 | `effort`, `max_tokens`, `fast`, `show_thinking` | request options |
 | `compact_at` | an explicit compaction budget in tokens (turns auto-compaction off); `0` or unset keeps it automatic |
 | `context_window` | the model's real window, when the provider doesn't report one (a fact, not a budget: a bigger reported window wins) |

@@ -56,8 +56,8 @@ fn is_model_tag(s: &str) -> bool {
     bytes.first().is_some_and(u8::is_ascii_digit) && low.contains('b')
 }
 
-/// Strip `provider:` and `org/` prefixes and `:tag` suffixes, lowercased.
-fn norm_model(model: &str) -> String {
+/// `model` without its `provider:` and `org/` prefixes.
+pub(crate) fn strip_provider(model: &str) -> &str {
     let s = match model.split_once(':') {
         Some((left, right))
             if !left.is_empty()
@@ -69,17 +69,24 @@ fn norm_model(model: &str) -> String {
         }
         _ => model,
     };
-    let s = s.rsplit_once('/').map_or(s, |(_, r)| r);
-    let s = s.split_once(':').map_or(s, |(l, _)| l);
-    s.to_ascii_lowercase()
+    s.rsplit_once('/').map_or(s, |(_, r)| r)
+}
+
+/// Strip `provider:` and `org/` prefixes and `:tag` suffixes, lowercased.
+fn norm_model(model: &str) -> String {
+    let s = strip_provider(model);
+    s.split_once(':').map_or(s, |(l, _)| l).to_ascii_lowercase()
 }
 
 fn is_o_series(m: &str, prefix: &str) -> bool {
     m == prefix || m.starts_with(&format!("{prefix}-")) || m.starts_with(&format!("{prefix}."))
 }
 
-/// Fallback context window for major models when `/models` omits it.
+/// Context window when `/models` omits it: from the model table, else by family.
 pub fn known_ctx(model: &str) -> Option<u64> {
+    if let Some(f) = crate::models::facts(model) {
+        return Some(f.window);
+    }
     let m = norm_model(model);
     if m.contains("claude") || m.starts_with("opus-") || m.starts_with("sonnet-") || m.starts_with("haiku-") {
         if m.contains("[1m]")
@@ -149,9 +156,12 @@ pub fn known_ctx(model: &str) -> Option<u64> {
     None
 }
 
-/// Fallback max output tokens for major models.
+/// Max output tokens: from the model table, else by family.
 #[allow(dead_code)]
 pub fn known_max_output(model: &str) -> Option<u64> {
+    if let Some(f) = crate::models::facts(model) {
+        return Some(f.max_output);
+    }
     let m = norm_model(model);
     if m.contains("claude") || m.starts_with("opus-") || m.starts_with("sonnet-") || m.starts_with("haiku-") {
         if m.contains("3-5") || m.contains("3.5") {
@@ -211,9 +221,13 @@ pub fn known_max_output(model: &str) -> Option<u64> {
     None
 }
 
-/// Per-1M token pricing `(input, cache_read, cache_write, output)` in USD.
-#[allow(dead_code)]
-fn model_rates(m: &str) -> Option<(f64, f64, f64, f64)> {
+/// Per-1M token pricing `(input, cache_read, cache_write, output)` in USD:
+/// from the model table, else by family.
+fn model_rates(model: &str) -> Option<(f64, f64, f64, f64)> {
+    if let Some(rates) = crate::models::facts(model).and_then(|f| f.rates) {
+        return Some(rates);
+    }
+    let m = &*norm_model(model);
     // Claude
     if m.contains("claude") || m.starts_with("opus-") || m.starts_with("sonnet-") || m.starts_with("haiku-") {
         if m.contains("opus-4-5")
@@ -330,19 +344,18 @@ fn model_rates(m: &str) -> Option<(f64, f64, f64, f64)> {
     None
 }
 
-/// Estimate request cost in USD; prefers provider-reported `u.cost` when present.
-#[allow(dead_code)]
 /// (input, cache-read, output) price per million tokens, with a generic
 /// fallback so cost math always has usable ratios for an unknown model.
 pub fn input_rates(model: &str) -> (f64, f64, f64) {
-    model_rates(&norm_model(model)).map(|(i, cr, _, o)| (i, cr, o)).unwrap_or((3.0, 0.30, 15.0))
+    model_rates(model).map(|(i, cr, _, o)| (i, cr, o)).unwrap_or((3.0, 0.30, 15.0))
 }
 
+/// Estimate request cost in USD; prefers provider-reported `u.cost` when present.
 pub fn estimate_cost(model: &str, u: &Usage) -> Option<f64> {
     if let Some(c) = u.cost {
         return Some(c);
     }
-    let (inp, cr, cw, out) = model_rates(&norm_model(model))?;
+    let (inp, cr, cw, out) = model_rates(model)?;
     Some(
         (u.input as f64 * inp + u.cache_read as f64 * cr + u.cache_write as f64 * cw + u.output as f64 * out)
             / 1_000_000.0,
@@ -477,19 +490,31 @@ impl Api {
             || (self.use_responses() && self.resp_prev.is_some())
     }
 
-    /// Open the TCP+TLS connection ahead of time; it stays in the pool.
-    pub fn warm(&self) {
+    /// Do ahead of time what a request would wait for: open the TCP+TLS connection, which stays
+    /// in the pool, and get the login ready. Asks for no model output, so nothing is billed.
+    pub fn warm(&mut self) {
         let url = match self.cfg.auth {
             Auth::OpenAI => format!("{}/models", self.cfg.base_url),
-            Auth::Google => return,
+            Auth::Google => google_urls(&self.cfg.base_url).swap_remove(0),
             _ => self.cfg.base_url.clone(),
         };
-        match self.http.head(&url).timeout(Duration::from_secs(10)).call() {
-            Ok(r) | Err(crate::http::Error::Status(_, r)) => {
-                let _ = r.into_string();
+        let http = self.http.clone();
+        std::thread::scope(|s| {
+            s.spawn(move || match http.head(&url).timeout(Duration::from_secs(10)).call() {
+                Ok(r) | Err(crate::http::Error::Status(_, r)) => {
+                    let _ = r.into_string();
+                }
+                Err(_) => {}
+            });
+            if self.cfg.auth == Auth::Google {
+                // Two of these start the `agy` CLI, which takes seconds; all are remembered.
+                s.spawn(crate::config::agy_models);
+                s.spawn(google_project);
+                let _ = google_token(&mut self.token).map(|t| antigravity_headers(&t));
+            } else {
+                let _ = self.headers(false);
             }
-            Err(_) => {}
-        }
+        });
     }
 
     /// Refresh the prompt cache without generating (`max_tokens: 0`).
@@ -584,6 +609,7 @@ impl Api {
                     .iter()
                     .find_map(|k| m[*k].as_u64())
                     .or(m["top_provider"]["context_length"].as_u64())
+                    .or(m["meta"]["n_ctx"].as_u64()) // llama.cpp: what it was started with
                     .or_else(|| known_ctx(id));
                 Some(ModelInfo { id: id.into(), ctx })
             })
@@ -1332,10 +1358,11 @@ pub fn shared_http() -> crate::http::Client {
             .timeout_connect(Some(Duration::from_secs(30)))
             // Reasoning models can stream nothing for minutes mid-response: keep reads long.
             .timeout_per_read(Some(Duration::from_secs(600)))
-            // Tool runs outlast ureq's 15 s default, so keep connections longer, but not
-            // forever: after sleep or a Wi-Fi change a pooled socket can be dead without a
-            // FIN, pass the reuse probe, and swallow the request until the read timeout.
-            .max_idle_age(Duration::from_secs(90))
+            // Tool runs and typing outlast ureq's 15 s default, and nearly every provider keeps
+            // an idle connection for over 15 minutes. After a Wi-Fi change a pooled socket can
+            // be dead without a FIN, pass the reuse probe, and swallow the request until the
+            // read timeout, so keep it for long only where the kernel notices.
+            .max_idle_age(Duration::from_secs(if crate::http::PROBED { 600 } else { 90 }))
             .max_idle_connections_per_host(8)
             .build())
     })
@@ -3876,15 +3903,15 @@ data: [DONE]
         assert_eq!(known_ctx("openrouter:anthropic/claude-sonnet-4-6"), Some(1_000_000));
         assert_eq!(known_ctx("claude-3-5-sonnet-20241022"), Some(200_000));
         assert_eq!(known_ctx("openai:gpt-5"), Some(400_000));
-        assert_eq!(known_ctx("gpt-4.1"), Some(1_000_000));
+        assert_eq!(known_ctx("gpt-4.1"), Some(1_047_576));
         assert_eq!(known_ctx("openai:o3"), Some(200_000));
-        assert_eq!(known_ctx("gemini-2.5-pro"), Some(1_000_000));
+        assert_eq!(known_ctx("gemini-2.5-pro"), Some(1_048_576));
         assert_eq!(known_ctx("deepseek-v3"), Some(128_000));
         assert_eq!(known_ctx("grok-4"), Some(256_000));
         assert_eq!(known_ctx("qwen3:32b"), Some(128_000));
         assert_eq!(known_ctx("kimi-k2-thinking"), Some(256_000));
         assert_eq!(known_max_output("claude-3-5-sonnet-20241022"), Some(8_192));
-        assert_eq!(known_max_output("claude-opus-4-6"), Some(64_000));
+        assert_eq!(known_max_output("claude-opus-4-6"), Some(128_000));
 
         let u = Usage { input: 1_000_000, cache_read: 1_000_000, cache_write: 0, output: 1_000_000, reasoning: 0, cost: None };
         let c = estimate_cost("openrouter:anthropic/claude-sonnet-4", &u).unwrap();

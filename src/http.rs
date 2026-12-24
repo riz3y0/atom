@@ -1,11 +1,11 @@
 //! Shared request policy. Keep error bodies for provider retries and diagnostics.
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
-use ureq::unversioned::resolver::DefaultResolver;
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, RustlsConnector, Transport};
 use ureq::{Body, ResponseExt, Timeout, http};
 
@@ -14,8 +14,8 @@ pub struct Client(ureq::Agent);
 impl Client {
     pub fn new(config: ureq::config::Config) -> Self {
         // ureq's own chain (proxy, TCP, TLS) with our TCP in the middle.
-        let connector = ().chain(ConnectProxyConnector::default()).chain(Tcp).chain(RustlsConnector::default());
-        Self(ureq::Agent::with_parts(config, connector, DefaultResolver::default()))
+        let connector = ().chain(ConnectProxyConnector::default()).chain(Tcp).chain(Tls::default());
+        Self(ureq::Agent::with_parts(config, connector, Later))
     }
     pub fn request(&self, method: &str, url: &str) -> Request {
         let url = url.split('#').next().unwrap_or(url);
@@ -146,6 +146,16 @@ impl Default for Link {
     }
 }
 
+/// ureq looks a host up before it looks for an open connection to it, so every request would wait
+/// for DNS. `Tcp` does the lookup instead, for the requests that need a new connection.
+#[derive(Debug)]
+struct Later;
+impl Resolver for Later {
+    fn resolve(&self, _: &http::Uri, _: &ureq::config::Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        Ok(self.empty())
+    }
+}
+
 #[derive(Debug)]
 struct Tcp;
 impl<In: Transport> Connector<In> for Tcp {
@@ -154,33 +164,86 @@ impl<In: Transport> Connector<In> for Tcp {
         if chained.is_some() {
             return Ok(chained.map(Either::A)); // the proxy connector already opened one
         }
-        let (start, n) = (Instant::now(), details.addrs.len());
-        let mut failed = ureq::Error::ConnectionFailed;
-        for (i, addr) in details.addrs.iter().enumerate() {
-            // A host with several addresses: each gets half of the time left, the last one all of it.
-            let left = details.timeout.not_zero().map(|t| t.saturating_sub(start.elapsed()) / if i + 1 < n { 2 } else { 1 });
-            let r = match left {
-                Some(d) if d.is_zero() => return Err(ureq::Error::Timeout(details.timeout.reason)),
-                Some(d) => TcpStream::connect_timeout(addr, d),
-                None => TcpStream::connect(addr),
-            };
-            match r {
-                Ok(stream) => {
-                    stream.set_nodelay(details.config.no_delay())?;
-                    // This machine can't vanish, and a busy local server may leave a request unread for longer.
-                    if !addr.ip().is_loopback() {
-                        probe_when_silent(&stream);
-                    }
-                    let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-                    return Ok(Some(Either::B(Socket { stream: Arc::new(stream), buffers, limits: (None, None) })));
-                }
-                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => failed = ureq::Error::Timeout(details.timeout.reason),
-                Err(e) => failed = e.into(),
-            }
+        let start = Instant::now();
+        let addrs = DefaultResolver::default().resolve(details.uri, details.config, details.timeout)?;
+        let left = details.timeout.not_zero().map(|t| t.saturating_sub(start.elapsed()));
+        let stream = dial(&addrs, left).map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ureq::Error::Timeout(details.timeout.reason),
+            _ => e.into(),
+        })?;
+        stream.set_nodelay(details.config.no_delay())?;
+        // This machine can't vanish, and a busy local server may leave a request unread for longer.
+        if !stream.peer_addr()?.ip().is_loopback() {
+            probe_when_silent(&stream);
         }
-        Err(failed)
+        let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+        Ok(Some(Either::B(Socket { stream: Arc::new(stream), buffers, limits: (None, None), born: (Instant::now(), SystemTime::now()) })))
     }
 }
+
+/// How long an address is tried alone before the next one is tried as well.
+const HEAD_START: Duration = Duration::from_millis(250);
+
+/// Connects to the first address that answers. IPv4 and IPv6 take turns, so a network that
+/// swallows one of them costs a moment, not the whole time limit.
+fn dial(addrs: &[SocketAddr], limit: Option<Duration>) -> io::Result<TcpStream> {
+    let start = Instant::now();
+    let mut turn = [0, 1];
+    let mut todo: Vec<(i32, SocketAddr)> = addrs
+        .iter()
+        .map(|a| {
+            let n = &mut turn[usize::from(a.is_ipv4() != addrs[0].is_ipv4())];
+            *n += 2;
+            (*n, *a)
+        })
+        .collect();
+    todo.sort();
+    let (mut todo, mut open) = (todo.into_iter(), 0);
+    let mut failed = io::Error::from(io::ErrorKind::TimedOut);
+    let (tx, rx) = mpsc::channel();
+    loop {
+        let left = limit.map(|d| d.saturating_sub(start.elapsed()));
+        if left != Some(Duration::ZERO) && let Some((_, addr)) = todo.next() {
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.send(left.map_or_else(|| TcpStream::connect(addr), |d| TcpStream::connect_timeout(&addr, d))));
+            open += 1;
+        } else if open == 0 {
+            return Err(failed);
+        }
+        match rx.recv_timeout(if todo.len() > 0 { HEAD_START } else { Duration::MAX }) {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => (failed, open) = (e, open - 1),
+            Err(_) => {}
+        }
+    }
+}
+
+/// TLS that remembers its sessions, which makes the next handshake with a server shorter. ureq
+/// starts from nothing for a request with time limits of its own, as ours have.
+#[derive(Debug, Default)]
+struct Tls(RustlsConnector);
+impl<In: Transport> Connector<In> for Tls {
+    type Out = <RustlsConnector as Connector<In>>::Out;
+    fn connect(&self, d: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+        // No request brings TLS settings of its own, so the client's always apply.
+        let details = ConnectionDetails {
+            request_level: false,
+            uri: d.uri,
+            addrs: d.addrs.clone(),
+            config: d.config,
+            resolver: d.resolver,
+            now: d.now,
+            timeout: d.timeout,
+            current_time: d.current_time.clone(),
+            run_connector: d.run_connector.clone(),
+            register_shutdown: d.register_shutdown.clone(),
+        };
+        self.0.connect(&details, chained)
+    }
+}
+
+/// Whether the kernel looks after silent connections here, see below.
+pub const PROBED: bool = cfg!(any(target_os = "linux", target_os = "android", target_os = "macos"));
 
 /// Have the kernel give up on a peer that is gone. After sleep or a Wi-Fi or VPN change nothing
 /// arrives, not even a reset, so a request on such a connection looks like a model that thinks
@@ -213,6 +276,8 @@ struct Socket {
     buffers: LazyBuffers,
     /// The read and write timeouts in place, to set them only when they change.
     limits: (Option<Duration>, Option<Duration>),
+    /// When it was opened, by the clock that stops while the machine sleeps and by the one that doesn't.
+    born: (Instant, SystemTime),
 }
 impl Socket {
     fn limit(t: NextTimeout) -> Result<Option<Duration>, ureq::Error> {
@@ -259,9 +324,12 @@ impl Transport for Socket {
         });
         Ok(n > 0)
     }
-    /// Idle means no bytes waiting: data, an end or an error all rule out using it again.
+    /// Idle means no bytes waiting: data, an end or an error all rule out using it again. So does
+    /// a sleep since it was opened, after which the other end is often gone without a word.
     fn is_open(&mut self) -> bool {
-        self.stream.set_nonblocking(true).is_ok()
+        let slept = self.born.1.elapsed().is_ok_and(|t| t > self.born.0.elapsed() + Duration::from_secs(5));
+        !slept
+            && self.stream.set_nonblocking(true).is_ok()
             && matches!((&*self.stream).read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
             && self.stream.set_nonblocking(false).is_ok()
     }
@@ -394,6 +462,76 @@ mod tests {
         assert!(client.join().unwrap(), "half an answer is an error");
         assert_eq!(server.join().unwrap(), 0, "the server sees the connection close");
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn requests_share_a_connection() {
+        use std::io::{BufRead, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // By name: where that means ::1 first, nobody listens there and the next address is tried.
+        let url = format!("http://localhost:{}/", l.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let mut s = std::io::BufReader::new(l.accept().unwrap().0);
+            drop(l); // a second connection is refused
+            for _ in 0..3 {
+                let mut body = 0;
+                loop {
+                    let mut line = String::new();
+                    s.read_line(&mut line).unwrap();
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        body = n.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                s.read_exact(&mut vec![0; body]).unwrap();
+                s.get_mut().write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n").unwrap();
+            }
+        });
+        // As `Api` does it: warm up, then requests with a time limit of their own.
+        let c = crate::api::shared_http();
+        let limit = std::time::Duration::from_secs(5);
+        for r in [c.head(&url).timeout(limit).call(), c.post(&url).headers_within(limit).send_string("{}"), c.post(&url).headers_within(limit).send_string("{}")] {
+            let Err(super::Error::Status(404, r)) = r else { panic!("{r:?}") };
+            assert_eq!(r.into_string().unwrap(), "");
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_is_not_reused_after_a_sleep_or_an_end() {
+        use std::time::{Duration, Instant, SystemTime};
+        use ureq::unversioned::transport::{LazyBuffers, Transport};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::sync::Arc::new(std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap());
+        let mut s = super::Socket { stream, buffers: LazyBuffers::new(64, 64), limits: (None, None), born: (Instant::now(), SystemTime::now()) };
+        assert!(s.is_open());
+        s.born.1 -= Duration::from_secs(60); // a minute that `Instant` didn't see
+        assert!(!s.is_open());
+        s.born.1 += Duration::from_secs(60);
+        assert!(s.is_open());
+        drop(l.accept().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!s.is_open(), "the server closed it");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_dead_address_hardly_delays_the_next() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let (dead, live) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+        let (a, b) = (dead.local_addr().unwrap(), live.local_addr().unwrap());
+        // With its queue full the kernel answers nobody, like a network that swallows packets.
+        assert_eq!(unsafe { libc::listen(dead.as_raw_fd(), 0) }, 0);
+        let queue: Vec<_> = (0..4).map_while(|_| TcpStream::connect_timeout(&a, Duration::from_millis(100)).ok()).collect();
+        assert!(queue.len() < 4);
+        let t = Instant::now();
+        assert_eq!(super::dial(&[a, b], None).unwrap().peer_addr().unwrap(), b);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(super::dial(&[a], Some(Duration::from_millis(100))).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

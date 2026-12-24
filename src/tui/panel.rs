@@ -224,11 +224,7 @@ fn list_row(row: &str, selected: bool, w: usize) -> String {
 
 /// `Key action   Key action`, with the keys brighter than what they do.
 fn hint_row(hint: &str) -> String {
-    let keys = hint.split("   ").map(|part| {
-        let (key, what) = part.split_once(' ').unwrap_or((part, ""));
-        format!("{LAVENDER}{key}{RST} {PLUM_MUTED}{what}{RST}")
-    });
-    format!(" {}", keys.collect::<Vec<_>>().join("   "))
+    format!("  {}", hints(hint, "   ", LAVENDER, PLUM_MUTED))
 }
 
 impl Ui {
@@ -301,6 +297,18 @@ impl Ui {
             (None, _) => *selected = selected.saturating_add_signed(delta).min(n.saturating_sub(1)),
         }
         true
+    }
+
+    /// Opens row `i` of the list, as Enter does once it is selected.
+    pub(super) fn click_row(&mut self, i: usize) {
+        let Some(
+            Panel::Palette { selected, .. } | Panel::Timeline { selected, .. } | Panel::History { selected, .. } | Panel::Tools { selected, detail: None },
+        ) = &mut self.panel
+        else {
+            return;
+        };
+        *selected = i;
+        self.panel_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     }
 
     pub(super) fn palette(&mut self) -> Panel {
@@ -511,7 +519,7 @@ impl Ui {
                     let tone = action.strip_prefix("/model ").map_or(LAVENDER.to_string(), |m| fg_rgb(glow::model_glow(m)));
                     let tag = if i == start || section(&hits[i - 1].0) != section(action) { section(action) } else { "" };
                     let row = glow::pick_row(&line(action), &line(desc), tag, lw, inner, i == *selected, &q, &tone);
-                    body.push(glow::bar(if i == *selected { BG_SELECT } else { "" }, &row, inner));
+                    body.push(touch(Hit::Row(i), &glow::bar(if i == *selected { BG_SELECT } else { "" }, &row, inner)));
                 }
                 hint = "Enter open view or edit command   ↑↓ select   Esc cancel";
             }
@@ -526,7 +534,7 @@ impl Ui {
                 scroll = (0, start, items.len());
                 for (i, (s, _, file)) in items.iter().enumerate().skip(start).take(space) {
                     let tone = if file.is_some() { PLUM_MUTED } else { LAVENDER };
-                    body.push(list_row(&format!("{tone}{s}{RST}"), i == *selected, inner));
+                    body.push(touch(Hit::Row(i), &list_row(&format!("{tone}{s}{RST}"), i == *selected, inner)));
                 }
                 hint = if *confirm {
                     if items.get(*selected).is_some_and(|x| x.2.is_some()) {
@@ -550,7 +558,7 @@ impl Ui {
                 let start = window(*selected, shown, hits.len());
                 scroll = (body.len(), start, hits.len());
                 for (i, hit) in hits.iter().enumerate().skip(start).take(shown) {
-                    body.push(list_row(&format!("{LAVENDER}{}{RST}", line(hit)), i == *selected, inner));
+                    body.push(touch(Hit::Row(i), &list_row(&format!("{LAVENDER}{}{RST}", line(hit)), i == *selected, inner)));
                 }
                 hint = "Enter edit   ↑↓ select   Ctrl+R older   Esc cancel";
             }
@@ -599,7 +607,8 @@ impl Ui {
                     let state = trunc(&state, inner / 2);
                     let state_col = if failed(k) { RED } else { PLUM_MUTED };
                     let head = glow::bar("", &head, inner.saturating_sub(vis(&state) + 6));
-                    list.push((list_row(&format!("{head}  {state_col}{state}{RST}"), i == *selected, inner), Some(i)));
+                    let row = list_row(&format!("{head}  {state_col}{state}{RST}"), i == *selected, inner);
+                    list.push((touch(Hit::Row(i), &row), Some(i)));
                 }
                 let at = list.iter().position(|(_, c)| *c == Some(*selected)).unwrap_or(0);
                 let start = window(at, space, list.len());

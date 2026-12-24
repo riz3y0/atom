@@ -157,10 +157,10 @@ pub const MATE: &str = "You are teammate {name} in a team led by the main agent.
 pub fn def() -> Value {
     json!({
         "name": "agent",
-        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). Agents are PUSH-NOTIFIED: when an agent finishes or messages you, atom delivers its report and wakes you automatically even after your turn ends. NEVER poll status or watch in a loop or sleep waiting for agents — continue other work or end your turn cleanly and let them finish on their own. spawn {name, prompt, model?, fork?} starts one and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}: one-shot summary (never loop). watch {name}: inspect recent tool calls/changed files (use for stuck alerts or review, never to poll). redirect {name, text}: stop what it's doing now and continue with your correction. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
+        "description": "Run a team of persistent agents in parallel, on any model or provider (model: \"provider:model\"). Agents are PUSH-NOTIFIED: when an agent finishes or messages you, atom delivers its report and wakes you automatically even after your turn ends. NEVER poll status or watch in a loop or sleep waiting for agents — continue other work or end your turn cleanly and let them finish on their own. spawn {name, prompt, model?, effort?, fork?} starts one (effort: low … max, at most medium unless you say so) and returns at once; their reports and messages come to you on their own. message {to: name | main | all, text}. status {name?}: one-shot summary (never loop). watch {name}: inspect recent tool calls/changed files (use for stuck alerts or review, never to poll). redirect {name, text}: stop what it's doing now and continue with your correction. pause | resume | stop {name}. propose {text}: put an idea to a vote; vote {id, approve, text}; decide {id, accept, text} (main only) announces the outcome. models lists every model you can use, by provider.",
         "input_schema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["spawn", "message", "status", "watch", "redirect", "pause", "resume", "stop", "propose", "vote", "decide", "models"]},
-            "name": {"type": "string"}, "prompt": {"type": "string"}, "model": {"type": "string"}, "fork": {"type": "boolean"},
+            "name": {"type": "string"}, "prompt": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"}, "fork": {"type": "boolean"},
             "to": {"type": "string"}, "text": {"type": "string"}, "id": {"type": "integer"},
             "approve": {"type": "boolean"}, "accept": {"type": "boolean"}
         }, "required": ["action"]},
@@ -180,7 +180,7 @@ pub fn act(who: &str, i: &Value, spawn: Option<Spawn>) -> (bool, String) {
     let main = who == "main";
     let r = match i["action"].as_str().unwrap_or("") {
         "spawn" => match spawn {
-            Some(sp) if main => start(&s("name"), &s("prompt"), &s("model"), i["fork"] == true, sp),
+            Some(sp) if main => start(&s("name"), &s("prompt"), &s("model"), &s("effort"), i["fork"] == true, sp),
             _ => Err("only the main agent can spawn agents; message main if you need help".into()),
         },
         "message" => deliver(who, &s("to"), &s("text")),
@@ -218,9 +218,10 @@ fn models_by_provider(sp: &Spawn) -> String {
     for id in &sp.models {
         let (p, bare) = crate::providers::split(id, &sp.providers);
         let o = p.map_or("default".to_string(), |p| p.name.clone());
+        let bare = crate::models::labelled(bare);
         match groups.iter_mut().find(|g| g.0 == o) {
-            Some(g) => g.1.push(bare.to_string()),
-            None => groups.push((o, vec![bare.to_string()])),
+            Some(g) => g.1.push(bare),
+            None => groups.push((o, vec![bare])),
         }
     }
     groups.iter().map(|(o, ids)| format!("{o} ({}): {}", ids.len(), ids.join(", "))).collect::<Vec<_>>().join("\n")
@@ -246,7 +247,7 @@ fn config_for(model: &str, sp: &Spawn) -> Result<Config, String> {
     crate::agent::resolve_model(model, &cfg, sp.home.as_ref(), &sp.providers, &sp.models)
 }
 
-fn start(name: &str, prompt: &str, model: &str, fork: bool, sp: Spawn) -> Result<String, String> {
+fn start(name: &str, prompt: &str, model: &str, effort: &str, fork: bool, sp: Spawn) -> Result<String, String> {
     let name = clean_name(name);
     if name.is_empty() || name == "main" || name == "all" {
         return Err("give the agent a short name (letters, digits, - or _), not main or all".into());
@@ -254,7 +255,10 @@ fn start(name: &str, prompt: &str, model: &str, fork: bool, sp: Spawn) -> Result
     if prompt.is_empty() {
         return Err("give the agent a prompt".into());
     }
-    let cfg = config_for(model, &sp)?;
+    let mut cfg = config_for(model, &sp)?;
+    if !(fork && sp.fork.is_some()) {
+        crate::agent::delegate_effort(&mut cfg, effort);
+    }
     let shown = if model.is_empty() { cfg.model.clone() } else { model.to_string() };
     let fork_snap = sp.fork.as_deref().filter(|_| fork);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -268,7 +272,7 @@ fn start(name: &str, prompt: &str, model: &str, fork: bool, sp: Spawn) -> Result
         prompt.to_string()
     };
     a.who = name.clone();
-    a.fallback = sp.parent.clone().filter(|p| p.model != a.api.cfg.model || p.base_url != a.api.cfg.base_url);
+    a.fallback = crate::agent::fallback_for(&a.api.cfg, sp.parent.clone());
     let steer = a.steer.clone();
     let tid = NEXT_THREAD_ID.fetch_add(1, Relaxed);
     {
@@ -727,7 +731,7 @@ fn resume(name: &str, sp: Spawn) -> Result<String, String> {
     let mut a = Agent::ephemeral(cfg, sp.ctx.fork_subagent(false), sp.auto.clone(), m.cancel.clone(), Some(&snap));
     a.set_ctx_tokens(saved_ctx);
     a.who = name.to_string();
-    a.fallback = sp.parent.clone().filter(|p| p.model != a.api.cfg.model || p.base_url != a.api.cfg.base_url);
+    a.fallback = crate::agent::fallback_for(&a.api.cfg, sp.parent.clone());
     a.persist = Some(path);
     m.steer = a.steer.clone();
     let tid = NEXT_THREAD_ID.fetch_add(1, Relaxed);

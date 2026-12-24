@@ -13,8 +13,26 @@ use std::process::Command;
 pub struct Skill {
     pub name: String,
     pub desc: String,
+    /// Its folder; empty for a skill that ships inside atom.
     pub dir: PathBuf,
+    text: Option<&'static str>,
 }
+
+/// Skills that ship inside atom. An installed skill with the same name replaces one.
+const BUNDLED: [&str; 12] = [
+    include_str!("../skills/atom-code/SKILL.md"),
+    include_str!("../skills/atom-frontend/SKILL.md"),
+    include_str!("../skills/atom-debug/SKILL.md"),
+    include_str!("../skills/atom-test/SKILL.md"),
+    include_str!("../skills/atom-review/SKILL.md"),
+    include_str!("../skills/atom-refactor/SKILL.md"),
+    include_str!("../skills/atom-docs/SKILL.md"),
+    include_str!("../skills/atom-api/SKILL.md"),
+    include_str!("../skills/atom-security/SKILL.md"),
+    include_str!("../skills/atom-perf/SKILL.md"),
+    include_str!("../skills/atom-git/SKILL.md"),
+    include_str!("../skills/atom-plan/SKILL.md"),
+];
 
 /// Suggested skills: (name, GitHub repo, folder in the repo, what it does).
 pub const SUGGESTED: [(&str, &str, &str, &str); 5] = [
@@ -86,28 +104,38 @@ pub fn installed(cwd: &Path) -> Vec<Skill> {
             let (name, desc) = front(&t);
             let name = name.unwrap_or_else(|| d.file_name().unwrap_or_default().to_string_lossy().into_owned());
             if !out.iter().any(|s| s.name == name) {
-                out.push(Skill { name, desc, dir: d });
+                out.push(Skill { name, desc, dir: d, text: None });
             }
         }
     }
     out
 }
 
-/// Changes when a skill is added or removed, so the tool list follows.
-pub fn generation(cwd: &Path) -> u64 {
-    roots(cwd).iter().filter_map(|r| fs::read_dir(r).ok()).map(|rd| rd.flatten().filter(|e| e.path().join("SKILL.md").is_file()).count() as u64).sum()
+/// Every skill the model can load: the installed ones, then atom's own.
+pub fn all(cwd: &Path) -> Vec<Skill> {
+    let mut out = installed(cwd);
+    for t in BUNDLED {
+        let (Some(name), desc) = front(t) else { continue };
+        if !out.iter().any(|s| s.name == name) {
+            out.push(Skill { name, desc, dir: PathBuf::new(), text: Some(t) });
+        }
+    }
+    out
 }
+
+/// Starts the skills in the system prompt, where they come last.
+pub const HEADER: &str = "\n\n# Skills\nExpert guides for a kind of work. ";
 
 /// The system prompt's list of skills: one line each.
 pub fn prompt_section(cwd: &Path) -> String {
-    let list = installed(cwd);
-    if list.is_empty() {
-        return String::new();
-    }
-    let mut s = String::from(
-        "\n\n# Skills\nLoad `skill` only on request or for needed specialization.",
+    let list = all(cwd);
+    let mut s = String::from(HEADER);
+    s.push_str(
+        "When a substantial task matches one, load it with `skill` before you start and follow it: one is usually enough, two at most, each once. Skip them for small or routine changes and questions. The user's request and the project's conventions win over a skill.",
     );
-    for k in list.iter().take(40) {
+    // atom's own always stay on the list, however many are installed.
+    let own = list.iter().filter(|k| k.text.is_some()).count();
+    for k in list.iter().filter(|k| k.text.is_none()).take(40 - own).chain(list.iter().filter(|k| k.text.is_some())) {
         let d = if k.desc.chars().count() > 84 {
             let short: String = k.desc.chars().take(83).collect();
             format!("{}…", short.rsplit_once(' ').map_or(short.as_str(), |(prefix, _)| prefix))
@@ -122,17 +150,21 @@ pub fn prompt_section(cwd: &Path) -> String {
 pub fn def() -> Value {
     json!({
         "name": "skill",
-        "description": "Load a skill's instructions by name (the skills are listed in the system prompt).",
+        "description": "Load a skill's instructions by name, e.g. atom-code or atom-frontend (the skills are listed in the system prompt). Load it once, before the work it covers.",
         "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
     })
 }
 
 pub fn load(i: &Value, cwd: &Path) -> Res<String> {
-    let name = i["name"].as_str().unwrap_or("");
-    let list = installed(cwd);
-    let Some(k) = list.iter().find(|s| s.name == name) else {
-        return Err(format!("no skill `{name}`; installed: {}", list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
+    let name = i["name"].as_str().unwrap_or("").trim();
+    let list = all(cwd);
+    // `frontend` is close enough to `atom-frontend`.
+    let Some(k) = list.iter().find(|s| s.name == name).or_else(|| list.iter().find(|s| s.name.strip_prefix("atom-").is_some_and(|n| n == name))) else {
+        return Err(format!("no skill `{name}`; available: {}", list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
     };
+    if let Some(t) = k.text {
+        return Ok(format!("[skill {}, part of atom]\n{}", k.name, body(t).trim()));
+    }
     let t = fs::read_to_string(k.dir.join("SKILL.md")).map_err(|e| e.to_string())?;
     let mut files = vec![];
     walk(&k.dir, &k.dir, &mut files);
@@ -198,10 +230,11 @@ pub fn cli(args: &[String]) -> Res<()> {
 /// Installed and suggested skills, for `atom skills` and `/skills`.
 pub fn listing(cwd: &Path) -> String {
     let list = installed(cwd);
-    let mut s = String::new();
-    if list.is_empty() {
-        s += "no skills installed\n";
+    let mut s = String::from("part of atom:\n");
+    for k in all(cwd).iter().filter(|k| k.text.is_some()) {
+        s += &format!("{:<20} {}\n", k.name, k.desc);
     }
+    s += if list.is_empty() { "\nnone installed\n" } else { "\ninstalled:\n" };
     for k in &list {
         let d: String = k.desc.chars().take(90).collect();
         s += &format!("{:<20} {d}\n  {}\n", k.name, k.dir.display());
@@ -349,6 +382,31 @@ mod tests {
         let out = load(&json!({"name": "tidy"}), &cwd).unwrap();
         assert!(out.contains("Do X.") && out.contains("refs/more.md") && !out.contains("description:"), "{out}");
         assert!(load(&json!({"name": "nope"}), &cwd).unwrap_err().contains("tidy"));
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn atoms_own_skills_ship_whole_and_an_installed_one_replaces_them() {
+        let cwd = std::env::temp_dir().join(format!("atom-skills-own-{}", std::process::id()));
+        let prompt = prompt_section(&cwd);
+        for t in BUNDLED {
+            let (name, desc) = front(t);
+            let name = name.expect("a name");
+            assert!(name.starts_with("atom-"), "{name}");
+            // Longer descriptions would be cut in the prompt.
+            assert!((40..=84).contains(&desc.chars().count()), "{name}: {} chars", desc.chars().count());
+            assert!(prompt.contains(&format!("\n- {name}: {desc}")), "{name}");
+            assert!(listing(&cwd).contains(&name));
+            let out = load(&json!({"name": name}), &cwd).unwrap();
+            assert!(out.contains("\n# ") && !out.contains("description:"), "{out}");
+            assert!(out.len() < 8_000, "{name} is too long for a small window");
+        }
+        assert!(load(&json!({"name": "frontend"}), &cwd).unwrap().contains("[skill atom-frontend"));
+        let d = cwd.join(".atom/skills/mine");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("SKILL.md"), "---\nname: atom-code\ndescription: our own rules\n---\nTabs only.").unwrap();
+        assert!(load(&json!({"name": "atom-code"}), &cwd).unwrap().contains("Tabs only."));
+        assert_eq!(prompt_section(&cwd).matches("\n- atom-code:").count(), 1);
         let _ = fs::remove_dir_all(&cwd);
     }
 }

@@ -19,7 +19,7 @@ type Ack = mpsc::Sender<Res<()>>;
 impl Ui {
     pub(super) fn present(&mut self, view: crate::agent::Presentation, reply: Ack) {
         use crate::agent::Presentation::*;
-        if self.ask.is_some() || self.reply.is_some() || self.panel.is_some() {
+        if self.asking() || self.panel.is_some() {
             let _ = reply.send(Err("User is viewing another panel. Leave it open.".into()));
             return;
         }

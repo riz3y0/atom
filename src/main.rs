@@ -9,12 +9,14 @@ mod interop;
 mod lsp;
 mod mcp;
 mod media;
+mod models;
 mod net;
 mod plugins;
 mod race;
 mod background;
 mod providers;
 mod repomap;
+mod swarm;
 mod team;
 mod tools;
 mod tui;
@@ -30,6 +32,7 @@ usage: atom [options]        interactive session
        atom login            pick a provider: Claude Code, Google Antigravity, API keys, local servers
        atom models           list models across all configured and discovered providers
        atom mcp              connect the configured MCP servers and list their tools
+       atom selftest         visibly benchmark fake model tool calls (1–100,000 TPS)
        atom serve [--addr IP[:PORT]]  let a paired machine or the Atom apps use this one (Tailscale address by default)
        atom serve --local [--port N]  serve the desktop app on this computer (loopback only)
        atom pair ADDRESS CODE  pair with a machine running atom serve
@@ -63,6 +66,7 @@ enum Action {
     Login,
     Models,
     Mcp,
+    Selftest,
     Serve(Option<String>),
     ServeLocal(u16),
     Pair(String, String),
@@ -139,6 +143,12 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                         return Err(format!("unknown argument for mcp: {extra}"));
                     }
                     return Ok(Action::Mcp);
+                }
+                "selftest" => {
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unknown argument for selftest: {extra}"));
+                    }
+                    return Ok(Action::Selftest);
                 }
                 "plugins" | "mods" => return Ok(Action::Plugins(args.collect())),
                 "skills" => return Ok(Action::Skills(args.collect())),
@@ -288,6 +298,9 @@ fn main() {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10);
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == tools::COPY) {
+        return tools::copy_stdin();
+    }
     if matches!(args.first().map(String::as_str), Some("background" | "attach" | "__host")) {
         return check(background::run(&args));
     }
@@ -308,6 +321,7 @@ fn main() {
         Action::Login => return check(config::login()),
         Action::Models => return check(list_models()),
         Action::Mcp => return list_mcp(),
+        Action::Selftest => return check(agent::selftest()),
         Action::Serve(addr) => return check(cluster::serve(addr)),
         Action::ServeLocal(port) => return check(cluster::serve_local(port)),
         Action::Pair(addr, code) => return check(cluster::pair(&addr, &code)),
@@ -352,6 +366,7 @@ fn main() {
         set_raw_flag(&mut cfg, "context_mode", serde_json::Value::String("slim".into()));
     }
     lsp::set_enabled(cfg.lsp_enabled());
+    swarm::enable(cfg.raw["swarm"].as_bool().unwrap_or(false));
     // Python-only code mode is opt-in: `--code-mode`, or `"code_mode": true` in
     // config.json. By default the model has both: every tool directly (several
     // per response, run in parallel) and the same tools as `atom.*` in python
