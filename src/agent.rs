@@ -8341,9 +8341,10 @@ mod tests {
     fn the_main_agent_sees_and_corrects_its_agents() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // The agent fails three reads in a row, then reports.
-        let (cfg, _) = mock(|_, b| {
+        let (cfg, bodies) = mock(|_, b| {
             let all = b["messages"].to_string();
-            let fails = all.matches("os error 2").count();
+            // Results, not their text: the error can be quoted elsewhere in the conversation.
+            let fails = b["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
             if all.contains("main redirects you") {
                 return (200, sse(json!({"content": "switched to the new plan"}), "stop"));
             }
@@ -8361,7 +8362,8 @@ mod tests {
         assert!(act("main", json!({"action": "spawn", "name": "rex", "prompt": "read missing.txt"})).0);
         let got = main_hears(&|s| s.contains("agent rex reports"));
         let (_, w) = act("main", json!({"action": "watch", "name": "rex"}));
-        assert!(got.contains("agent rex may be stuck: its last 3 tool calls failed"), "{got}\n{w}");
+        let sent = || bodies.lock().unwrap().last().map(|b| b["messages"].to_string());
+        assert!(got.contains("agent rex may be stuck: its last 3 tool calls failed"), "{got}\n{w}\n{:?}", sent());
         assert!(w.matches("✗").count() == 3 && w.contains("→ read missing.txt"), "{w}");
         assert!(!act("rex", json!({"action": "redirect", "name": "rex", "text": "x"})).0);
         assert!(act("main", json!({"action": "redirect", "name": "rex", "text": "use README.md instead"})).0);

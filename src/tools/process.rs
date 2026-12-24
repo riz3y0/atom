@@ -250,10 +250,10 @@ mod tests {
     #[test]
     fn stopping_reaches_what_moved_away_and_what_ignores_it() {
         // One child in a session of its own (a group where there is no `setsid`: FreeBSD, macOS), one
-        // that ignores being asked, and one whose parent is gone.
+        // that ignores being asked, and one whose parent is gone. macOS's bash 3.2 has no $BASHPID.
         let pids = std::env::temp_dir().join(format!("atom-stop-{}.pids", std::process::id()));
         let script = format!(
-            "if command -v setsid; then setsid sleep 300 & else set -m; sleep 300 & set +m; fi; echo $! >> {p}; (trap '' TERM; echo $BASHPID >> {p}; while :; do sleep 1; done) & (sleep 300 & echo $! >> {p}); wait",
+            "if command -v setsid; then setsid sleep 300 & else set -m; sleep 300 & set +m; fi; echo $! >> {p}; (trap '' TERM; sh -c 'echo $PPID' >> {p}; while :; do sleep 1; done) & (sleep 300 & echo $! >> {p}); wait",
             p = pids.display()
         );
         let mut child = sh(&script).spawn().unwrap();
