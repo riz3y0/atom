@@ -3940,8 +3940,9 @@ impl Agent {
         let mut fails: HashMap<String, u32> = HashMap::new();
         // How often the most repeated failing call of this round has failed.
         let mut repeats = 0u32;
-        // Failing calls with their output and how often in a row it came back
-        // unchanged since the last edit: a loop even when other calls succeed.
+        // Failing calls and shell commands that work, with their output and how
+        // often in a row it came back unchanged since the last edit: a loop even
+        // when other calls get somewhere.
         let mut unchanged: HashMap<String, (String, u32)> = HashMap::new();
         // Calls this turn that did a dedicated tool's job through bash or python.
         let mut misroutes = 0usize;
@@ -4535,6 +4536,14 @@ impl Agent {
                         tool_result(id, out, true)
                     }
                     Some((true, mut out)) => {
+                        if reruns_for_nothing(c, &out) {
+                            let (same, out) = (unchanged.entry(format!("ok {}", c["input"]["command"])).or_default(), without_timings(&out));
+                            if same.0 == out {
+                                same.1 += 1;
+                            } else {
+                                *same = (out, 1);
+                            }
+                        }
                         out += &route;
                         if name == "read" && !reread_nudged && !last_check_failed && !self.sub && self.reminder_every > 0
                             && read_paths(&c["input"]).any(|p| edited_paths.contains(&tools::normalize_path(&self.tctx.cwd, p)))
@@ -4659,7 +4668,7 @@ impl Agent {
             if let Some((_, n)) = unchanged.values().find(|(_, n)| *n >= STUCK_UNCHANGED) {
                 self.save_or_emit(emit);
                 return emit(Ev::Error(format!(
-                    "stopped: the same call failed {n} times with the same output and no edit in between. Say what to try instead, or switch models with /model."
+                    "stopped: the model made the same call {n} times with the same output and no edit in between. Say what to try instead, or switch models with /model."
                 )));
             }
             repeats = 0;
@@ -5970,6 +5979,26 @@ fn is_poll_call(c: &Value) -> bool {
     poll_signature(c).is_some()
 }
 
+/// A shell command whose repeat with the same output gets nowhere. Not one that
+/// waits for something, and not one without output, which may well do something.
+fn reruns_for_nothing(c: &Value, out: &str) -> bool {
+    let command = c["input"]["command"].as_str().unwrap_or("");
+    c["name"] == "bash"
+        && c["input"]["background"] != true
+        && !is_poll_call(c)
+        && !command.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| matches!(w, "sleep" | "wait" | "watch" | "timeout"))
+        && !matches!(out.trim(), "" | "(no output)")
+}
+
+/// Test runners print how long they took, which differs on every run.
+fn without_timings(out: &str) -> String {
+    let timing = |w: &&str| {
+        let n = w.trim_matches(|c: char| !c.is_ascii_digit());
+        n.contains('.') && n.parse::<f64>().is_ok()
+    };
+    out.split_whitespace().filter(|w| !timing(w)).collect::<Vec<_>>().join(" ")
+}
+
 /// How hard a fresh subagent thinks: as asked, else no harder than `medium`. The parent's
 /// `max` is meant for the user's own request; on every round of every subagent it is
 /// the bulk of what they cost. Repeated failures still raise it (`adaptive_saved`).
@@ -6704,8 +6733,8 @@ const CARD_PLAIN: &str = "[atom: tool rules (standing; no reply needed). A greet
 /// between, and one of the calls has failed the same way this often.
 const STUCK_ROUNDS: usize = 10;
 const STUCK_REPEATS: u32 = 5;
-/// It also ends when one call has failed this often with the same output and
-/// no edit in between, whatever else succeeded meanwhile.
+/// It also ends when one failing call or one shell command has given the same
+/// output this often with no edit in between.
 const STUCK_UNCHANGED: u32 = 12;
 
 /// The prompt for small models: short sentences, an order to work in and an
@@ -7219,6 +7248,33 @@ mod tests {
         assert!(err.contains("with the same output"), "{err}");
         assert_eq!(bodies.lock().unwrap().len(), super::STUCK_UNCHANGED as usize * 2 - 1);
         assert!(!json!(a.msgs).to_string().contains("files(op"), "{:?}", a.msgs);
+    }
+
+    #[test]
+    fn a_model_that_reruns_a_passing_command_forever_is_stopped() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| {
+            (200, sse(json!({"tool_calls": [{"index": 0, "id": format!("c{n}"), "type": "function", "function": {"name": "bash", "arguments": json!({"command": "echo all tests passed"}).to_string()}}]}), "tool_calls"))
+        });
+        let mut a = agent(cfg, "loop-pass");
+        let mut err = String::new();
+        a.turn("do it".into(), &mut |e| {
+            if let Ev::Error(e) = e {
+                err = e;
+            }
+        });
+        assert!(err.contains("with the same output"), "{err}");
+        assert_eq!(bodies.lock().unwrap().len(), super::STUCK_UNCHANGED as usize);
+    }
+
+    #[test]
+    fn only_reruns_that_get_nowhere_count() {
+        let bash = |command: &str| json!({"name": "bash", "input": {"command": command}});
+        assert!(super::reruns_for_nothing(&bash("cd /x && python3 test.py"), "ok"));
+        assert!(!super::reruns_for_nothing(&bash("sleep 30; gh run view 1"), "in progress"));
+        assert!(!super::reruns_for_nothing(&bash("xdotool key Down"), "(no output)"));
+        assert_eq!(super::without_timings("Ran 3 tests in 0.001s OK"), super::without_timings("Ran 3 tests in 0.014s OK"));
+        assert_ne!(super::without_timings("4 of 9 done"), super::without_timings("5 of 9 done"));
     }
 
     #[test]
@@ -8304,8 +8360,8 @@ mod tests {
         let act = |who: &str, i: Value| crate::team::act(who, &i, Some(spawner(&cfg, vec![])));
         assert!(act("main", json!({"action": "spawn", "name": "rex", "prompt": "read missing.txt"})).0);
         let got = main_hears(&|s| s.contains("agent rex reports"));
-        assert!(got.contains("agent rex may be stuck: its last 3 tool calls failed"), "{got}");
         let (_, w) = act("main", json!({"action": "watch", "name": "rex"}));
+        assert!(got.contains("agent rex may be stuck: its last 3 tool calls failed"), "{got}\n{w}");
         assert!(w.matches("✗").count() == 3 && w.contains("→ read missing.txt"), "{w}");
         assert!(!act("rex", json!({"action": "redirect", "name": "rex", "text": "x"})).0);
         assert!(act("main", json!({"action": "redirect", "name": "rex", "text": "use README.md instead"})).0);

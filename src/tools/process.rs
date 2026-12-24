@@ -176,7 +176,8 @@ fn processes() -> Vec<[i32; 4]> {
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn processes() -> Vec<[i32; 4]> {
-    let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid=,stat="]).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+    // One `-o` each: FreeBSD takes all that follows the first `=` as the header.
+    let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="]).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
         return vec![];
     };
     let ids = |line: &str| {
