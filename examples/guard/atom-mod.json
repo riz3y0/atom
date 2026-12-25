@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "name": "guard",
+  "version": "1.0.0",
+  "description": "Stops Git commands that destroy work, even with auto-accept on (needs bash)",
+  "instructions": "Commands that rewrite or discard Git history are blocked here. Ask the user to run them.",
+  "hooks": {
+    "tool_start": {
+      "tools": [
+        "bash",
+        "elevate"
+      ],
+      "block": true,
+      "run": "case \"$ATOM_COMMAND\" in\n  *\"push --force\"*|*\"push -f\"*|*\"reset --hard\"*|*\"clean -fd\"*|*\"branch -D\"*)\n    echo \"this can destroy work; ask the user to run it\"\n    exit 1 ;;\nesac"
+    }
+  }
+}

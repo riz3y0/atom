@@ -832,7 +832,7 @@ pub fn needs_ok(name: &str, i: &Value) -> bool {
         // Outside code mode python is just Python: it always asks, as before.
         "python" => !code_mode() || !python_readonly(i["code"].as_str().unwrap_or("")),
         "bash" | "elevate" | "write" | "edit" | "fetch" | "patch" => true,
-        n if n.starts_with("my_") || crate::plugins::is_tool(n) => true,
+        n if n.starts_with("my_") || crate::mods::is_tool(n) => true,
         "files" => i["op"].as_str() != Some("mkdir"),
         n if crate::mcp::is_mcp(n) => crate::mcp::needs_ok(n, i),
         "peer" => crate::cluster::needs_ok(i),
@@ -961,7 +961,7 @@ pub fn summary(name: &str, i: &Value) -> String {
         "todo" => format!("{} items", i["items"].as_array().map_or(0, |a| a.len())),
         "ask" => i["question"].as_str().unwrap_or("").to_string(),
         "make_tool" => format!("{} {}", i["action"].as_str().unwrap_or(""), i["name"].as_str().unwrap_or("")),
-        n if n.starts_with("my_") || crate::plugins::is_tool(n) => i.to_string().chars().take(120).collect(),
+        n if n.starts_with("my_") || crate::mods::is_tool(n) => i.to_string().chars().take(120).collect(),
         "settings" => {
             let s = i.to_string();
             if s == "{}" { "show".into() } else { s.chars().take(120).collect() }
@@ -1030,7 +1030,7 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
             let header = if files.is_empty() { String::new() } else { format!("files: {}\n", files.join(", ")) };
             Some(format!("{header}{}", cap_lines(diff, 40)))
         }
-        n if crate::plugins::is_tool(n) => Some(crate::plugins::session().tools.get(n)?.script(i).unwrap_or_else(|e| e)),
+        n if crate::mods::is_tool(n) => Some(crate::mods::session().tool(n)?.script(i).unwrap_or_else(|e| e)),
         "bash" => Some(cap_lines(i["command"].as_str()?, 25)),
         "python" => Some(cap_lines(i["code"].as_str()?, 25)),
         "files" => {
@@ -1057,9 +1057,9 @@ pub fn preview(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
 pub fn is_dangerous(name: &str, i: &Value, cwd: &Path) -> Option<String> {
     let cwd_norm = normalize_path(cwd, ".");
     match name {
-        n if crate::plugins::is_tool(n) => {
-            let registry = crate::plugins::session();
-            let tool = registry.tools.get(n)?;
+        n if crate::mods::is_tool(n) => {
+            let registry = crate::mods::session();
+            let tool = registry.tool(n)?;
             detect_dangerous_bash(&tool.command).or_else(|| detect_dangerous_bash(&tool.script(i).ok()?))
         }
         "bash" => {
@@ -1396,6 +1396,15 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
     if let Some(bad) = i.get("_invalid_json") {
         return (false, format!("tool input was not valid JSON: {bad}"));
     }
+    if let Some(why) = crate::mods::before_tool(name, i, &ctx.cwd, cancel) {
+        return (false, why);
+    }
+    let (ok, mut out) = run_tool(name, i, ctx, cancel, tail);
+    crate::mods::after_tool(name, i, ok, &mut out, &ctx.cwd, cancel);
+    (ok, out)
+}
+
+fn run_tool(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String)) -> (bool, String) {
     // Same search, or GET of the same URL within two minutes: answer from memory.
     let get = name == "fetch" && i["method"].as_str().is_none_or(|m| m.eq_ignore_ascii_case("get"));
     let web = (name == "search" || get).then(|| format!("{name} {i}"));
@@ -1418,8 +1427,8 @@ pub fn run(name: &str, i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(
         "glob" => glob(i, ctx, cancel),
         "todo" => todo(i, ctx),
         "make_tool" => make_tool(i, ctx),
-        n if crate::plugins::is_tool(n) => crate::plugins::session().tools.get(n)
-            .ok_or_else(|| format!("plugin tool {n} is not enabled"))
+        n if crate::mods::is_tool(n) => crate::mods::session().tool(n)
+            .ok_or_else(|| format!("mod tool {n} is not enabled"))
             .and_then(|tool| {
                 let script = tool.script(i)?;
                 bash_run(&json!({"command":script,"timeout":tool.timeout}), ctx, cancel, tail, false)
@@ -2747,7 +2756,7 @@ fn elevate_run(i: &Value, ctx: &Ctx, cancel: &AtomicBool, tail: &dyn Fn(String))
 }
 
 fn scratch(ctx: &Ctx) -> PathBuf {
-    if ctx.spill.as_os_str().is_empty() { std::env::temp_dir().join("atom") } else { ctx.spill.clone() }
+    if ctx.spill.as_os_str().is_empty() { crate::config::scratch_root().join("shared") } else { ctx.spill.clone() }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -5091,7 +5100,7 @@ fn cap_to_budget(name: &str, mut input: Value, deadline: Option<&Instant>) -> Va
 /// for the whole call, and `ask` needs the agent thread that call occupies.
 fn bridge_refusal(name: &str) -> Option<String> {
     match name {
-        n if crate::plugins::is_tool(n) => Some(format!("call {n} directly outside Python for its own approval preview")),
+        n if crate::mods::is_tool(n) => Some(format!("call {n} directly outside Python for its own approval preview")),
         "python" => Some("python can't run inside python (this session is already running your code); keep it in plain Python".into()),
         "ask" => Some("the user can't be asked from inside python; ask with the ask tool, then continue".into()),
         _ => None,

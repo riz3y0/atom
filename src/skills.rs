@@ -6,6 +6,7 @@
 use crate::Res;
 use crate::config;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,13 +14,15 @@ use std::process::Command;
 pub struct Skill {
     pub name: String,
     pub desc: String,
-    /// Its folder; empty for a skill that ships inside atom.
+    /// Its folder; empty for a skill that ships inside atom or a mod.
     pub dir: PathBuf,
-    text: Option<&'static str>,
+    text: Option<Cow<'static, str>>,
+    /// The mod it comes from.
+    from: Option<String>,
 }
 
 /// Skills that ship inside atom. An installed skill with the same name replaces one.
-const BUNDLED: [&str; 12] = [
+const BUNDLED: [&str; 14] = [
     include_str!("../skills/atom-code/SKILL.md"),
     include_str!("../skills/atom-frontend/SKILL.md"),
     include_str!("../skills/atom-debug/SKILL.md"),
@@ -32,6 +35,8 @@ const BUNDLED: [&str; 12] = [
     include_str!("../skills/atom-perf/SKILL.md"),
     include_str!("../skills/atom-git/SKILL.md"),
     include_str!("../skills/atom-plan/SKILL.md"),
+    include_str!("../skills/atom-mods/SKILL.md"),
+    include_str!("../skills/atom-configure/SKILL.md"),
 ];
 
 /// Suggested skills: (name, GitHub repo, folder in the repo, what it does).
@@ -104,20 +109,25 @@ pub fn installed(cwd: &Path) -> Vec<Skill> {
             let (name, desc) = front(&t);
             let name = name.unwrap_or_else(|| d.file_name().unwrap_or_default().to_string_lossy().into_owned());
             if !out.iter().any(|s| s.name == name) {
-                out.push(Skill { name, desc, dir: d, text: None });
+                out.push(Skill { name, desc, dir: d, text: None, from: None });
             }
         }
     }
     out
 }
 
-/// Every skill the model can load: the installed ones, then atom's own.
+/// Every skill the model can load: the installed ones, atom's own, then those of mods.
 pub fn all(cwd: &Path) -> Vec<Skill> {
     let mut out = installed(cwd);
     for t in BUNDLED {
         let (Some(name), desc) = front(t) else { continue };
         if !out.iter().any(|s| s.name == name) {
-            out.push(Skill { name, desc, dir: PathBuf::new(), text: Some(t) });
+            out.push(Skill { name, desc, dir: PathBuf::new(), text: Some(t.into()), from: None });
+        }
+    }
+    for (name, (id, s)) in &crate::mods::session().skills {
+        if !out.iter().any(|s| s.name == *name) {
+            out.push(Skill { name: name.clone(), desc: s.description.clone(), dir: PathBuf::new(), text: Some(s.text.clone().into()), from: Some(id.clone()) });
         }
     }
     out
@@ -133,9 +143,9 @@ pub fn prompt_section(cwd: &Path) -> String {
     s.push_str(
         "When a substantial task matches one, load it with `skill` before you start and follow it: one is usually enough, two at most, each once. Skip them for small or routine changes and questions. The user's request and the project's conventions win over a skill.",
     );
-    // atom's own always stay on the list, however many are installed.
+    // atom's own and those of mods always stay on the list, however many are installed.
     let own = list.iter().filter(|k| k.text.is_some()).count();
-    for k in list.iter().filter(|k| k.text.is_none()).take(40 - own).chain(list.iter().filter(|k| k.text.is_some())) {
+    for k in list.iter().filter(|k| k.text.is_none()).take(40usize.saturating_sub(own)).chain(list.iter().filter(|k| k.text.is_some())) {
         let d = if k.desc.chars().count() > 84 {
             let short: String = k.desc.chars().take(83).collect();
             format!("{}…", short.rsplit_once(' ').map_or(short.as_str(), |(prefix, _)| prefix))
@@ -162,8 +172,9 @@ pub fn load(i: &Value, cwd: &Path) -> Res<String> {
     let Some(k) = list.iter().find(|s| s.name == name).or_else(|| list.iter().find(|s| s.name.strip_prefix("atom-").is_some_and(|n| n == name))) else {
         return Err(format!("no skill `{name}`; available: {}", list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")));
     };
-    if let Some(t) = k.text {
-        return Ok(format!("[skill {}, part of atom]\n{}", k.name, body(t).trim()));
+    if let Some(t) = &k.text {
+        let owner = k.from.as_ref().map_or("atom".into(), |id| format!("the mod {id}"));
+        return Ok(format!("[skill {}, part of {owner}]\n{}", k.name, body(t).trim()));
     }
     let t = fs::read_to_string(k.dir.join("SKILL.md")).map_err(|e| e.to_string())?;
     let mut files = vec![];
@@ -232,7 +243,8 @@ pub fn listing(cwd: &Path) -> String {
     let list = installed(cwd);
     let mut s = String::from("part of atom:\n");
     for k in all(cwd).iter().filter(|k| k.text.is_some()) {
-        s += &format!("{:<20} {}\n", k.name, k.desc);
+        let from = k.from.as_ref().map(|id| format!(" (mod {id})")).unwrap_or_default();
+        s += &format!("{:<20} {}{from}\n", k.name, k.desc);
     }
     s += if list.is_empty() { "\nnone installed\n" } else { "\ninstalled:\n" };
     for k in &list {

@@ -5,7 +5,7 @@
     # .NET defaults can't negotiate TLS 1.2 with GitHub.
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $version = '0.3.7'
+    $version = '0.3.8'
     $base = "https://github.com/riz3y0/atom/releases/download/v$version"
     # x64 PowerShell emulated on ARM64 sees AMD64 in its own environment; the
     # machine-wide value in the registry names the native architecture.

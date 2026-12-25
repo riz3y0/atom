@@ -165,7 +165,7 @@ pub fn run(args: &[String]) -> Res<String> {
             let exe = exe.clone();
             thread::spawn(move || {
                 let mut cmd = Command::new(exe);
-                cmd.current_dir(tree).args(["--no-plugins", "-p", &task]);
+                cmd.current_dir(tree).args(["--no-mods", "-p", &task]);
                 run_limited(cmd, WORKER_LIMIT)
             })
         })

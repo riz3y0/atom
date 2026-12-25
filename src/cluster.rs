@@ -92,7 +92,8 @@ fn config_json() -> Value {
 }
 
 fn save_peer(name: &str, peer: Value) -> Res<()> {
-    let mut v = config_json();
+    // An invalid file is an error here, never replaced.
+    let mut v = config::read_config(&config_path())?;
     v["peers"][name] = peer;
     config::save_config(&config_path(), &v)
 }
@@ -324,7 +325,7 @@ fn handle(srv: &Server, s: TcpStream) -> Res<()> {
                 g.entry(peer.clone())
                     .or_insert_with(|| {
                         let mut c = Ctx::new(srv.cwd.clone());
-                        c.spill = std::env::temp_dir().join(format!("atom-peer-{}", sanitize_peer(&peer)));
+                        c.spill = config::scratch_root().join(format!("peer-{}", sanitize_peer(&peer)));
                         c
                     })
                     .clone()

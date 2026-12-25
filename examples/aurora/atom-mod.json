@@ -1,0 +1,61 @@
+{
+  "api": 1,
+  "name": "aurora",
+  "version": "1.0.0",
+  "description": "A full theme with its own mark, spinner and words, in two versions",
+  "theme": {
+    "glow": "#7fe3c0",
+    "accent": "#7fe3c0",
+    "text": "#eef5f4",
+    "muted": "#93a8ad",
+    "faint": "#64777d",
+    "cyan": "#8fd3f0",
+    "blue": "#a9c1ff",
+    "deep": "#5d7fa8",
+    "pink": "#f2a7c8",
+    "red": "#f29aa0",
+    "green": "#9be3a8",
+    "yellow": "#f0d999",
+    "diff_add": "#15382f",
+    "diff_del": "#432530",
+    "diff_hunk": "#1c2b3d"
+  },
+  "themes": {
+    "ember": {
+      "glow": "#ff9d6c",
+      "accent": "#ff9d6c",
+      "text": "#f8efe9",
+      "muted": "#b09c93",
+      "faint": "#7d6c65",
+      "cyan": "#f3c98b",
+      "blue": "#f0b6a0",
+      "deep": "#9c6450",
+      "diff_hunk": "#3a2a22"
+    }
+  },
+  "ui": {
+    "brand": "aurora",
+    "mark": "❋",
+    "placeholder": "what are we building? · @file · / for commands",
+    "thinking": "Drifting",
+    "spinner": [
+      "▁",
+      "▂",
+      "▃",
+      "▄",
+      "▅",
+      "▆",
+      "▅",
+      "▄",
+      "▃",
+      "▂"
+    ]
+  },
+  "keys": {
+    "f7": "/theme aurora",
+    "f8": "/theme aurora:ember"
+  },
+  "settings": {
+    "theme": "aurora"
+  }
+}

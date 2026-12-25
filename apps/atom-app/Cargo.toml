@@ -1,6 +1,6 @@
 [package]
 name = "atom-app"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 description = "Atom for desktop and phones: run and follow Atom coding sessions"
 repository = "https://github.com/riz3y0/atom"

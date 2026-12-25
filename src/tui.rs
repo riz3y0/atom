@@ -6,6 +6,7 @@ mod workspace;
 mod preview;
 mod enhance;
 mod glow;
+mod mods;
 mod lottery;
 mod pointer;
 mod screen;
@@ -18,6 +19,7 @@ use crate::Res;
 use crate::agent::{Agent, AskReq, CallState, Cmd, Ev, Past, Stats};
 use crate::config::{self, Auth, Config, data_dir};
 use crate::providers::{self, Provider};
+use crate::settings;
 use crate::tools::{self, CheckpointSummary};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
@@ -64,15 +66,26 @@ const BG_CARD_HDR: &str = "\x1b[48;2;37;37;37m";
 
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// `ATOM_REDUCED_MOTION=1`: running rows show a still mark instead of a spinner.
+/// Reduced motion: running rows show a still mark instead of a spinner.
+static STILL: AtomicBool = AtomicBool::new(false);
+
 fn still() -> bool {
-    static STILL: OnceLock<bool> = OnceLock::new();
-    *STILL.get_or_init(|| std::env::var_os("ATOM_REDUCED_MOTION").is_some_and(|s| s != "0"))
+    STILL.load(Relaxed)
+}
+
+/// `ATOM_REDUCED_MOTION` (anything but 0 = on) wins over the saved setting.
+fn reduced_motion(raw: &Value) -> bool {
+    std::env::var_os("ATOM_REDUCED_MOTION").filter(|s| !s.is_empty()).map_or_else(|| settings::on(raw, "reduced_motion"), |s| s != "0")
 }
 
 /// The spinner frame for something that started `ms` ago.
-fn spin(ms: u128) -> &'static str {
-    if still() { "⋯" } else { SPIN[(ms / 80) as usize % SPIN.len()] }
+fn spin(ms: u128) -> String {
+    if still() {
+        return "⋯".into();
+    }
+    let (own, at) = (crate::mods::session(), (ms / 80) as usize);
+    let frames = &own.look.spinner;
+    if frames.is_empty() { SPIN[at % SPIN.len()].into() } else { frames[at % frames.len()].clone() }
 }
 /// Re-send the cache shortly before its 5-minute TTL runs out.
 const PING_EVERY: Duration = Duration::from_secs(240);
@@ -481,7 +494,7 @@ struct Entry {
 }
 
 /// (name, description, takes an argument), in the order the menu shows them.
-const COMMANDS: [(&str, &str, bool); 49] = [
+const COMMANDS: [(&str, &str, bool); 50] = [
     ("model", "show or set the model", true),
     ("resume", "switch to a saved session of this directory", true),
     ("undo", "revert files and conversation to a checkpoint", true),
@@ -522,11 +535,12 @@ const COMMANDS: [(&str, &str, bool); 49] = [
     ("agents", "the agent team: who is doing what", false),
     ("swarm", "hand TEXT to a swarm of 100+ agents under one leader · on, off, stop", true),
     ("palette", "search actions and sessions · Ctrl+P", false),
+    ("settings", "view and change saved settings · KEY VALUE", false),
     ("fast", "toggle fast output mode (supported models, premium price)", false),
     ("route", "opt in · MODEL MODEL … from fast to strong, or off", true),
-    ("theme", "select plugin theme or default", true),
+    ("theme", "colours from a mod, or default", true),
     ("mcp", "MCP servers and their tools", false),
-    ("plugins", "manage plugins · /plugins help", false),
+    ("mods", "customize atom: install and manage mods · /mods help", false),
     ("skills", "installed and suggested skills", false),
     ("login", "switch provider or account", false),
     ("providers", "providers found on this machine, with model counts", false),
@@ -560,6 +574,9 @@ enum Msg {
     SessionsLoaded(Vec<crate::agent::SessionInfo>),
     DiscoveryDone,
     SelftestLine(String, bool),
+    /// A line from a mod's hook (true = it failed), and the status text of the mod named first.
+    ModSays(String, bool),
+    ModStatus(String, String),
     /// The terminal stopped delivering input for good.
     InputLost,
 }
@@ -608,6 +625,12 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
 
     let mut ui = Ui::new(ctx, auto, cancel, paused, pause_ack, opts, stats);
     (ui.cfg, ui.tx, ui.detach, ui.steer) = (Some(net_cfg), Some(tx), detach, steer);
+    let raw = &live_cfg.raw;
+    ui.reduced_motion = reduced_motion(raw);
+    STILL.store(ui.reduced_motion, Relaxed);
+    ui.expand = settings::on(raw, "expand_thinking");
+    ui.expand_tools = settings::on(raw, "expand_tools");
+    ui.theme = raw["theme"].as_str().unwrap_or_default().into();
     ui.live = Some(live_cfg);
     ui.pending_model = pending_model;
     ui.git_branch = branch;
@@ -628,6 +651,8 @@ Run atom from Windows Terminal, or via `winpty atom` in mintty; `atom -p \"task\
         ui.warm_conn(); // its model list comes from a CLI, not over the connection
     }
     ui.ensure_sessions();
+    ui.watch_mods();
+    ui.fire("session_start", "", "");
     // When a change last reached the screen; the frames an animation asks for don't count.
     let (mut shown, mut fresh) = (Instant::now(), false);
     let mut due = Some(shown);
@@ -734,6 +759,7 @@ fn spawn_agent(mut a: Agent, rx: mpsc::Receiver<Cmd>, tx: mpsc::Sender<Msg>) {
                 Cmd::Effort(e) => a.set_effort(e, &mut emit),
                 Cmd::Fast(f) => a.set_fast(f, &mut emit),
                 Cmd::Config(c) => a.set_config(c, &mut emit),
+                Cmd::Setting(k, v) => a.set_setting(k, v, &mut emit),
                 Cmd::SetModels(m) => a.set_models(m, &mut emit),
                 Cmd::Providers(p) => a.set_providers(p),
                 Cmd::Shell(c) => a.shell(c, &mut emit),
@@ -1183,6 +1209,8 @@ struct Ui {
     evidence: VerifiedLedger,
     panel: Option<Panel>,
     theme: String,
+    /// What each mod's status command last said.
+    mod_status: HashMap<String, String>,
     workspace: Option<String>,
     preview_at: Option<Instant>,
     reduced_motion: bool,
@@ -1331,9 +1359,10 @@ impl Ui {
             evidence: VerifiedLedger::default(),
             panel: None,
             theme: String::new(),
+            mod_status: HashMap::new(),
             workspace: None,
             preview_at: None,
-            reduced_motion: std::env::var_os("ATOM_REDUCED_MOTION").is_some_and(|s| s != "0"),
+            reduced_motion: reduced_motion(&Value::Null),
             light: (light, light, None),
             done_at: None,
             prev_w: 0,
@@ -1934,6 +1963,18 @@ impl Ui {
                 return Pace::Still;
             }
             Msg::Ev(e) => self.on_ev(e),
+            Msg::ModSays(line, warn) => {
+                if line.trim().is_empty() {
+                    return Pace::Still;
+                }
+                self.show_toast(trunc(&sanitize_raw(&line), 120), warn);
+            }
+            Msg::ModStatus(id, text) => {
+                let text = trunc(&sanitize_raw(&text), 60);
+                if self.mod_status.insert(id, text.clone()).unwrap_or_default() == text {
+                    return Pace::Still;
+                }
+            }
             Msg::SelftestLine(line, done) => {
                 self.items.push(Item::new(Kind::Text(line)));
                 if done { self.running = false; self.status = "selftest complete".into(); }
@@ -2001,9 +2042,13 @@ impl Ui {
             return;
         }
         if let Some(panel) = &mut self.panel {
-            if let Panel::History { query, selected } | Panel::Palette { query, selected, .. } = panel {
-                query.push_str(&sanitize_reply_paste(s));
-                *selected = 0;
+            match panel {
+                Panel::Settings { edit: Some(text), .. } => text.push_str(&sanitize_reply_paste(s)),
+                Panel::History { query, selected } | Panel::Palette { query, selected, .. } | Panel::Settings { query, selected, .. } => {
+                    query.push_str(&sanitize_reply_paste(s));
+                    *selected = 0;
+                }
+                _ => {}
             }
             return;
         }
@@ -2088,6 +2133,7 @@ impl Ui {
                 self.close_think();
                 self.transient_status = None;
                 self.status = format!("{name} {}", sanitize_raw(&tools::summary(&name, &input)));
+                self.fire("tool_start", &name, "");
                 self.call(round, id, name, input, None, None);
             }
             Ev::Call { round, id, name, input, batch, state } => {
@@ -2100,7 +2146,10 @@ impl Ui {
                 }
             }
             Ev::ToolOut { id, ok, out } => {
-                self.notify_plugins("tool_end");
+                if let Some(Item { kind: Kind::Tool { name, .. }, .. }) = self.tool(&id) {
+                    let name = name.clone();
+                    self.fire("tool_end", &name, "");
+                }
                 let motion_off = self.reduced_motion;
                 self.stopping.retain(|s| *s != id);
                 if let Some(at) = self.items.iter().rposition(|it| matches!(&it.kind, Kind::Tool { id: i, .. } if i == &id)) {
@@ -2119,6 +2168,7 @@ impl Ui {
             Ev::Ask(req, tx) => {
                 self.panel = None;
                 self.status = "waiting for approval".into();
+                self.fire("ask", "", &req.summary);
                 self.ask = Some(AskPrompt { req, tx, shown_at: Instant::now(), scroll: 0, sel: 0 });
                 self.notify_user("atom · approval needed", "the model is waiting for your approval");
             }
@@ -2173,6 +2223,7 @@ impl Ui {
                         (self.boot_at, self.spin) = (Instant::now(), Spin::new());
                     }
                     self.restore(history);
+                    self.fire("session_start", "", "");
                 }
             }
             Ev::Providers(list) => {
@@ -2210,11 +2261,14 @@ impl Ui {
             Ev::Error(s) => {
                 self.close_think();
                 self.transient_status = None;
+                self.fire("error", "", &s);
                 self.items.push(Item::new(Kind::Error(s)));
             }
             Ev::Done => {
                 self.done_at = Some(Instant::now());
-                self.notify_plugins("turn_end");
+                let reply = self.items.iter().rev().take_while(|it| !matches!(it.kind, Kind::User(_)));
+                let reply = reply.filter_map(|it| if let Kind::Text(t) = &it.kind { Some(t.clone()) } else { None }).next().unwrap_or_default();
+                self.fire("turn_end", "", &reply);
                 self.close_think();
                 // Calls still waiting when the turn ends never ran.
                 let st = if self.interrupted { CallState::Cancelled } else { CallState::Skipped };
@@ -2285,7 +2339,7 @@ impl Ui {
         if self.input.first() == Some(&'/') {
             let s: String = self.input.iter().collect();
             if let Some((prefix, query)) = s.split_once(' ').filter(|(p, _)| matches!(*p, "/plugins" | "/mods")) {
-                return crate::plugins::ACTIONS.iter()
+                return crate::mods::ACTIONS.iter()
                     .filter(|(op, _, _)| op.starts_with(query))
                     .map(|(op, desc, arg)| entry(format!("{prefix} {op}{}", if *arg { " " } else { "" }), desc.to_string(), !arg))
                     .collect();
@@ -2373,6 +2427,14 @@ impl Ui {
                     })
                     .collect();
             }
+            if let Some(q) = s.strip_prefix("/theme ").map(str::trim) {
+                let mods = crate::mods::session();
+                return std::iter::once("default")
+                    .chain(mods.themes.keys().map(String::as_str))
+                    .filter(|t| t.contains(q))
+                    .map(|t| entry(format!("/theme {t}"), if t == self.theme { "current" } else { "" }.into(), true))
+                    .collect();
+            }
             if let Some(q) = s.strip_prefix("/effort ").map(str::trim) {
                 return EFFORTS
                     .iter()
@@ -2418,8 +2480,8 @@ impl Ui {
             let mut hits: Vec<(u8, Entry)> = COMMANDS
                 .iter()
                 .filter_map(|&(n, d, arg)| Some((rank(n, d)?, entry(format!("/{n}{}", if arg { " " } else { "" }), d.to_string(), !arg))))
-                .chain(crate::plugins::session().commands.iter()
-                    .filter_map(|(n, cmd)| Some((rank(n, &cmd.description)?, entry(format!("/{n} "), cmd.description.clone(), false)))))
+                .chain(crate::mods::session().commands.iter()
+                    .filter_map(|(n, cmd)| Some((rank(n, &cmd.description)?, entry(format!("/{n}{}", if cmd.takes_args() { " " } else { "" }), cmd.description.clone(), !cmd.takes_args())))))
                 .collect();
             hits.sort_by_key(|h| h.0);
             return hits.into_iter().map(|h| h.1).collect();
@@ -2497,6 +2559,9 @@ impl Ui {
         }
 
         self.prewarm();
+        if self.mod_key(k) {
+            return;
+        }
 
         // 3. Popup menu navigation & completion.
         let menu = self.menu();
@@ -2550,17 +2615,7 @@ impl Ui {
             KeyCode::Char('d') if ctrl && !alt && self.input.is_empty() => self.exit(),
             KeyCode::Char('l') if ctrl && !alt => self.wipe = true,
             KeyCode::Char('g') if ctrl && !alt => self.enhance_key(),
-            KeyCode::Char('o') if ctrl && !alt => {
-                self.expand = !self.expand;
-                for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Think { .. })) {
-                    it.flipped = false;
-                    it.invalidate();
-                }
-                self.show_toast(
-                    if self.expand { "thinking blocks expanded" } else { "thinking blocks collapsed" },
-                    false,
-                );
-            }
+            KeyCode::Char('o') if ctrl && !alt => self.toggle_expand(),
             // Toggle expanded tool outputs: Ctrl+E when input is empty, or Alt+E anytime.
             KeyCode::Char('e') if (ctrl && !alt && self.input.is_empty()) || (alt && !ctrl) => {
                 self.toggle_expand_tools();
@@ -2866,6 +2921,78 @@ impl Ui {
         }
     }
 
+    /// `/settings` opens the view, `/settings KEY` finds one, `/settings KEY VALUE` changes it.
+    fn settings_cmd(&mut self, arg: &str) {
+        let done = match arg.split_once(char::is_whitespace) {
+            Some((key, text)) => self.change_setting(key, text),
+            None => match config::read_config(&config::config_path()) {
+                Ok(raw) => {
+                    self.panel = Some(Panel::Settings { query: arg.into(), selected: 0, edit: None, raw, said: None });
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+        };
+        self.note(done.unwrap_or_else(|e| format!("settings: {e}")));
+    }
+
+    /// Saves a setting and applies it; says what happened.
+    fn change_setting(&mut self, key: &str, text: &str) -> Res<String> {
+        let s = settings::find(key).ok_or_else(|| format!("no setting named {key}; /settings lists them"))?;
+        let val = s.parse(text)?;
+        if let ("theme", Some(t)) = (s.key, val.as_str())
+            && !crate::mods::session().themes.contains_key(t)
+        {
+            return Err(format!("no theme named {t}; /theme lists them"));
+        }
+        settings::save(s.key, &val)?;
+        let raw = serde_json::json!({ s.key: val });
+        let shown = s.saved(&raw).unwrap_or_else(|| format!("default ({})", s.default));
+        if let Some(by) = settings::overridden(s.key) {
+            return Ok(format!("{key} saved as {shown}, but {by} wins in this session"));
+        }
+        if s.restart {
+            return Ok(format!("{key} saved as {shown}; restart atom to apply it"));
+        }
+        match s.key {
+            "reduced_motion" => {
+                self.reduced_motion = settings::on(&raw, s.key);
+                STILL.store(self.reduced_motion, Relaxed);
+            }
+            "expand_thinking" if self.expand != settings::on(&raw, s.key) => self.toggle_expand(),
+            "expand_tools" if self.expand_tools != settings::on(&raw, s.key) => self.toggle_expand_tools(),
+            "expand_thinking" | "expand_tools" => {}
+            "theme" => self.theme = val.as_str().unwrap_or_default().into(),
+            "swarm" => crate::swarm::enable(settings::on(&raw, s.key)),
+            _ => {
+                if let Some(c) = &mut self.cfg {
+                    c.set(s.key, &val);
+                    self.o.keepalive_min = c.keepalive_min;
+                    if let Some(l) = self.live.as_mut().filter(|l| (l.auth, &l.base_url) == (c.auth, &c.base_url)) {
+                        l.set(s.key, &val);
+                    }
+                }
+                self.send(Cmd::Setting(s.key, val));
+                if self.running {
+                    return Ok(format!("{key} saved as {shown}; applies after this turn"));
+                }
+            }
+        }
+        Ok(format!("{key} set to {shown}"))
+    }
+
+    fn toggle_expand(&mut self) {
+        self.expand = !self.expand;
+        for it in self.items.iter_mut().filter(|i| matches!(i.kind, Kind::Think { .. })) {
+            it.flipped = false;
+            it.invalidate();
+        }
+        self.show_toast(
+            if self.expand { "thinking blocks expanded" } else { "thinking blocks collapsed" },
+            false,
+        );
+    }
+
     fn toggle_expand_tools(&mut self) {
         self.select = None;
         self.expand_tools = !self.expand_tools;
@@ -3156,7 +3283,9 @@ impl Ui {
     }
 
     fn submit(&mut self, t: String) {
-        self.remember(&t);
+        if !settings::has_secret(&t) {
+            self.remember(&t);
+        }
         self.scroll_to(0);
         if let Some(c) = t.strip_prefix('/') {
             return self.command(c);
@@ -3245,14 +3374,8 @@ impl Ui {
         v
     }
 
-    fn notify_plugins(&mut self, event: &str) {
-        if let Some(msgs) = crate::plugins::session().hooks.get(event) {
-            self.show_toast(msgs.join("  ·  "), false)
-        }
-    }
-
     fn start(&mut self, t: String) {
-        self.notify_plugins("turn_start");
+        self.fire("turn_start", "", &t);
         self.turn_chars = 0;
         self.interrupted = false;
         let prompt = self.expand_tokens(&t);
@@ -3347,21 +3470,14 @@ impl Ui {
         match name {
             "selftest" => self.simulate([1, 10, 100, 1_000, 10_000, 100_000], Duration::from_secs(1)),
             "palette" => self.panel = Some(self.palette()),
+            "settings" => self.settings_cmd(arg),
             "workspace" => {
                 self.workspace = if self.workspace.is_some() && arg.is_empty() { None } else { Some(arg.to_string()) };
                 if self.workspace.is_some() {
                     self.show_toast("Workspace · needs 84 columns · F4 close", false)
                 }
             }
-            "theme" => {
-                let reg = crate::plugins::session();
-                if arg == "default" || reg.themes.contains_key(arg) {
-                    self.theme = arg.into();
-                    self.note(format!("Theme · {arg}"))
-                } else {
-                    self.note(format!("Themes · default  {}", reg.themes.keys().cloned().collect::<Vec<_>>().join("  ")))
-                }
-            }
+            "theme" => self.theme_cmd(arg),
             "timeline" => self.panel = Some(Panel::Timeline { selected: 0, confirm: false }),
             "status" => self.panel = Some(Panel::Session { top: 0 }),
             "tools" => self.panel = Some(self.tools_panel()),
@@ -3387,13 +3503,7 @@ impl Ui {
                     self.note(l);
                 }
             }
-            "plugins" | "mods" => {
-                let busy = self.running || crate::agent::background_running();
-                let result = crate::plugins::interactive(arg, busy).unwrap_or_else(|e| format!("plugins: {e}"));
-                for line in result.lines() {
-                    self.note(line);
-                }
-            }
+            "mods" | "plugins" => self.mods_cmd(arg),
             "skills" => {
                 for l in crate::skills::listing(&std::env::current_dir().unwrap_or_default()).lines() {
                     self.note(l.to_string());
@@ -3537,10 +3647,7 @@ impl Ui {
                 }
             }
             _ => {
-                if let Some(cmd) = crate::plugins::session().commands.get(name) {
-                    self.set_input(&cmd.expand(arg));
-                    self.show_toast("Plugin draft · review and press Enter to send", false);
-                } else {
+                if !self.mod_command(name, arg) {
                     self.note(format!("unknown command /{name}; try /help"));
                 }
             }
@@ -3695,16 +3802,7 @@ impl Ui {
 
         let (mut rows, (cx, cy)) = self.frame(w, h);
         if color_enabled() {
-            if let Some(theme) = crate::plugins::session().themes.get(&self.theme) {
-                for (key, old) in [("cyan", CYAN), ("accent", ACCENT), ("muted", PLUM_MUTED)] {
-                    if let Some(new) = theme.get(key) {
-                        for row in &mut rows {
-                            *row = row.replace(old, new);
-                        }
-                    }
-                }
-            }
-            let tints = glow::tints();
+            let tints = self.tints();
             for r in &mut rows {
                 *r = glow::tint(r, &tints);
             }
@@ -3759,7 +3857,7 @@ impl Ui {
 
     /// The model's light, faded over from the last model's. It greys while another window has the keyboard.
     fn light_up(&mut self) {
-        let own = glow::model_glow(&self.o.model);
+        let own = self.theme_color("glow").unwrap_or_else(|| glow::model_glow(&self.o.model));
         let want = if self.focused { own } else { lerp_rgb(own, (124, 128, 142), 0.7) };
         let t = self.light.2.map_or(1.0, |t| t.elapsed().as_secs_f64() / glow::FADE.as_secs_f64());
         let now = lerp_rgb(self.light.0, self.light.1, ease_out_cubic(t));
@@ -3833,7 +3931,7 @@ impl Ui {
 
     fn header(&self, w: usize) -> String {
         let s = &self.stats;
-        let brand = format!("  {ACCENT}✦{RST} {BOLD}{}", gradient_text("atom", 0.08, 0.36));
+        let brand = format!("  {ACCENT}{}{RST} {BOLD}{}", mods::mark(), gradient_text(&mods::brand(), 0.08, 0.36));
         let brand_w = vis(&brand);
 
         // Right-side telemetry segments (prioritized: verified, active LSP, ctx gauge, cache, cost).
@@ -3868,6 +3966,7 @@ impl Ui {
             let c = if s.cost < 0.01 { format!("${:.3}", s.cost) } else { format!("${:.2}", s.cost) };
             right_parts.push(format!("{LAVENDER}{c}{RST}"));
         }
+        right_parts.extend(self.mod_header().iter().map(|t| format!("{CYAN}{t}{RST}")));
 
         // Protect minimum left space for the brand and folder.
         let min_left = (brand_w + 2 + vis(&self.cwd).min(14)).min(w);
@@ -4056,7 +4155,7 @@ impl Ui {
             format!("{name} {}", sanitize_raw(&tools::summary(name, input)))
         } else if self.status == "thinking" {
             // A timer cannot tell us what the model is doing.
-            "Thinking".into()
+            mods::thinking()
         } else {
             self.status.clone()
         };
@@ -4098,6 +4197,8 @@ impl Ui {
         let mut rest = String::new();
         if self.enhancing.is_some() {
             rest = format!("{PLUM_FAINT} · {ORCHID}✦ enhancing your prompt…{RST}{PLUM_FAINT} · {RST}{}", quiet("ctrl+g cancel"));
+        } else if let Some(own) = self.mod_footer() {
+            rest = format!("{PLUM_FAINT} · {RST}{}", quiet(&own));
         } else {
             let expand = if self.expand_tools { "ctrl+e collapse" } else { "ctrl+e expand" };
             let think = if self.expand { "ctrl+o hide thinking" } else { "ctrl+o thinking" };
@@ -4421,14 +4522,10 @@ impl Ui {
             rows.push(row(keys, vis(hint_str)));
         } else if self.input.is_empty() {
             let hint = trunc(
-                if self.running {
-                    "type ahead; enter queues, ctrl+enter or alt+s sends now"
-                } else {
-                    "ask anything · @file to reference · / for commands"
-                },
+                &if self.running { "type ahead; enter queues, ctrl+enter or alt+s sends now".into() } else { mods::placeholder() },
                 inner.saturating_sub(2),
             );
-            rows.push(row(format!("{ACCENT}{BOLD}❯{RST} {PLUM_MUTED}{hint}{RST}"), 2 + vis(&hint)));
+            rows.push(row(format!("{ACCENT}{BOLD}{}{RST} {PLUM_MUTED}{hint}{RST}", mods::prompt()), 2 + vis(&hint)));
             caret = (1, 4);
         } else {
             let max_in = MAX_INPUT_ROWS.min(max_h.saturating_sub(2).max(1));
@@ -4442,7 +4539,7 @@ impl Ui {
             let first = cr.saturating_sub(max_in - 1).min(lines.len().saturating_sub(max_in));
             self.composer = (0, first, inner.saturating_sub(2).max(1));
             for (i, l) in lines.iter().enumerate().skip(first).take(max_in) {
-                let lead = if i == 0 { format!("{ACCENT}{BOLD}❯{RST} ") } else { "  ".into() };
+                let lead = if i == 0 { format!("{ACCENT}{BOLD}{}{RST} ", mods::prompt()) } else { "  ".into() };
                 rows.push(row(lead + l, 2 + vis(l)));
             }
             caret = (1 + cr - first, 4 + cc);
@@ -4505,7 +4602,7 @@ impl Ui {
         if rows < 6 || w < 20 {
             let f = SPIN[((t_secs * 12.0) as usize) % SPIN.len()];
             let scol = fg_rgb(spectrum(t_secs * 0.3));
-            let brand = format!("{BOLD}{}", gradient_text("atom", t_secs * 0.25, 0.35));
+            let brand = format!("{BOLD}{}", gradient_text(&mods::brand(), t_secs * 0.25, 0.35));
             let l1 = format!("{scol}{f}{RST} {brand} {PLUM_MUTED}v{ver}{RST}");
             let mut block = vec![center(l1.clone(), vis(&l1))];
             if rows >= 2 {
@@ -7702,16 +7799,16 @@ mod tests {
     }
 
     #[test]
-    fn plugin_subcommands_complete_and_dispatch_locally() {
+    fn mod_subcommands_complete_and_dispatch_locally() {
         let (mut ui, rx) = test_ui();
-        for alias in ["/plugins", "/mods"] {
+        for alias in ["/mods", "/plugins"] {
             ui.set_input(&format!("{alias} ena"));
             ui.on_key(key(KeyCode::Tab, KeyModifiers::NONE));
             assert_eq!(ui.input.iter().collect::<String>(), format!("{alias} enable "));
             assert!(ui.menu().is_empty());
         }
-        ui.command("plugins help");
-        assert!(ui.items.iter().any(|it| matches!(&it.kind, Kind::Note(s) if s.contains("/plugins install"))));
+        ui.command("mods help");
+        assert!(ui.items.iter().any(|it| matches!(&it.kind, Kind::Note(s) if s.contains("/mods install"))));
         assert!(rx.try_recv().is_err());
     }
 
@@ -7866,6 +7963,34 @@ mod tests {
                 assert!(rows.iter().any(|l| l.contains("Waiting for file activity")))
             }
         }
+    }
+
+    #[test]
+    fn the_settings_panel_searches_masks_secrets_and_keeps_rejected_values() {
+        let (mut ui, rx) = test_ui();
+        let raw = serde_json::json!({"lsp": false, "brave_api_key": "abc123"});
+        ui.panel = Some(Panel::Settings { query: String::new(), selected: 0, edit: None, raw, said: None });
+        for (w, h) in [(20, 6), (40, 12), (100, 24)] {
+            let rows = ui.frame(w, h).0;
+            assert_eq!(rows.len(), h);
+            assert!(rows.iter().all(|s| vis(s) <= w), "{w}x{h}");
+        }
+        ui.handle(Msg::Term(Event::Paste("brave".into())));
+        let shown = strip_ansi(&ui.frame(100, 24).0.join("\n"));
+        assert!(shown.contains("brave_api_key") && !shown.contains("abc123") && !shown.contains("read_lines"), "{shown}");
+
+        let Some(Panel::Settings { query, .. }) = &mut ui.panel else { panic!("closed") };
+        *query = "read_lines".into();
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Char('7'), KeyModifiers::NONE));
+        ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        let Some(Panel::Settings { edit, said, .. }) = &ui.panel else { panic!("closed") };
+        assert_eq!(edit.as_deref(), Some("7"));
+        assert!(said.as_ref().is_some_and(|s| s.as_ref().is_err_and(|e| e.contains("from 50"))));
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(ui.panel, Some(Panel::Settings { edit: None, .. })));
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(ui.panel.is_none() && rx.try_recv().is_err());
     }
 
     #[test]

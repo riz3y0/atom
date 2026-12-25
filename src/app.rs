@@ -111,7 +111,7 @@ fn history_json(h: Vec<Past>) -> Value {
 /// `atom __app_worker`: run in the project folder by the server. Settings come
 /// from the environment: ATOM_APP_RESUME ("last" or a session id), ATOM_APP_AUTO.
 pub fn worker() -> Res<()> {
-    let mut cfg = config::load().ok_or("this computer isn't signed in to a model provider yet: run `atom login` on it")?;
+    let mut cfg = config::try_load()?.ok_or("this computer isn't signed in to a model provider yet: run `atom login` on it")?;
     let resume = std::env::var("ATOM_APP_RESUME").unwrap_or_default();
     if !resume.is_empty() && resume != "last" {
         if !cfg.raw.is_object() {
@@ -119,8 +119,8 @@ pub fn worker() -> Res<()> {
         }
         cfg.raw["_resume_id"] = resume.clone().into();
     }
+    crate::mods::start(&mut cfg, false);
     crate::lsp::set_enabled(cfg.lsp_enabled());
-    crate::plugins::start(false);
     let auto = Arc::new(AtomicBool::new(std::env::var("ATOM_APP_AUTO").is_ok_and(|v| v == "1")));
     let cancel = Arc::new(AtomicBool::new(false));
     let provs = crate::providers::all(&cfg);

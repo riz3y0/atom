@@ -20,7 +20,7 @@ pub enum Failure {
 fn speaks_for_itself(name: &str) -> bool {
     matches!(name, "bash" | "elevate" | "python" | "task" | "agent" | "peer")
         || name.starts_with("my_")
-        || crate::plugins::is_tool(name)
+        || crate::mods::is_tool(name)
         || crate::mcp::is_mcp(name)
 }
 

@@ -125,9 +125,9 @@ The commands and shortcuts below are proposals unless described as existing beha
 - [ ] Cache file contents and highlighted rows in the workspace pane. Avoid disk reads and full syntax highlighting on every frame.
 - [ ] Add a searchable transcript with next and previous match, filters by tool or file, and a shortcut back to the latest message.
 - [ ] Rank Ctrl+P results by exact match, recent use, and current context. Show shortcuts beside actions and preserve drafts on cancel.
-- [ ] Show disabled plugin commands in search with a clear explanation and a route to review the plugin.
+- [ ] Show disabled mod commands in search with a clear explanation and a route to review the mod.
 - [ ] Make queued prompts editable and reorderable. Clearly distinguish “send next” from “interrupt and send now”.
-- [ ] Make keybindings configurable and detect collisions with terminal shortcuts and plugin commands.
+- [ ] Let atom's own keybindings be changed. Mods can already add keys.
 - [ ] Add a small first-run walkthrough that disappears after the first successful turn and can be reopened from Help.
 
 ### 08 · Better previews
@@ -197,16 +197,16 @@ The commands and shortcuts below are proposals unless described as existing beha
 - [ ] Add safe cleanup for abandoned worktrees. Show unsaved changes and require confirmation before discarding them.
 - [ ] Make handoffs small and structured with goals, decisions, changed files, failed attempts, and remaining work.
 
-### 14 · Plugin ecosystem
+### 14 · Mod ecosystem
 
-- [ ] Add a searchable plugin browser with installed, enabled, disabled, and update-available states.
+- [ ] Add a searchable mod browser with installed, enabled, disabled, and update-available states.
 - [ ] Show manifest diffs, source URLs, pinned revisions, and requested capabilities before installing or updating.
-- [ ] Let users trust a plugin for one session or one project. Keep third-party code disabled until explicitly enabled.
-- [ ] Add a project plugin lockfile for reproducible setups. Opening a repository must never silently activate its plugins.
+- [ ] Let users trust a mod for one session or one project. Keep third-party code disabled until explicitly enabled.
+- [ ] Add a project mod lockfile for reproducible setups. Opening a repository must never silently activate its mods.
 - [ ] Expand declarative themes with semantic colors, contrast validation, live previews, and a reset action.
 - [ ] Add optional hooks for verification, errors, and session completion. Keep notifications separate from hooks that execute code.
 - [ ] Provide a manifest validator, an offline test command, compatibility guidance, and examples for prompts, themes, tools, and notifications.
-- [ ] Report plugin startup time, failed commands, and naming conflicts without breaking the rest of the session.
+- [ ] Report mod startup time, failed commands, and naming conflicts without breaking the rest of the session.
 
 ### 15 · Detached work and automation
 

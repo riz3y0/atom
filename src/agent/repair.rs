@@ -73,7 +73,7 @@ pub(super) fn call(call: &mut Value, tools: &Value) {
             call["input"] = call["input"][wrapper].take();
         }
     }
-    let ours = !(name.starts_with("my_") || crate::mcp::is_mcp(&name) || crate::plugins::is_tool(&name));
+    let ours = !(name.starts_with("my_") || crate::mcp::is_mcp(&name) || crate::mods::is_tool(&name));
     arguments(&mut call["input"], props, ours);
     if name == "edit"
         && let Some(edits) = call["input"].get_mut("edits").and_then(Value::as_array_mut)

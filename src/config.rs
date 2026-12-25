@@ -210,6 +210,37 @@ impl Config {
     pub fn adaptive_effort(&self) -> bool {
         self.raw["adaptive_effort"].as_bool().unwrap_or(true)
     }
+
+    /// Changes one setting in place (null = its default); the rest keeps its session value.
+    pub fn set(&mut self, key: &str, val: &Value) {
+        if !self.raw.is_object() {
+            self.raw = json!({});
+        }
+        if let Some(o) = self.raw.as_object_mut() {
+            if val.is_null() {
+                o.remove(key);
+            } else {
+                o.insert(key.into(), val.clone());
+            }
+        }
+        let Some(new) = parse(&self.raw) else { return };
+        match key {
+            "model" => self.model = new.model,
+            "threads" => self.threads = new.threads,
+            "eager_tools" => self.eager = new.eager,
+            "fallbacks" => self.fallbacks = new.fallbacks,
+            "effort" => self.effort = new.effort,
+            "fast" => self.fast = new.fast,
+            "max_tokens" => self.max_tokens = new.max_tokens,
+            "show_thinking" => self.show_thinking = new.show_thinking,
+            "keepalive_min" => self.keepalive_min = new.keepalive_min,
+            "compact_at" => (self.compact_at, self.compact_auto) = (new.compact_at, new.compact_auto),
+            "compact_cap" => self.compact_cap = new.compact_cap,
+            "subagent_model" => self.subagent_model = new.subagent_model,
+            "brave_api_key" | "google_cse_key" | "google_cse_cx" | "tavily_api_key" | "searx_url" => self.search = new.search,
+            _ => {}
+        }
+    }
 }
 
 /// Extract the host (without scheme, userinfo, port, or path) from a URL.
@@ -387,26 +418,79 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Config file, or `ANTHROPIC_API_KEY` from the environment when there is none.
-pub fn load() -> Option<Config> {
-    let path = config_dir().join("config.json");
-    let v: Value = match fs::read_to_string(&path) {
-        Ok(s) => match serde_json::from_str(&s) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("warning: couldn't parse {}: {e}", path.display());
-                return None;
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            json!({"auth": "anthropic", "api_key": std::env::var("ANTHROPIC_API_KEY").ok()?})
-        }
-        Err(e) => {
-            eprintln!("warning: couldn't read {}: {e}", path.display());
-            return None;
-        }
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+/// The config file's object: empty when there is no file, an error when it isn't valid.
+pub fn read_config(path: &Path) -> Res<Value> {
+    let s = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("couldn't read {}: {e}", path.display())),
     };
-    parse(&v)
+    match serde_json::from_str::<Value>(&s) {
+        Ok(Value::Object(mut o)) => {
+            // Mods were called plugins.
+            if let Some(on) = o.remove("plugins") {
+                o.entry("mods").or_insert(on);
+            }
+            Ok(Value::Object(o))
+        }
+        Ok(_) => Err(format!("{} isn't a JSON object; fix it or move it away (it was left as it is)", path.display())),
+        Err(e) => Err(format!("couldn't parse {}: {e}; fix it or move it away (it was left as it is)", path.display())),
+    }
+}
+
+/// The saved config, or None when no provider is set up. A file without one
+/// (only settings) uses `ANTHROPIC_API_KEY` from the environment.
+pub fn try_load() -> Res<Option<Config>> {
+    let path = config_path();
+    let mut v = read_config(&path)?;
+    match scratch_setting(&v) {
+        Some(dir) => {
+            let _ = SCRATCH.set(dir);
+        }
+        None if v["scratch_dir"].as_str().is_none_or(|s| s.trim().is_empty()) => {}
+        None => return Err(format!("{}: \"scratch_dir\" must be an absolute path or start with ~/", path.display())),
+    }
+    if v["auth"].is_null() {
+        let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else { return Ok(None) };
+        v["auth"] = "anthropic".into();
+        v["api_key"] = key.into();
+    }
+    parse(&v).map(Some).ok_or_else(|| format!("{}: unknown \"auth\" {}; fix it or run `atom login`", path.display(), v["auth"]))
+}
+
+/// `try_load` for callers that go on without a config.
+pub fn load() -> Option<Config> {
+    try_load().unwrap_or_else(|e| {
+        eprintln!("warning: {e}");
+        None
+    })
+}
+
+/// The `scratch_dir` this process started with; a change applies from the next start.
+static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
+
+/// `scratch_dir` from the config, with `~` expanded. Only absolute paths count.
+pub fn scratch_setting(raw: &Value) -> Option<PathBuf> {
+    let s = raw["scratch_dir"].as_str()?.trim();
+    let p = match s.strip_prefix('~') {
+        Some("") => home(),
+        Some(rest) if rest.starts_with(['/', '\\']) => home().join(&rest[1..]),
+        _ => PathBuf::from(s),
+    };
+    p.is_absolute().then_some(p)
+}
+
+/// Where working files go: scratchpads, spilled output, command logs, fetched files.
+pub fn scratch_root() -> PathBuf {
+    if let Some(dir) = SCRATCH.get() {
+        return dir.clone();
+    }
+    // Tests must not fill the user's data directory.
+    if cfg!(test) { std::env::temp_dir().join("atom-test-scratch") } else { data_dir().join("scratch") }
 }
 
 /// The config for another provider: the same settings with its endpoint and key.
@@ -476,14 +560,17 @@ fn parse(v: &Value) -> Option<Config> {
     // real window is the only limit).
     let compact_cap = v["compact_cap"].as_u64().unwrap_or(0);
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let key = |k: &str, e: &str| s(k).map(|v| resolve_key(&v)).filter(|v| !v.is_empty()).or_else(|| env(e));
-    let searx: Vec<String> = v["searx_url"]
-        .as_str()
-        .map(|u| vec![u.to_string()])
-        .or_else(|| v["searx_url"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(String::from)).collect()))
-        .unwrap_or_default()
+    // The environment wins over what is saved.
+    let key = |k: &str, e: &str| env(e).or_else(|| s(k).map(|v| resolve_key(&v)).filter(|v| !v.is_empty()));
+    let searx: Vec<String> = env("SEARXNG_URL")
         .into_iter()
-        .chain(env("SEARXNG_URL"))
+        .chain(
+            v["searx_url"]
+                .as_str()
+                .map(|u| vec![u.to_string()])
+                .or_else(|| v["searx_url"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(String::from)).collect()))
+                .unwrap_or_default(),
+        )
         .map(|u| u.trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty())
         .collect();

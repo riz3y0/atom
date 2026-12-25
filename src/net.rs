@@ -62,7 +62,7 @@ pub fn fetch(i: &Value, spill: &std::path::Path) -> Res<String> {
             return Err(format!("{url}: {kind} exceeds the {} MB fetch limit", MAX_BODY >> 20));
         }
         let ext = kind.rsplit('/').next().unwrap_or("bin");
-        let dir = if spill.as_os_str().is_empty() { std::env::temp_dir().join("atom") } else { spill.to_path_buf() };
+        let dir = if spill.as_os_str().is_empty() { crate::config::scratch_root().join("shared") } else { spill.to_path_buf() };
         let p = dir.join(format!("fetch-{}-{}.{ext}", crate::config::now_ms(), FETCH_N.fetch_add(1, Relaxed)));
         std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&p, &buf)).map_err(|e| e.to_string())?;
         return crate::media::tool_output(&p, &buf, kind);

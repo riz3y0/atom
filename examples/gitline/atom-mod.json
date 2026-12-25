@@ -1,0 +1,26 @@
+{
+  "api": 1,
+  "name": "gitline",
+  "version": "1.0.0",
+  "description": "Uncommitted changes in the header, and Git a key away (needs bash)",
+  "commands": {
+    "log": {
+      "description": "Show the latest commits",
+      "run": "git --no-pager log --oneline --decorate -n \"${P_ARGS:-10}\""
+    },
+    "standup": {
+      "description": "Say what changed since yesterday",
+      "prompt": "Summarize the commits of the last day in this repository as three short bullet points for a standup. {{args}}",
+      "send": true
+    }
+  },
+  "keys": {
+    "f9": "/gitline:log"
+  },
+  "ui": {
+    "status": {
+      "run": "n=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')\n[ \"${n:-0}\" -gt 0 ] && echo \"±$n\"\nexit 0",
+      "every": 10
+    }
+  }
+}

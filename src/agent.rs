@@ -143,6 +143,8 @@ pub enum Cmd {
     Effort(Option<String>),
     Fast(bool),
     Config(Config),
+    /// One changed setting: its config.json key and value (null = default).
+    Setting(&'static str, Value),
     Ping,
     Warm(bool),
     SetModels(Vec<ModelInfo>),
@@ -745,7 +747,7 @@ fn use_of(cwd: &Path, c: &Value) -> Use {
         "grep" | "glob" | "map" | "symbol" => Use::ReadAll,
         "write" | "edit" => Use::Write(file()),
         "bash" | "elevate" | "python" | "task" | "peer" | "ask" | "memory" | "todo" => Use::Opaque,
-        n if n.starts_with("my_") || crate::plugins::is_tool(n) => Use::Opaque,
+        n if n.starts_with("my_") || crate::mods::is_tool(n) => Use::Opaque,
         n if crate::mcp::is_mcp(n) => Use::Opaque,
         _ => Use::Free,
     }
@@ -1440,6 +1442,7 @@ impl Agent {
             last_api_at: None,
             resumed_cold: false,
         };
+        a.apply_limits();
         a.tctx.search = search;
         a.tctx.set_lsp(a.api.cfg.lsp_enabled());
         a.tctx.set_sandbox(a.api.cfg.sandbox());
@@ -1556,7 +1559,7 @@ impl Agent {
             ledger: VerifiedLedger::default(),
             adaptive_saved: None,
             // A fork sends the parent's tool list byte for byte (same cache); a later
-            // change to MCP, plugins or peers mustn't swap it for the subagent list.
+            // change to MCP, mods or peers mustn't swap it for the subagent list.
             lock_tools: fork.is_some(),
             cli_no_lsp: false,
             cli_slim: false,
@@ -2559,10 +2562,10 @@ impl Agent {
             emit(Ev::Status("waiting for MCP servers…".into()));
         }
         let generation = crate::mcp::wait(if first { Duration::from_secs(15) } else { Duration::ZERO });
-        let plugins = crate::plugins::session();
+        let mods = crate::mods::session();
         let generation = generation
             .wrapping_mul(1_000_003)
-            .wrapping_add(plugins.generation.wrapping_mul(1_000_000_007))
+            .wrapping_add(mods.generation.wrapping_mul(1_000_000_007))
             .wrapping_add(tools::custom_generation(&self.tctx.cwd))
             .wrapping_add(crate::cluster::reachable().len() as u64 * 7919)
             .wrapping_add(self.tier() as u64 * 104_729)
@@ -2587,8 +2590,8 @@ impl Agent {
         let tier = if tools::code_mode() { Tier::Full } else { self.tier() };
         arr.retain(|t| tier.offers(t["name"].as_str().unwrap_or("")));
         arr.extend(defs);
-        // Keep plugin calls direct, including in code mode, for individual previews.
-        for mut d in tools::custom_defs(&self.tctx.cwd).into_iter().chain(plugins.defs()) {
+        // Keep mod calls direct, including in code mode, for individual previews.
+        for mut d in tools::custom_defs(&self.tctx.cwd).into_iter().chain(mods.defs()) {
             if eager {
                 d["eager_input_streaming"] = true.into();
             }
@@ -2914,6 +2917,61 @@ impl Agent {
         }
         self.save_or_emit(emit);
         emit(Ev::Model(self.shown_model()));
+        emit(Ev::State(self.session_state()));
+        emit(Ev::Stats(self.stats()));
+    }
+
+    /// The saved limits that live outside the provider config.
+    fn apply_limits(&mut self) {
+        let get = |k: &str| crate::settings::get_number(&self.home.raw, k);
+        if let Some(n) = get("output_cap") {
+            tools::OUTPUT_CAP.store(n as usize, Relaxed);
+        }
+        if let Some(n) = get("read_lines") {
+            tools::READ_LINES.store(n as usize, Relaxed);
+        }
+        self.reminder_every = get("reminder_every").map_or(20, |n| n as u32);
+    }
+
+    /// Applies one changed setting without touching the rest of the session.
+    pub fn set_setting(&mut self, key: &'static str, val: Value, emit: Emit) {
+        self.home.set(key, &val);
+        // Another provider keeps its own model, window and flags.
+        let now = if self.current == "default" {
+            val.clone()
+        } else {
+            let p = self.providers.iter().find(|p| p.name == self.current);
+            p.and_then(|p| config::for_provider(&self.home.raw, p)).map_or(Value::Null, |c| c.raw[key].clone())
+        };
+        if now != val || (key == "model" && self.current != "default") {
+            emit(Ev::Info(format!("{key} is for the default provider; {} keeps its own value", self.current)));
+            return;
+        }
+        if key == "model" {
+            return self.select_model(self.home.model.clone(), emit);
+        }
+        self.api.cfg.set(key, &now);
+        match key {
+            "effort" => return self.set_effort(self.api.cfg.effort.clone(), emit),
+            "fast" => return self.set_fast(self.api.cfg.fast, emit),
+            "context_mode" => return self.set_context_mode(Some(self.home.context_mode().into()), emit),
+            "lsp" => {
+                let on = self.home.lsp_enabled();
+                self.tctx.set_lsp(on);
+                crate::lsp::set_enabled(on);
+            }
+            "sandbox" => self.tctx.set_sandbox(self.home.sandbox()),
+            "output_cap" if val.is_null() => tools::OUTPUT_CAP.store(20_000, Relaxed),
+            "read_lines" if val.is_null() => tools::READ_LINES.store(2_000, Relaxed),
+            "output_cap" | "read_lines" | "reminder_every" => self.apply_limits(),
+            "eager_tools" => self.sync_eager(),
+            "context_window" => *self.window_cache.lock().unwrap_or_else(|e| e.into_inner()) = None,
+            "threads" | "fallbacks" | "wire" | "cache_ttl" | "cache_retention" | "show_thinking" | "max_tokens" => self.api.reset_thread(),
+            _ => self.tctx.search = self.home.search.clone(),
+        }
+        if !self.msgs.is_empty() || self.dir.join("state.json").exists() {
+            self.save_or_emit(emit);
+        }
         emit(Ev::State(self.session_state()));
         emit(Ev::Stats(self.stats()));
     }
@@ -6544,10 +6602,9 @@ fn summary_message(
     v
 }
 
-/// A session's scratchpad: in the temp dir (/tmp), per user and session.
+/// A session's scratchpad: one folder per session under the scratch root.
 fn scratch_dir(session: &Path) -> PathBuf {
-    let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "user".into());
-    std::env::temp_dir().join(format!("atom-{user}")).join(session.file_name().unwrap_or_default())
+    config::scratch_root().join(session.file_name().unwrap_or_default())
 }
 
 fn text(s: String) -> Value {
@@ -6900,6 +6957,7 @@ fn system_prompt(base: &str, routing: &str, cwd: &Path, scratch: &Path) -> Strin
     if !mem.is_empty() {
         s += &format!("\n\n# Project memory (learned in earlier sessions; background, not a request)\n{mem}");
     }
+    s += &crate::mods::session().prompt_section();
     s += &crate::skills::prompt_section(cwd);
     s
 }

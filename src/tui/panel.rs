@@ -29,6 +29,19 @@ pub(super) enum Panel {
         detail: Option<usize>,
     },
     Lottery(lottery::Lottery),
+    /// The config file's settings; `edit` is the value being typed, `said` the last change's outcome.
+    Settings {
+        query: String,
+        selected: usize,
+        edit: Option<String>,
+        raw: Value,
+        said: Option<Res<String>>,
+    },
+}
+
+fn matches_settings(query: &str) -> Vec<&'static settings::Setting> {
+    let q = query.trim().to_ascii_lowercase();
+    settings::SETTINGS.iter().filter(|s| s.key.contains(&q) || s.about.to_ascii_lowercase().contains(&q)).collect()
 }
 
 fn calls(items: &[Item]) -> Vec<&Kind> {
@@ -203,7 +216,7 @@ fn section(action: &str) -> &str {
         Some(("model", _)) => "models",
         Some(("resume", _)) => "sessions",
         Some((command, _)) => command,
-        None => Some(command_group(name)).filter(|g| !g.is_empty()).unwrap_or("plugins"),
+        None => Some(command_group(name)).filter(|g| !g.is_empty()).unwrap_or("mods"),
     }
 }
 
@@ -299,10 +312,96 @@ impl Ui {
         true
     }
 
+    /// Keys for the settings view; false hands the key to the shared panel handling.
+    fn settings_key(&mut self, k: KeyEvent, delta: isize) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL) && !(cfg!(windows) && k.modifiers.contains(KeyModifiers::ALT));
+        let Some(Panel::Settings { query, selected, edit, raw, said }) = &mut self.panel else {
+            return false;
+        };
+        let hits = matches_settings(query);
+        let now = hits.get(*selected).copied();
+        let change = match (edit.as_mut(), k.code) {
+            (_, KeyCode::F(2)) | (None, KeyCode::Esc) => return false,
+            (_, KeyCode::Char('c')) if ctrl => return false,
+            (Some(_), KeyCode::Esc) => {
+                *edit = None;
+                None
+            }
+            (Some(text), KeyCode::Enter) => {
+                let text = std::mem::take(text);
+                // An empty secret is a cancelled edit; Del is what removes one.
+                if text.is_empty() && now.is_some_and(|s| s.kind == settings::Kind::Secret) {
+                    *edit = None;
+                    return true;
+                }
+                Some(text)
+            }
+            (Some(text), KeyCode::Backspace) => {
+                text.pop();
+                None
+            }
+            (Some(text), KeyCode::Char('u')) if ctrl => {
+                text.clear();
+                None
+            }
+            (Some(text), KeyCode::Char(c)) if !ctrl && !c.is_control() => {
+                text.push(c);
+                None
+            }
+            (Some(_), _) => None,
+            (None, KeyCode::Enter) => {
+                let Some(s) = now else { return true };
+                let next = s.next(raw);
+                if next.is_none() {
+                    let secret = s.kind == settings::Kind::Secret;
+                    *edit = Some(s.saved(raw).filter(|_| !secret).unwrap_or_default());
+                    *said = None;
+                }
+                next
+            }
+            (None, KeyCode::Delete) => Some(String::new()),
+            (None, KeyCode::Backspace) => {
+                query.pop();
+                (*selected, *said) = (0, None);
+                None
+            }
+            (None, KeyCode::Char(c)) if !ctrl && !c.is_control() => {
+                query.push(c);
+                (*selected, *said) = (0, None);
+                None
+            }
+            (None, _) => {
+                *selected = selected.saturating_add_signed(delta).min(hits.len().saturating_sub(1));
+                if delta != 0 {
+                    *said = None;
+                }
+                None
+            }
+        };
+        let (Some(text), Some(s)) = (change, now) else { return true };
+        let done = self.change_setting(s.key, &text);
+        if let Some(Panel::Settings { edit, raw, said, .. }) = &mut self.panel {
+            // A rejected value stays in the field to be corrected.
+            *edit = edit.take().filter(|_| done.is_err()).map(|_| text);
+            if let Ok(new) = config::read_config(&config::config_path()) {
+                *raw = new;
+            }
+            *said = Some(done);
+        }
+        true
+    }
+
     /// Opens row `i` of the list, as Enter does once it is selected.
     pub(super) fn click_row(&mut self, i: usize) {
+        if let Some(Panel::Settings { edit, .. }) = &mut self.panel {
+            *edit = None;
+        }
         let Some(
-            Panel::Palette { selected, .. } | Panel::Timeline { selected, .. } | Panel::History { selected, .. } | Panel::Tools { selected, detail: None },
+            Panel::Palette { selected, .. }
+            | Panel::Timeline { selected, .. }
+            | Panel::History { selected, .. }
+            | Panel::Settings { selected, .. }
+            | Panel::Tools { selected, detail: None },
         ) = &mut self.panel
         else {
             return;
@@ -316,11 +415,15 @@ impl Ui {
             .iter()
             .map(|(n, d, _)| (format!("/{n}"), d.to_string()))
             .collect();
-        for (n, d, _) in crate::plugins::ACTIONS {
-            entries.push((format!("/plugins {n}"), d.to_string()))
+        for (n, d, _) in crate::mods::ACTIONS {
+            entries.push((format!("/mods {n}"), d.to_string()))
         }
-        for (n, c) in &crate::plugins::session().commands {
+        let mods = crate::mods::session();
+        for (n, c) in &mods.commands {
             entries.push((format!("/{n}"), c.description.clone()))
+        }
+        for t in mods.themes.keys() {
+            entries.push((format!("/theme {t}"), "colour theme from a mod".into()))
         }
         for (n, d) in EFFORTS {
             entries.push((format!("/effort {n}"), d.to_string()))
@@ -377,7 +480,7 @@ impl Ui {
             _ if recall => 1,
             _ => 0,
         };
-        if !ctrl && self.tools_key(k.code, delta) {
+        if self.settings_key(k, delta) || (!ctrl && self.tools_key(k.code, delta)) {
             return true;
         }
         if let Some(Panel::Lottery(l)) = &mut self.panel {
@@ -411,7 +514,7 @@ impl Ui {
                         let action = e.0.clone();
                         self.panel = None;
                         match action.as_str() {
-                            "/status" | "/timeline" | "/workspace" | "/help" | "/context" | "/tools" | "/lottery" => {
+                            "/status" | "/timeline" | "/workspace" | "/help" | "/context" | "/tools" | "/lottery" | "/settings" => {
                                 self.command(&action[1..])
                             }
                             _ => self.set_input(&format!("{action} ")),
@@ -561,6 +664,46 @@ impl Ui {
                     body.push(touch(Hit::Row(i), &list_row(&format!("{LAVENDER}{}{RST}", line(hit)), i == *selected, inner)));
                 }
                 hint = "Enter edit   ↑↓ select   Ctrl+R older   Esc cancel";
+            }
+            Panel::Settings { query, selected, edit, raw, said } => {
+                let hits = matches_settings(query);
+                title = "Settings".to_string();
+                note = trunc(&config::config_path().display().to_string(), inner / 2);
+                body = search_rows(query, "type to search settings", inner, space);
+                let (tone, text) = match (said, hits.get(*selected)) {
+                    (Some(Ok(s)), _) => (GREEN, s.clone()),
+                    (Some(Err(e)), _) => (RED, e.clone()),
+                    (None, None) => (PLUM_MUTED, "No matching settings".into()),
+                    (None, Some(s)) => {
+                        let when = match settings::overridden(s.key) {
+                            Some(by) => format!("{by} wins in this session"),
+                            None if s.invalid(raw) => "the saved value isn't valid".into(),
+                            None if s.restart => "applies after a restart".into(),
+                            None => "applies at once".into(),
+                        };
+                        (PLUM_MUTED, format!("{} · default {} · {when}", s.about, s.default))
+                    }
+                };
+                body.push(format!("   {tone}{}{RST}", trunc(&line(&text), inner.saturating_sub(4))));
+                let shown = space.saturating_sub(body.len());
+                let start = window(*selected, shown, hits.len());
+                scroll = (body.len(), start, hits.len());
+                let lw = settings::SETTINGS.iter().map(|s| s.key.len()).max().unwrap_or(0);
+                for (i, s) in hits.iter().enumerate().skip(start).take(shown) {
+                    let on = i == *selected;
+                    let (tone, value) = match edit.as_ref().filter(|_| on) {
+                        Some(t) if s.kind == settings::Kind::Secret => (LAVENDER, format!("{}{ACCENT}▏", "•".repeat(t.chars().count()))),
+                        Some(t) => (LAVENDER, format!("{}{ACCENT}▏", line(t))),
+                        None if s.invalid(raw) => (RED, "not valid".into()),
+                        None => match s.saved(raw) {
+                            Some(v) => (ACCENT, line(&v)),
+                            None => (PLUM_MUTED, s.default.to_string()),
+                        },
+                    };
+                    let row = format!("{LAVENDER}{:<lw$}{RST}  {tone}{value}{RST}", s.key);
+                    body.push(touch(Hit::Row(i), &list_row(&row, on, inner)));
+                }
+                hint = if edit.is_some() { "Enter save   Ctrl+U clear   Esc cancel" } else { "Enter change   Del default   ↑↓ select   Esc close" };
             }
             Panel::View { title: name, rows: all, top } => {
                 let at = (*top).min(all.len().saturating_sub(space));

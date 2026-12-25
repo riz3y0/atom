@@ -10,12 +10,13 @@ mod lsp;
 mod mcp;
 mod media;
 mod models;
+mod mods;
 mod net;
-mod plugins;
 mod race;
 mod background;
 mod providers;
 mod repomap;
+mod settings;
 mod swarm;
 mod team;
 mod tools;
@@ -40,7 +41,7 @@ usage: atom [options]        interactive session
        atom attach NAME         reconnect to a running session
        atom background list     list detached and attached sessions
        atom race --auto BENCHMARK TASK   compare two auto-approved worktrees
-       atom plugins [list|init|validate|install|show|enable|disable|update|remove] [NAME|PATH]
+       atom mods [list|browse|init|validate|install|show|enable|disable|update|remove] [NAME|PATH]
        atom skills [add NAME|OWNER/REPO[/PATH]|--suggested | remove NAME | search WORDS]  skills: list, install, browse
        atom update           install the latest GitHub release over this binary
 
@@ -52,7 +53,7 @@ options:
       --wire PROTOCOL     OpenAI wire protocol: auto, responses, completions
       --sandbox           run shell commands in an OS sandbox (bwrap / sandbox-exec)
       --code-mode         tool calls go through one python tool (atom.* API); only python (by default you get both)
-      --no-plugins        ignore installed plugins for this session
+      --no-mods           ignore installed mods for this session
       --no-lsp            disable built-in LSP diagnostics and symbol server
       --slim              force the slim context diet (always prune; default is cache-aware auto)
   -p, --print TEXT        run one prompt non-interactively (auto-approves tools; pipes stdin)
@@ -72,7 +73,7 @@ enum Action {
     Pair(String, String),
     Skills(Vec<String>),
     Update,
-    Plugins(Vec<String>),
+    Mods(Vec<String>),
     Help,
     Version,
     Run(RunOpts),
@@ -88,7 +89,7 @@ struct RunOpts {
     wire: Option<String>,
     sandbox: bool,
     no_lsp: bool,
-    no_plugins: bool,
+    no_mods: bool,
     code_mode: bool,
     slim: bool,
     prompt: Option<String>,
@@ -150,7 +151,7 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                     }
                     return Ok(Action::Selftest);
                 }
-                "plugins" | "mods" => return Ok(Action::Plugins(args.collect())),
+                "mods" | "plugins" => return Ok(Action::Mods(args.collect())),
                 "skills" => return Ok(Action::Skills(args.collect())),
                 "update" => {
                     if let Some(extra) = args.next() {
@@ -233,7 +234,7 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                 }
                 opts.sandbox = true;
             }
-            "--no-plugins" if inline.is_none() => opts.no_plugins = true,
+            "--no-mods" | "--no-plugins" if inline.is_none() => opts.no_mods = true,
             "--no-lsp" => {
                 if inline.is_some() {
                     return Err("--no-lsp does not take a value".into());
@@ -325,7 +326,7 @@ fn main() {
         Action::Serve(addr) => return check(cluster::serve(addr)),
         Action::ServeLocal(port) => return check(cluster::serve_local(port)),
         Action::Pair(addr, code) => return check(cluster::pair(&addr, &code)),
-        Action::Plugins(a) => return check(plugins::cli(&a)),
+        Action::Mods(a) => return check(mods::cli(&a)),
         Action::Skills(a) => return check(skills::cli(&a)),
         Action::Update => return check(update::run()),
         Action::Help => return println!("{HELP}"),
@@ -333,52 +334,70 @@ fn main() {
         Action::Run(o) => o,
     };
 
-    let mut cfg = match config::load() {
+    // An invalid file stops here: `atom login` would otherwise start over it.
+    let load = || config::try_load().unwrap_or_else(|e| fail(e));
+    let mut cfg = match load() {
         Some(c) => c,
         None if opts.prompt.is_some() => fail("not logged in; run `atom login`".into()),
         None => {
             check(config::login());
-            config::load().unwrap_or_else(|| fail("no usable config after login".into()))
+            load().unwrap_or_else(|| fail("no usable config after login".into()))
         }
     };
     if let Some(m) = opts.model {
+        settings::set_by_flag("model", "--model");
         set_raw_flag(&mut cfg, "_cli_model_arg", serde_json::Value::String(m));
     }
     if let Some(effort) = opts.effort {
+        settings::set_by_flag("effort", "--effort");
         set_raw_flag(&mut cfg, "_cli_effort_arg", serde_json::Value::String(effort));
     }
     if let Some(id) = opts.resume_id {
         set_raw_flag(&mut cfg, "_resume_id", serde_json::Value::String(id));
     }
     if let Some(w) = opts.wire {
+        settings::set_by_flag("wire", "--wire");
         set_raw_flag(&mut cfg, "wire", serde_json::Value::String(w));
     }
     if opts.sandbox {
+        settings::set_by_flag("sandbox", "--sandbox");
         set_raw_flag(&mut cfg, "sandbox", serde_json::Value::Bool(true));
         if !tools::sandbox_available() {
             eprintln!("atom: warning: --sandbox requested, but no OS sandbox backend (bwrap/sandbox-exec) is available on this system");
         }
     }
     if opts.no_lsp {
+        settings::set_by_flag("lsp", "--no-lsp");
         set_raw_flag(&mut cfg, "lsp", serde_json::Value::Bool(false));
     }
     if opts.slim {
+        settings::set_by_flag("context_mode", "--slim");
         set_raw_flag(&mut cfg, "context_mode", serde_json::Value::String("slim".into()));
     }
+    mods::start(&mut cfg, opts.no_mods);
     lsp::set_enabled(cfg.lsp_enabled());
     swarm::enable(cfg.raw["swarm"].as_bool().unwrap_or(false));
     // Python-only code mode is opt-in: `--code-mode`, or `"code_mode": true` in
     // config.json. By default the model has both: every tool directly (several
     // per response, run in parallel) and the same tools as `atom.*` in python
     // for chains. Without a `python3` there is nothing to run the scripts.
+    for (given, key, flag) in [
+        (opts.code_mode, "code_mode", "--code-mode"),
+        (opts.no_mods, "mods", "--no-mods"),
+        (opts.yolo, "auto_accept", "--yolo"),
+    ] {
+        if given {
+            settings::set_by_flag(key, flag);
+        }
+    }
     let want_code = opts.code_mode || cfg.raw["code_mode"].as_bool().unwrap_or(false);
     if want_code && !tools::set_code_mode(true) {
         eprintln!("atom: warning: code mode needs python3 on PATH; continuing with the individual tools");
     }
-    plugins::start(opts.no_plugins);
+    let yolo = opts.yolo || settings::on(&cfg.raw, "auto_accept");
     let res = match opts.prompt {
         Some(p) => agent::print_mode(cfg, p, opts.resume, opts.json),
-        None => tui::run(cfg, opts.resume, opts.yolo, opts.pick),
+        None => tui::run(cfg, opts.resume, yolo, opts.pick),
     };
     lsp::stop_all();
     tools::drop_root();
@@ -487,13 +506,15 @@ mod tests {
     }
 
     #[test]
-    fn plugins_cli_and_session_opt_out() {
+    fn mods_cli_and_session_opt_out() {
         for alias in ["plugins", "mods"] {
-            assert_eq!(parse(&[alias, "enable", "hello"]).unwrap(), Action::Plugins(vec!["enable".into(), "hello".into()]));
+            assert_eq!(parse(&[alias, "enable", "hello"]).unwrap(), Action::Mods(vec!["enable".into(), "hello".into()]));
         }
-        let Action::Run(opts) = parse(&["--no-plugins", "-p", "hello"]).unwrap() else { panic!() };
-        assert!(opts.no_plugins);
-        assert!(parse(&["--no-plugins=true"]).is_err());
+        for flag in ["--no-mods", "--no-plugins"] {
+            let Action::Run(opts) = parse(&[flag, "-p", "hello"]).unwrap() else { panic!() };
+            assert!(opts.no_mods);
+            assert!(parse(&[&format!("{flag}=true")]).is_err());
+        }
     }
 
     #[test]

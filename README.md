@@ -7,13 +7,13 @@ Atom helps you understand a codebase, make changes, and run tests from your term
 **Linux · macOS · FreeBSD · Android (Termux)**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.3.7/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/riz3y0/atom/v0.3.8/install.sh | sh
 ```
 
 **Windows x64 · ARM64 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/riz3y0/atom/v0.3.7/install.ps1 | iex
+irm https://raw.githubusercontent.com/riz3y0/atom/v0.3.8/install.ps1 | iex
 ```
 
 Both installers put Atom in `~/.local/bin` (in Termux, `$PREFIX/bin`). If your terminal can’t find `atom`, add that folder to your PATH.
@@ -31,6 +31,10 @@ Run and follow Atom sessions from a window on your desktop, or from your phone w
 Use GPT, Claude, Gemini, DeepSeek, or a local model through Ollama or LM Studio. Run `atom models` to see what’s available on your machine. Type `/model` inside Atom to switch, or `/lottery` to let a slot machine pick. Small local models get a shorter prompt and fewer tools, and Atom repairs their slightly broken tool calls.
 
 Atom comes with expert guides for code, frontend, docs, debugging, tests, reviews and more, which the model loads when the work calls for one. [Add your own](docs/manual.md#skills).
+
+## Mods
+
+Make Atom yours with [mods](docs/mods.md): themes, slash commands, keys, tools, hooks, a live status line and more, in one JSON file. Try `/mods browse`, or ask Atom to write one for you.
 
 ## Try it
 

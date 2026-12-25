@@ -6,7 +6,7 @@
   "commands": {
     "review": {
       "description": "Review only the staged diff and check whitespace",
-      "prompt": "Review only the staged Git changes. Run plugin__changes__summary, then inspect the staged diff. Prioritize correctness bugs and missing tests. Cite the affected files and lines. Leave the working tree unchanged."
+      "prompt": "Review only the staged Git changes. Run mod__changes__summary, then inspect the staged diff. Prioritize correctness bugs and missing tests. Cite the affected files and lines. Leave the working tree unchanged."
     },
     "message": {
       "description": "Draft a commit message from the Git index",

@@ -665,7 +665,7 @@ fn render(r: &Value, spill: &Path) -> String {
             if text.len() <= cap_len {
                 format!("{m}\n{text}")
             } else {
-                let dir = if spill.as_os_str().is_empty() { std::env::temp_dir().join("atom") } else { spill.to_path_buf() };
+                let dir = if spill.as_os_str().is_empty() { crate::config::scratch_root().join("shared") } else { spill.to_path_buf() };
                 static T: AtomicU64 = AtomicU64::new(0);
                 let _ = fs::create_dir_all(&dir);
                 let path = dir.join(format!("mcp-text-{}-{}.txt", std::process::id(), T.fetch_add(1, Relaxed)));
@@ -691,7 +691,7 @@ fn save(c: &Value, spill: &Path) -> Res<String> {
     let data = crate::media::unbase64(c["data"].as_str().unwrap_or("")).ok_or("bad base64")?;
     let kind = crate::media::sniff(&data).ok_or("unknown image type")?;
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = if spill.as_os_str().is_empty() { std::env::temp_dir().join("atom") } else { spill.to_path_buf() };
+    let dir = if spill.as_os_str().is_empty() { crate::config::scratch_root().join("shared") } else { spill.to_path_buf() };
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(format!("mcp-{}-{}.{}", std::process::id(), N.fetch_add(1, Relaxed), kind.rsplit('/').next().unwrap_or("img")));
     fs::write(&path, &data).map_err(|e| e.to_string())?;

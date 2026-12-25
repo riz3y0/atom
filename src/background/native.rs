@@ -64,7 +64,7 @@ pub(super) fn run(op: &str, name: &str) -> Result<()> {
         }
         return Ok(());
     }
-    if crate::config::load().is_none() {
+    if crate::config::try_load().map_err(io::Error::other)?.is_none() {
         return Err(io::Error::other(
             "configure a provider first with atom login",
         ));

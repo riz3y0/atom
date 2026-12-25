@@ -29,7 +29,7 @@ All providers' models are in one `/model` list: pick a name and atom switches to
 
 | Key | |
 |---|---|
-| `Ctrl+P` or `/palette` | fuzzy search actions, plugins, settings, models and saved sessions. Enter opens a view or loads a command for review |
+| `Ctrl+P` or `/palette` | fuzzy search actions, mods, settings, models and saved sessions. Enter opens a view or loads a command for review |
 | `F3` or `/timeline` | [restore a file or rewind edited turns](#time-machine) |
 | `F4` or `/workspace` | [open the split view](#workspace-and-previews) |
 | `F2` or `/status` | inspect recent checks, touched files, plan, checkpoints and usage. Scroll with arrows or Page Up/Down, then press Esc to return |
@@ -53,10 +53,11 @@ All providers' models are in one `/model` list: pick a name and atom switches to
 | `@file` | fuzzy-complete workspace file paths |
 | `!cmd` | run a shell command yourself; its output joins the next turn |
 
-The Graphite interface opens with a rotating Braille atom that leans towards the mouse, spins up when you click it and rests after half a minute without use. Set `ATOM_REDUCED_MOTION=1` to skip the entrance, gliding, fading, menu slide and gradual text reveal, and to show running calls with a still mark instead of a spinner. Terminals without 24-bit colour get the nearest colours they have, and `NO_COLOR=1` turns colour off. Atom renders syntax-highlighted Markdown, aligned tables, line-numbered background-tinted diff cards (with inline LSP diagnostic and caller-impact highlights), and live header badges for verification status (`✓ verified` / `● unverified`) and active LSP servers (`⌘ lsp`). Approval prompts show diff previews and flag dangerous commands (disabling Enter and Always).
+The Graphite interface opens with a rotating Braille atom that leans towards the mouse, spins up when you click it and rests after half a minute without use. Turn on `reduced_motion` in `/settings` (or set `ATOM_REDUCED_MOTION=1`) to skip the entrance, gliding, fading, menu slide and gradual text reveal, and to show running calls with a still mark instead of a spinner. Terminals without 24-bit colour get the nearest colours they have, and `NO_COLOR=1` turns colour off. Atom renders syntax-highlighted Markdown, aligned tables, line-numbered background-tinted diff cards (with inline LSP diagnostic and caller-impact highlights), and live header badges for verification status (`✓ verified` / `● unverified`) and active LSP servers (`⌘ lsp`). Approval prompts show diff previews and flag dangerous commands (disabling Enter and Always).
 
-Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/swarm`, `/providers`, `/mcp`, `/login`, `/help`.
+Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune`, `/slim`, `/clear`, `/resume`, `/fork`, `/undo` (`/rewind`), `/checkpoints`, `/copy`, `/export`, `/diff`, `/review`, `/map`, `/lsp`, `/memory`, `/jobs`, `/cost`, `/search`, `/agents`, `/swarm`, `/providers`, `/mcp`, `/settings`, `/login`, `/help`.
 
+- `/settings` lists every setting with its saved value: type to search, Enter flips a toggle or edits a value, Del goes back to the default. `/settings KEY VALUE` changes one directly (`/settings lsp off`). Changes are saved to `config.json` ([keys](#configuration)) and apply at once, or say that they need a restart. Flags and environment variables win over saved values.
 - `/prune` instantly masks stale old tool outputs with zero API calls (lossless on disk).
 - `/slim [auto|on|off]` switches context diet mode: `auto` (default — cache-aware, prunes the turn the provider's cache goes cold or degrades, and slim-mines uncached providers), `on` (`slim`, always pruning stale/old tool outputs), or `off` (`cache`, strict append-only).
 - `/review` runs an adversarial review of your current git diff for bugs, edge cases, and broken callers.
@@ -116,7 +117,7 @@ Run `atom background lab`, then `atom attach lab`. Send a prompt and press **Ctr
 
 From a clean Git repository root, run `atom race --auto 'cargo test --locked' 'Improve parser error messages'`. **Both workers auto-approve tools and can spend API credits.** Use trusted projects and commands only. Worktrees separate files but share host access and Git metadata.
 
-Atom starts two workers with different strategies on detached worktrees at the same commit, with plugins disabled. It runs your benchmark sequentially on each changed candidate and reports duration, exit result and patch size. Benchmark commands that change the candidate invalidate it.
+Atom starts two workers with different strategies on detached worktrees at the same commit, with mods disabled. It runs your benchmark sequentially on each changed candidate and reports duration, exit result and patch size. Benchmark commands that change the candidate invalidate it.
 
 Use `atom race show ID` to reopen the report. Inspect the numbered logs, benchmark outputs and patches in the directory it prints. Run `atom race apply ID 2` to apply a passing candidate to the original clean checkout at the same commit. Review new files with `git status`. The trials remain available for inspection. After saving any wanted changes, remove each trial with `git worktree remove --force PATH` using its numbered worktree path. This discards its uncommitted changes.
 
@@ -165,17 +166,17 @@ When the model does a dedicated tool's job through bash or python (`cat`, `grep`
 - **Pauses:** when a provider sends nothing for 10 seconds, the status line names the host and counts the seconds. A connection that died silently, as after sleep or a Wi-Fi change, is noticed within about 30 seconds on Linux, macOS and Android, and the turn goes on over a new one. The same happens when a provider stops sending even its keep-alives, after at least two minutes. Interrupting closes the connection, and a tool that hasn't stopped 3 seconds later is left behind so the turn can end.
 - **Reactive Execution Rules:** background jobs and subagents push completion events directly to the model; anti-polling and anti-sleep bash rules prevent wasteful sleep-poll loops and accidental self-kill commands.
 
-## Plugins
+## Mods
 
-[Plugin guide and examples](plugins.md) · `atom plugins --help` · `/plugins`
+[Guide, reference and examples](mods.md) · `atom mods --help` · `/mods`
 
-Plugins add namespaced slash commands and shell tools. Install a local folder with `atom plugins install PATH`, review the installed manifest with `atom plugins show NAME`, and activate it with `atom plugins enable NAME`. Inside Atom, use `/plugins help` for management commands and `/plugins reload` to pick up changes made in your shell. Use `--no-plugins` to start without them.
+Mods customize Atom: slash commands, tools, themes, hooks, keys, the header, footer and other parts of the interface, instructions, skills and default settings. Ask Atom to make one, or try a bundled one with `/mods browse`. Install a folder with `atom mods install PATH`, review it with `atom mods show NAME`, and activate it with `atom mods enable NAME`. Inside Atom, use `/mods help` for management commands and `/mods reload` to pick up changes made in your shell. Use `--no-mods` to start without them. Mods were called plugins up to 0.3.7, and the old names still work.
 
 ## Skills
 
 Skills are folders with a `SKILL.md`, in Claude Code's format. atom reads them from `.atom/skills` and `.claude/skills` in the project, its own `skills` folder in the config directory, and `~/.claude/skills`. The system prompt lists only each skill's name and description; the model loads a skill's text with the `skill` tool when the task calls for it, so an unused skill costs one line.
 
-atom comes with its own: `atom-code`, `atom-frontend`, `atom-docs`, `atom-debug`, `atom-test`, `atom-review`, `atom-refactor`, `atom-security`, `atom-perf`, `atom-git`, `atom-api` and `atom-plan`. They're part of the program, so there's nothing to install. A skill of the same name in one of the folders above replaces atom's.
+atom comes with its own: `atom-code`, `atom-frontend`, `atom-docs`, `atom-debug`, `atom-test`, `atom-review`, `atom-refactor`, `atom-security`, `atom-perf`, `atom-git`, `atom-api`, `atom-plan`, `atom-mods` (making mods) and `atom-configure` (changing Atom's own settings). They're part of the program, so there's nothing to install. A skill of the same name in one of the folders above replaces atom's.
 
 ```sh
 atom skills                     # installed and suggested skills
@@ -276,6 +277,10 @@ Every chat request re-sends the whole conversation, so the context size *is* the
 | `code_mode` | route tool calls through one `python` tool (`atom.*` API) instead of one schema per tool; default `false`: the model gets every tool directly *and* `atom.*` inside `python` for chains; `true` keeps only `python` |
 | `lsp`, `sandbox`, `adaptive_effort` | enable/disable built-in LSP (`true`), OS shell sandbox (`false`), and adaptive effort escalation (`true`) |
 | `brave_api_key`, `google_cse_key` + `google_cse_cx`, `tavily_api_key`, `searx_url` | search tool engines, tried in that order (also `BRAVE_API_KEY`, `GOOGLE_CSE_KEY`/`GOOGLE_CSE_CX`, `TAVILY_API_KEY`, `SEARXNG_URL`); without them it falls back to DuckDuckGo, then to keyless Stack Exchange, Hacker News and Wikipedia |
+| `scratch_dir` | folder for scratchpads and other working files, an absolute path or `~/…`; default `scratch` in atom's data directory (`~/.local/share/atom/scratch` on Linux) |
+| `auto_accept`, `mods` | start with auto-accept on, like `--yolo` (`false`); load installed [mods](mods.md) (`true`) |
+| `output_cap`, `read_lines`, `reminder_every` | characters of tool output the model sees (`20000`), lines a read returns (`2000`), tool rounds between reminders of the request (`20`, `0` = off) |
+| `theme`, `reduced_motion`, `expand_thinking`, `expand_tools` | theme from a mod, still marks instead of animations, and whether thinking and tool output start expanded (all off by default) |
 | `mcp_servers` | MCP servers, in Claude Code's `mcpServers` format |
 | `peers` | paired machines, written by `atom pair` and `atom serve` (holds secrets; the file is private) |
 
@@ -312,7 +317,7 @@ The code is in `src/`:
 | `mcp.rs` | MCP client |
 | `cluster.rs` | pairing machines, the `peer` tool |
 | `app.rs` | the Atom app's `/app` protocol and session workers (the app itself is in `apps/atom-app`) |
-| `plugins.rs` | plugin management, validation and session registry |
+| `mods.rs` | mod management and session registry, with the manifest in `mods/manifest.rs` and hooks in `mods/hooks.rs` |
 | `providers.rs` | provider discovery |
 | `config.rs` | config and login |
 | `interop.rs` | Claude Code, Codex and OpenCode sessions |
