@@ -425,6 +425,7 @@ impl Ui {
         let press = |ui: &mut Ui, code| ui.on_key(KeyEvent::new(code, KeyModifiers::NONE));
         match hit {
             Hit::Key(i) => self.on_key(KeyEvent::new(PRESS[i].1, PRESS[i].2)),
+            Hit::Draft(_) if self.asking() => {}
             Hit::Draft(i) if self.input.is_empty() => self.set_input(DRAFTS[i].1),
             Hit::Draft(_) => self.show_toast("send or clear your draft first", true),
             Hit::Menu(i) => {
@@ -447,8 +448,8 @@ impl Ui {
             }
             Hit::Answer(i) => {
                 let Some(rp) = &mut self.reply else { return };
-                rp.sel = i;
-                if self.input.is_empty() && rp.shown_at.elapsed() >= ASK_ENTER_GUARD {
+                rp.pick(i);
+                if !rp.own() {
                     press(self, KeyCode::Enter);
                 }
             }
@@ -494,6 +495,8 @@ impl Ui {
             }
         } else if let Some(ask) = self.ask.as_mut().filter(|_| at.1 >= self.view_map.top + self.view_map.rows) {
             ask.scroll = if up { ask.scroll.saturating_sub(3) } else { ask.scroll.saturating_add(3) };
+        } else if let Some(rp) = self.reply.as_mut().filter(|_| self.leaving.is_none() && at.1 >= self.view_map.top + self.view_map.rows) {
+            if let Some(Hit::Answer(_)) = hit { rp.step(up) } else { rp.scroll(up, 3) }
         } else if let Some(Hit::Menu(_)) = hit {
             let last = self.menu().len().saturating_sub(1);
             self.sel = if up { self.sel.saturating_sub(1) } else { (self.sel + 1).min(last) };

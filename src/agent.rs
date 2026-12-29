@@ -201,7 +201,7 @@ pub enum Ev {
     ToolTail { id: String, text: String },
     ToolOut { id: String, ok: bool, out: String },
     Ask(AskReq, mpsc::Sender<char>),
-    Input { prompt: String, options: Vec<String>, tx: mpsc::Sender<Option<String>> },
+    Input(tools::Question, mpsc::Sender<Option<String>>),
     Stats(Stats),
     Todos(Vec<(String, String)>),
     Checkpoints(Vec<crate::tools::CheckpointSummary>),
@@ -414,7 +414,7 @@ impl ScriptEffects {
 
 enum Job {
     Tail(usize, String),
-    Input(String, mpsc::Sender<Option<String>>),
+    Input(tools::Question, mpsc::Sender<Option<String>>),
     Done(usize, bool, String),
 }
 
@@ -700,22 +700,6 @@ fn writes_call_as_text(text: &str) -> bool {
     marked && text.trim_end().ends_with(['>', '}', ']'])
 }
 
-/// Parse trailing ` (opt1 / opt2 / ...)` added by the `ask` tool into `(prompt, options)`.
-fn parse_input_options(raw: String) -> (String, Vec<String>) {
-    if let Some(open) = raw.rfind(" (") {
-        if raw.ends_with(')') && raw.len() > open + 3 {
-            let inside = &raw[open + 2..raw.len() - 1];
-            if inside.contains(" / ") {
-                let opts: Vec<String> = inside.split(" / ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                if opts.len() >= 2 {
-                    return (raw[..open].to_string(), opts);
-                }
-            }
-        }
-    }
-    (raw, vec![])
-}
-
 /// What a call touches. Calls on different files run in parallel; a write
 /// waits for calls on its file, tree-wide searches, and running commands;
 /// commands serialize against each other and against writes.
@@ -901,9 +885,9 @@ impl Exec {
         }
         // The `ask` tool's question goes to the user through the agent thread.
         let t = tx.clone();
-        ctx.ask = Some(Arc::new(move |prompt: &str| {
+        ctx.ask = Some(Arc::new(move |q: &tools::Question| {
             let (reply, answer) = mpsc::channel();
-            t.send(Job::Input(prompt.to_string(), reply)).ok()?;
+            t.send(Job::Input(q.clone(), reply)).ok()?;
             answer.recv().ok().flatten()
         }));
         // Code mode: a gated call made from python asks the same question, so
@@ -917,8 +901,8 @@ impl Exec {
                 return None;
             }
             let (reply, answer) = mpsc::channel();
-            let q = format!("code mode wants to run {name}: {} — answer y to allow, anything else to deny", tools::summary(name, input));
-            at.send(Job::Input(q, reply)).ok()?;
+            let text = format!("code mode wants to run {name}: {} — answer y to allow, anything else to deny", tools::summary(name, input));
+            at.send(Job::Input(tools::Question { text, options: vec![] }, reply)).ok()?;
             let a = answer.recv().ok().flatten()?;
             Some(matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "allow" | "always"))
         }));
@@ -1061,10 +1045,7 @@ impl Exec {
     fn take(&mut self, j: Job, emit: Emit) {
         match j {
             Job::Tail(i, text) => emit(Ev::ToolTail { id: self.ids[i].clone(), text }),
-            Job::Input(raw, reply) => {
-                let (prompt, options) = parse_input_options(raw);
-                emit(Ev::Input { prompt, options, tx: reply });
-            }
+            Job::Input(q, reply) => emit(Ev::Input(q, reply)),
             Job::Done(i, ok, out) => {
                 self.pending -= 1;
                 self.uses.retain(|(n, _)| *n != i);
@@ -9262,13 +9243,6 @@ mod tests {
         let md = fs::read_to_string(&exp).unwrap();
         assert!(md.contains("hello export") && md.contains("world reply"), "{md}");
         assert!(infos.iter().any(|s| s.contains("exported session to")), "{infos:?}");
-
-        let (p, opts) = parse_input_options("Pick a database? (PostgreSQL / SQLite / DuckDB)".into());
-        assert_eq!(p, "Pick a database?");
-        assert_eq!(opts, vec!["PostgreSQL", "SQLite", "DuckDB"]);
-        let (p2, opts2) = parse_input_options("Overwrite file? (y/n)".into());
-        assert_eq!(p2, "Overwrite file? (y/n)");
-        assert!(opts2.is_empty());
 
         // Subagent usage rollup reflects in main stats().
         drain_sub_usage();

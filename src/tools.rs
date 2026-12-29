@@ -44,7 +44,15 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-pub type Asker = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Something the user is asked, with answers to pick from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Question {
+    pub text: String,
+    pub options: Vec<String>,
+}
+
+/// Asks the user and waits: the picked option word for word or what they typed, None when dismissed.
+pub type Asker = Arc<dyn Fn(&Question) -> Option<String> + Send + Sync>;
 
 /// Approves a tool call made from code mode (None: this session can't ask).
 pub type Approver = Arc<dyn Fn(&str, &Value) -> Option<bool> + Send + Sync>;
@@ -5148,11 +5156,9 @@ pub(crate) fn parameterized_script<'a>(command: &str, params: impl Iterator<Item
 }
 
 fn ask(i: &Value, ctx: &Ctx) -> Res<String> {
-    let mut q = arg(i, "question")?.trim().to_string();
-    let opts: Vec<&str> = i["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str()).collect();
-    if !opts.is_empty() {
-        q += &format!(" ({})", opts.join(" / "));
-    }
+    let options = i["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str());
+    let options = options.filter(|o| !o.trim().is_empty()).map(str::to_string).collect();
+    let q = Question { text: arg(i, "question")?.trim().to_string(), options };
     Ok(match ctx.ask.as_ref().and_then(|a| a(&q)) {
         Some(r) if !r.trim().is_empty() => format!("The user answered: {}", r.trim()),
         _ => "The user didn't answer; decide yourself and say what you chose.".into(),
@@ -7001,8 +7007,13 @@ mod tests {
     fn ask_tool_relays_the_users_answer() {
         let mut c = ctx();
         assert!(go("ask", json!({"question": "Color?"}), &c).1.contains("decide yourself"));
-        c.ask = Some(Arc::new(|q: &str| Some(format!("blue ({q})"))));
-        assert_eq!(go("ask", json!({"question": "Color?", "options": ["red", "blue"]}), &c).1, "The user answered: blue (Color? (red / blue))");
+        let options = ["2 agents (recommended): one per part, then I join", "read / write (both)"];
+        c.ask = Some(Arc::new(move |q: &Question| {
+            assert_eq!(q, &Question { text: "How many (roughly)?".into(), options: options.map(String::from).to_vec() });
+            Some(q.options[0].clone())
+        }));
+        let answer = go("ask", json!({"question": "How many (roughly)?", "options": [options[0], " ", options[1]]}), &c).1;
+        assert_eq!(answer, format!("The user answered: {}", options[0]));
     }
 
     #[test]

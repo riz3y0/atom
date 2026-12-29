@@ -218,10 +218,10 @@ pub fn worker() -> Res<()> {
                     pending.lock().unwrap().insert(id, Pending::Ask(t));
                     json!({"ev": "ask", "ask": id, "summary": req.summary, "preview": req.preview.map(|p| cap(&p, OUT_CAP)), "danger": req.danger})
                 }
-                Ev::Input { prompt, options, tx } => {
+                Ev::Input(q, tx) => {
                     let id = next_ask.fetch_add(1, Relaxed);
                     pending.lock().unwrap().insert(id, Pending::Input(tx));
-                    json!({"ev": "input", "ask": id, "prompt": prompt, "options": options})
+                    json!({"ev": "input", "ask": id, "prompt": q.text, "options": q.options})
                 }
                 Ev::Present(view, reply) => {
                     // Apps show Markdown; every other view is a terminal panel.

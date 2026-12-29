@@ -536,7 +536,7 @@ const COMMANDS: [(&str, &str, bool); 51] = [
     ("forget", "delete a project decision · KEY", true),
     ("jobs", "list background shell jobs", false),
     ("agents", "the agent team: who is doing what", false),
-    ("swarm", "hand TEXT to a swarm of 100+ agents under one leader · on, off, stop", true),
+    ("swarm", "do TEXT with a swarm of agents; you choose how many · on, off, stop", true),
     ("palette", "search actions and sessions · Ctrl+P", false),
     ("settings", "view and change saved settings · KEY VALUE", false),
     ("fast", "toggle fast output mode (supported models, premium price)", false),
@@ -1128,12 +1128,58 @@ const GOAL_BLOCKED: &str = "GOAL BLOCKED:";
 /// Follow-up turns a `/goal` may use before it stops and asks.
 const GOAL_MAX_TURNS: usize = 25;
 
+/// Digits typed this soon after each other are one number.
+const DIGIT_WINDOW: Duration = Duration::from_millis(1500);
+
+/// A question from the model.
 struct ReplyPrompt {
-    prompt: String,
-    options: Vec<String>,
+    q: tools::Question,
+    /// The option picked; past the last one is the user's own answer.
     sel: usize,
+    /// Digits that picked an option, which start an own answer if other text follows.
+    digits: Option<(String, Instant)>,
+    /// First rows shown of the question and of the options.
+    scroll: usize,
+    top: usize,
+    /// Whether the picked option goes on above or below what is shown of the options.
+    cut: (bool, bool),
     tx: mpsc::Sender<Option<String>>,
     shown_at: Instant,
+}
+
+impl ReplyPrompt {
+    fn new(q: tools::Question, tx: mpsc::Sender<Option<String>>) -> Self {
+        ReplyPrompt { q, sel: 0, digits: None, scroll: 0, top: 0, cut: (false, false), tx, shown_at: Instant::now() }
+    }
+
+    /// Whether the user writes the answer rather than picking one.
+    fn own(&self) -> bool {
+        self.sel >= self.q.options.len()
+    }
+
+    /// Passwords show as dots.
+    fn secret(&self) -> bool {
+        let low = self.q.text.to_lowercase();
+        ["password", "passphrase", "passwort", "pin:", "token:", "secret:"].iter().any(|w| low.contains(w))
+    }
+
+    fn pick(&mut self, sel: usize) {
+        (self.sel, self.digits, self.cut) = (sel, None, (false, false));
+    }
+
+    /// To the next option, after the rest of one that doesn't fit.
+    fn step(&mut self, up: bool) {
+        match (up, self.cut) {
+            (true, (true, _)) => self.top = self.top.saturating_sub(1),
+            (false, (_, true)) => self.top += 1,
+            (true, _) => self.pick(self.sel.saturating_sub(1)),
+            (false, _) => self.pick((self.sel + 1).min(self.q.options.len())),
+        }
+    }
+
+    fn scroll(&mut self, up: bool, rows: usize) {
+        self.scroll = if up { self.scroll.saturating_sub(rows) } else { self.scroll.saturating_add(rows) };
+    }
 }
 
 /// Asks before atom exits what becomes of the background jobs.
@@ -2078,12 +2124,11 @@ impl Ui {
         if self.ask.is_some() {
             return;
         }
-        if self.reply.is_some() {
-            let chars: Vec<char> = sanitize_reply_paste(s).chars().collect();
-            let n = chars.len();
-            self.input.splice(self.cur..self.cur, chars);
-            self.cur += n;
-            return;
+        if let Some(rp) = &self.reply {
+            // One line: a break in a password is no part of it, elsewhere it parts words.
+            let gap = if rp.secret() { "" } else { " " };
+            let lines: Vec<&str> = s.split(['\r', '\n']).filter(|l| !l.is_empty()).collect();
+            return self.type_reply(&sanitize_reply_paste(&lines.join(gap)));
         }
         self.ctrl_c_at = None;
         self.clear_rewind_hint();
@@ -2195,14 +2240,14 @@ impl Ui {
                 self.ask = Some(AskPrompt { req, tx, shown_at: Instant::now(), scroll: 0, sel: 0 });
                 self.notify_user("atom · approval needed", "the model is waiting for your approval");
             }
-            Ev::Input { prompt, options, tx } => {
+            Ev::Input(q, tx) => {
                 self.panel = None;
-                let rp = ReplyPrompt { prompt, options, sel: 0, tx, shown_at: Instant::now() };
+                let rp = ReplyPrompt::new(q, tx);
                 if self.reply.is_none() {
                     self.status = "waiting for your input".into();
                     self.set_aside = (std::mem::take(&mut self.input), self.cur);
                     self.cur = 0;
-                    let preview = sanitize_raw(rp.prompt.lines().next().unwrap_or("").trim());
+                    let preview = sanitize_raw(rp.q.text.lines().next().unwrap_or("").trim());
                     let body = if preview.is_empty() {
                         "the model is asking you a question".to_string()
                     } else {
@@ -2310,11 +2355,7 @@ impl Ui {
                 self.running = false;
                 self.transient_status = None;
                 self.ask = None;
-                let had_reply = self.reply.take().is_some();
-                self.reply_queue.clear();
-                if had_reply {
-                    (self.input, self.cur) = std::mem::take(&mut self.set_aside);
-                }
+                self.drop_questions();
                 self.has_convo = true;
                 self.pings = 0;
                 self.last_cache = Instant::now();
@@ -2869,6 +2910,16 @@ impl Ui {
                 self.auto.store(true, Relaxed);
             }
         }
+        // A question behind it is seen only now.
+        self.reply.iter_mut().for_each(|r| r.shown_at = Instant::now());
+    }
+
+    /// Takes back every open question, which lets the tools that ask go on, and restores the draft.
+    fn drop_questions(&mut self) {
+        self.reply_queue.clear();
+        if self.reply.take().is_some() {
+            (self.input, self.cur) = std::mem::take(&mut self.set_aside);
+        }
     }
 
     fn finish_reply(&mut self, answer: Option<String>) {
@@ -2890,23 +2941,33 @@ impl Ui {
 
     fn on_key_reply(&mut self, k: KeyEvent, ctrl: bool, alt: bool) {
         let Some(rp) = &mut self.reply else { return };
+        let plain = !ctrl && !alt || (cfg!(windows) && ctrl && alt);
         match k.code {
             KeyCode::Enter if !ctrl && !alt && !k.modifiers.contains(KeyModifiers::SHIFT) => {
-                let text = if self.input.is_empty() && !rp.options.is_empty() {
-                    rp.options[rp.sel.min(rp.options.len() - 1)].clone()
-                } else {
-                    self.input.iter().collect()
-                };
+                // What was being typed when the question came up is no answer to it.
+                let early = rp.shown_at.elapsed() < ASK_ENTER_GUARD;
+                if early || (rp.own() && self.input.is_empty() && !rp.q.options.is_empty()) {
+                    return;
+                }
+                let text = rp.q.options.get(rp.sel).cloned().unwrap_or_else(|| self.input.iter().collect());
                 self.finish_reply(Some(text));
             }
             KeyCode::Esc => self.finish_reply(None),
             KeyCode::Char('c') if ctrl => self.finish_reply(None),
-            KeyCode::Up if !rp.options.is_empty() => {
-                rp.sel = rp.sel.saturating_sub(1);
+            KeyCode::Up | KeyCode::Down => rp.step(k.code == KeyCode::Up),
+            KeyCode::PageUp | KeyCode::PageDown => rp.scroll(k.code == KeyCode::PageUp, 4),
+            KeyCode::Char(c) if !rp.own() && plain && !c.is_control() => {
+                let digits = rp.digits.take().filter(|d| d.1.elapsed() < DIGIT_WINDOW);
+                let text = digits.map_or(String::new(), |d| d.0) + &c.to_string();
+                match text.parse::<usize>() {
+                    Ok(n) if c.is_ascii_digit() && (1..=rp.q.options.len()).contains(&n) => {
+                        rp.pick(n - 1);
+                        rp.digits = Some((text, Instant::now()));
+                    }
+                    _ => self.type_reply(&text),
+                }
             }
-            KeyCode::Down if !rp.options.is_empty() => {
-                rp.sel = (rp.sel + 1).min(rp.options.len() - 1);
-            }
+            _ if !rp.own() => {}
             KeyCode::Backspace if ctrl || alt => self.del_word_back(false),
             KeyCode::Backspace if self.cur > 0 => {
                 self.cur -= 1;
@@ -2926,12 +2987,17 @@ impl Ui {
                 self.cur = 0;
             }
             KeyCode::Char('w') if ctrl && !alt => self.del_word_back(false),
-            KeyCode::Char(c) if (!ctrl && !alt || (cfg!(windows) && ctrl && alt)) && !c.is_control() => {
-                self.input.insert(self.cur, c);
-                self.cur += 1;
-            }
+            KeyCode::Char(c) if plain && !c.is_control() => self.type_reply(&c.to_string()),
             _ => {}
         }
+    }
+
+    /// Writes into the user's own answer to a question.
+    fn type_reply(&mut self, text: &str) {
+        let Some(rp) = &mut self.reply else { return };
+        rp.pick(rp.q.options.len());
+        self.input.splice(self.cur..self.cur, text.chars());
+        self.cur += text.chars().count();
     }
 
     fn apply_menu_entry(&mut self, e: &Entry, submit_if_run: bool) {
@@ -3496,6 +3562,7 @@ impl Ui {
         // Queued messages stay in the queue rather than firing blindly on Done.
         self.interrupted = true;
         self.cancel.store(true, Relaxed);
+        self.drop_questions();
         self.status = "interrupting".into();
     }
 
@@ -3566,7 +3633,7 @@ impl Ui {
                     for l in crate::swarm::status().lines() {
                         self.note(l.to_string());
                     }
-                    self.note(format!("swarms are {} · /swarm TEXT starts one, /swarm on|off|stop", if crate::swarm::enabled() { "on" } else { "off" }));
+                    self.note(format!("swarms are {} · /swarm TEXT starts one, /swarm 20 TEXT with at most 20 agents, /swarm on|off|stop", if crate::swarm::enabled() { "on" } else { "off" }));
                 }
                 "on" | "off" => {
                     crate::swarm::enable(arg == "on");
@@ -3574,10 +3641,14 @@ impl Ui {
                 }
                 "stop" => self.note(crate::swarm::stop_by_user()),
                 _ if self.running => self.note("busy; press esc to interrupt first"),
-                goal => {
-                    crate::swarm::enable(true);
-                    self.start(crate::swarm::lead(goal));
-                }
+                text => match crate::swarm::begin(text) {
+                    Ok((prompt, agents)) => {
+                        crate::swarm::enable(true);
+                        agents.into_iter().for_each(|n| self.note(n));
+                        self.start(prompt);
+                    }
+                    Err(e) => self.note(e),
+                },
             },
             _ if self.running => self.note("busy; press esc to interrupt first"),
             "context"|"pin"|"unpin"|"drop"|"route"|"remember"|"forget"=>self.send(Cmd::Configure(name.into(),arg.into())),
@@ -3861,7 +3932,8 @@ impl Ui {
                 }
             }
         }
-        let cursor_vis = self.leaving.is_none() && self.ask.is_none() && self.panel.is_none();
+        let picking = self.reply.as_ref().is_some_and(|rp| !rp.own());
+        let cursor_vis = self.leaving.is_none() && self.ask.is_none() && self.panel.is_none() && !picking;
         let cur_state = (cx, cy, cursor_vis);
         if rows == self.prev && self.prev_cursor == Some(cur_state) && !self.wipe {
             return;
@@ -3922,8 +3994,10 @@ impl Ui {
 
     fn chat_rows(&mut self, w: usize, h: usize) -> (Vec<String>, (u16, u16)) {
         let show_rule = h >= 12;
-        let todo = if h >= 8 { self.todo_bar(w) } else { None };
-        let fixed_chrome = 3 + usize::from(show_rule) + usize::from(todo.is_some());
+        // In a short window a question needs the rows of everything around it.
+        let bare = !show_rule && self.reply.is_some() && self.ask.is_none() && self.leaving.is_none();
+        let todo = if h >= 8 && !bare { self.todo_bar(w) } else { None };
+        let fixed_chrome = if bare { 0 } else { 3 + usize::from(show_rule) + usize::from(todo.is_some()) };
         let max_box_h = h.saturating_sub(fixed_chrome).max(3);
         let (mut boxed, cr, cc) = self.input_box(w, max_box_h);
         let body = h.saturating_sub(fixed_chrome + boxed.len());
@@ -3932,7 +4006,7 @@ impl Ui {
         let above = body.saturating_sub(menu.len());
         let mut queued = self.queued_rows(w);
         queued.truncate(body.saturating_sub(1));
-        self.view_map.top = 1 + usize::from(show_rule);
+        self.view_map.top = usize::from(!bare) + usize::from(show_rule);
         // The welcome atom fits itself above an open menu; a transcript stays put behind it.
         let mut view = self.viewport(left, if self.items.is_empty() { above } else { body - queued.len() });
         if left < w {
@@ -3944,7 +4018,9 @@ impl Ui {
             self.view_rows.truncate(above);
         }
         let mut rows = Vec::with_capacity(h);
-        rows.push(self.header(w));
+        if !bare {
+            rows.push(self.header(w));
+        }
         if show_rule {
             let used = self.stats.ctx as f64 / self.stats.limit.max(1) as f64;
             let ripple = self.done_at.filter(|_| !self.reduced_motion).map(|t| t.elapsed().as_secs_f64() / glow::RIPPLE.as_secs_f64());
@@ -3952,7 +4028,9 @@ impl Ui {
         }
         rows.extend(view);
         rows.extend(todo);
-        rows.push(self.status_row(w));
+        if !bare {
+            rows.push(self.status_row(w));
+        }
         if menu.first().is_some_and(|r| r.contains('╭')) {
             boxed[0] = boxed[0].replacen('╭', "├", 1).replacen('╮', "┤", 1);
         }
@@ -3963,7 +4041,9 @@ impl Ui {
             boxed.iter_mut().for_each(|r| *r = touch(Hit::Composer, r));
         }
         rows.extend(boxed);
-        rows.push(self.footer(w));
+        if !bare {
+            rows.push(self.footer(w));
+        }
         rows.truncate(h);
         (rows, (cc.min(w - 1) as u16, (top + cr).min(h - 1) as u16))
     }
@@ -4204,7 +4284,8 @@ impl Ui {
             (0, false) => ("", "esc interrupt"),
             _ => (" · steering next step", "esc stop"),
         };
-        let keys = hints(keys, " · ", LAVENDER, PLUM_MUTED);
+        // An open question takes the keys.
+        let keys = if self.asking() { String::new() } else { format!(" · {RST}{}", hints(keys, " · ", LAVENDER, PLUM_MUTED)) };
         let toks = match self.turn_chars / 4 {
             0 => String::new(),
             n => format!(" · ~{} tok", k(n as u64)),
@@ -4214,8 +4295,8 @@ impl Ui {
             s => format!("{}m {:02}s", s / 60, s % 60),
         };
         // The time and the way out stay; what else there is goes when it's tight.
-        let long = format!("{PLUM_MUTED}{time}{toks}{bg}{steering} · {RST}{keys}");
-        let suffix = if vis(&long) + 24 <= w { long } else { format!("{PLUM_MUTED}{time}{steering} · {RST}{keys}") };
+        let long = format!("{PLUM_MUTED}{time}{toks}{bg}{steering}{keys}{RST}");
+        let suffix = if vis(&long) + 24 <= w { long } else { format!("{PLUM_MUTED}{time}{steering}{keys}{RST}") };
         let budget = w.saturating_sub(8 + vis(&suffix));
         let row = match &flash {
             _ if self.ask.is_some() || self.reply.is_some() => format!("  {YELLOW}◐ {}{RST}", trunc(&st, budget)),
@@ -4371,6 +4452,7 @@ impl Ui {
             format!("{border}│{RST} {styled}{} {border}│{RST}", " ".repeat(inner.saturating_sub(width)))
         };
         let mut rows: Vec<String> = vec![];
+        let mut question = String::new();
         let caret;
         // The microphone sits at the end of the draft's last row, if there's room for both.
         let (mic, mic_w) = if inner >= 30 { (self.mic(), voice::MIC_W) } else { (String::new(), 0) };
@@ -4513,58 +4595,17 @@ impl Ui {
                 rows.push(row(format!("{kcol}{keys}{RST}"), vis(&keys)));
             }
             caret = (1, 2);
-        } else if let Some(rp) = &self.reply {
-            let p_clean = sanitize_raw(&rp.prompt);
-            // Wrap the whole question; keep room for options (at least 2), input, keys, border.
-            let reserve = 4 + rp.options.len().min(2);
-            for p in wrap_capped(&p_clean, inner, max_h.saturating_sub(reserve).max(1)) {
-                rows.push(row(format!("{BOLD}{LAVENDER}{p}{RST}"), vis(&p)));
+        } else if self.reply.is_some() {
+            let (lines, at, title) = self.question_rows(inner, max_h);
+            for (line, lit) in lines {
+                let line = row(glow::bar("", &line, inner), inner);
+                rows.push(match line.strip_suffix(&format!("{border}│{RST}")).filter(|_| lit) {
+                    Some(line) => format!("{line}{ACCENT}┃{RST}"),
+                    None => line,
+                });
             }
-
-            // Optional interactive choice list when `options` is non-empty.
-            if !rp.options.is_empty() {
-                let max_opts = 6usize.min(max_h.saturating_sub(rows.len() + 4));
-                if max_opts > 0 {
-                    let sel = rp.sel.min(rp.options.len() - 1);
-                    let first = sel.saturating_sub(max_opts - 1);
-                    for (i, opt) in rp.options.iter().enumerate().skip(first).take(max_opts) {
-                        let clean_opt = sanitize_raw(opt);
-                        let disp = trunc(&clean_opt, inner.saturating_sub(2));
-                        // A typed answer goes before the list.
-                        let (bg, line) = match (i == sel, self.input.is_empty()) {
-                            (true, true) => (BG_SELECT, format!("{ACCENT}{BOLD}❯{RST} {LAVENDER}{BOLD}{disp}{RST}")),
-                            (true, false) => ("", format!("{PLUM_MUTED}❯ {disp}{RST}")),
-                            _ => ("", format!("  {PLUM_MUTED}{disp}{RST}")),
-                        };
-                        rows.push(row(touch(Hit::Answer(i), &glow::bar(bg, &line, inner)), inner));
-                    }
-                }
-            }
-
-            let input_row_idx = rows.len() + 1;
-            // Passwords show as dots; replies never reach history or the model.
-            let low = p_clean.to_lowercase();
-            let secret = ["password", "passphrase", "passwort", "pin:", "token:", "secret:"]
-                .iter()
-                .any(|w| low.contains(w));
-            let chars: Vec<char> = if secret { vec!['•'; self.input.len()] } else { self.input.clone() };
-            let avail = inner.saturating_sub(2).max(1);
-            if chars.is_empty() && !rp.options.is_empty() {
-                let ph = trunc("or type a custom answer…", avail);
-                rows.push(row(format!("{ACCENT}>{RST} {PLUM_MUTED}{ph}{RST}"), 2 + vis(&ph)));
-                caret = (input_row_idx, 4);
-            } else {
-                let (shown, caret_col) = slice_viewport_width(&chars, self.cur, avail);
-                rows.push(row(format!("{ACCENT}>{RST} {shown}"), 2 + vis(&shown)));
-                caret = (input_row_idx, 4 + caret_col);
-            }
-            let hint_str = if rp.options.is_empty() {
-                "enter answers · esc declines"
-            } else {
-                "↑/↓ select · enter submits · or type custom · esc declines"
-            };
-            let keys = hints(hint_str, " · ", LAVENDER, PLUM_MUTED);
-            rows.push(row(keys, vis(hint_str)));
+            caret = at;
+            question = title;
         } else if self.input.is_empty() {
             let room = inner - mic_w;
             let hint = trunc(
@@ -4597,7 +4638,7 @@ impl Ui {
         } else if self.ask.is_some() {
             format!("{border}{BOLD}permission{RST}")
         } else if self.reply.is_some() {
-            format!("{border}{BOLD}question{RST}")
+            format!("{border}{BOLD}{question}{RST}")
         } else {
             let mut tail = self.o.effort.as_ref().map(|e| format!(" · {e}")).unwrap_or_default();
             tail += if self.o.fast { " · fast" } else { "" };
@@ -4607,6 +4648,97 @@ impl Ui {
         let orbiting = (is_normal && self.running && !self.reduced_motion).then(|| self.started.elapsed().as_secs_f64());
         glow::close_box(&mut rows, w, border, &label, orbiting);
         (rows, caret.0, caret.1)
+    }
+
+    /// What the frame around the model's question holds: rows of `inner` columns and whether a
+    /// scrollbar's thumb is beside them, the caret's (row, col) and the frame's title.
+    fn question_rows(&mut self, inner: usize, max_h: usize) -> (Vec<(String, bool)>, (usize, usize), String) {
+        let Some(rp) = &mut self.reply else { return (vec![], (1, 2), String::new()) };
+        let n = rp.q.options.len();
+        let text = wrap_capped(&reveal(&rp.q.text), inner, usize::MAX);
+        let (mut options, mut picked) = (vec![], None);
+        for (i, option) in rp.q.options.iter().enumerate() {
+            let from = options.len();
+            options.extend(option_rows(i, n, option, i == rp.sel, inner));
+            if i == rp.sel {
+                picked = Some((from, options.len()));
+            }
+        }
+
+        // The own answer and the keys always show. The question and the options share the rest.
+        let room = max_h.saturating_sub(3).max(1);
+        let keys = room >= if n > 0 { 3 } else { 2 };
+        let room = room - usize::from(keys);
+        let below = options.len().min(room - text.len().min((room / 2).max(1)));
+        let above = text.len().min(room - below);
+        rp.scroll = rp.scroll.min(text.len() - above);
+        let (from, to) = picked.unwrap_or((options.len(), options.len()));
+        let last = to.saturating_sub(below);
+        rp.top = rp.top.clamp(from.min(last), from.max(last)).min(options.len() - below);
+        rp.cut = (from < rp.top, to > rp.top + below);
+
+        let mut rows = vec![];
+        for (i, line) in text.iter().skip(rp.scroll).take(above).enumerate() {
+            rows.push((format!("{BOLD}{LAVENDER}{line}{RST}"), glow::thumb(i, above, rp.scroll, text.len())));
+        }
+        if n > 0 && above + below < room {
+            rows.push((String::new(), false));
+        }
+        for (i, line) in options.iter().skip(rp.top).take(below).enumerate() {
+            rows.push((line.clone(), glow::thumb(i, below, rp.top, options.len())));
+        }
+
+        let own = rp.own();
+        let lead = match (n, own) {
+            (0, _) => String::new(),
+            (_, true) => format!("{ACCENT}{BOLD}❯{RST} "),
+            _ => "  ".into(),
+        };
+        let left = vis(&lead) + 2;
+        let avail = inner.saturating_sub(left).max(1);
+        let mut caret = (rows.len() + 1, 2 + left);
+        let line = if self.input.is_empty() && n > 0 {
+            format!("{PLUM_MUTED}{}", trunc("type your own answer…", avail))
+        } else {
+            let chars = if rp.secret() { vec!['•'; self.input.len()] } else { self.input.clone() };
+            let (shown, col) = slice_viewport_width(&chars, self.cur, avail);
+            caret.1 += col;
+            shown
+        };
+        let line = format!("{lead}{ACCENT}>{RST} {line}{RST}");
+        let line = if n > 0 { touch(Hit::Answer(n), &glow::bar(if own { BG_SELECT } else { "" }, &line, inner)) } else { line };
+        rows.push((line, false));
+
+        let fits = |all: &[String], w: usize| all.iter().find(|s| vis(s) <= w).or(all.last()).cloned().unwrap_or_default();
+        if keys {
+            let range = if n == 1 { "1".into() } else { format!("1-{n}") };
+            let tips = match (n, own, self.input.is_empty()) {
+                (0, ..) => vec!["enter answers · esc declines".into(), "enter · esc".into()],
+                (_, true, true) => vec!["↑/↓ select · esc declines".into(), "↑/↓ · esc".into()],
+                (_, true, false) => vec!["↑/↓ select · enter answers · esc declines".into(), "enter · esc".into()],
+                _ => vec![
+                    format!("↑/↓ select · {range} jump · enter answers · esc declines"),
+                    "↑/↓ select · enter answers · esc declines".into(),
+                    "↑/↓ · enter · esc".into(),
+                    "enter · esc".into(),
+                ],
+            };
+            rows.push((hints(&fits(&tips, inner), " · ", LAVENDER, PLUM_MUTED), false));
+        }
+
+        let (mut titles, mut title) = (vec![], "question".to_string());
+        titles.push(title.clone());
+        if text.len() > above {
+            titles.extend(["PgUp/PgDn".into(), "question · PgUp/PgDn".into()]);
+            title += &format!(" · {}-{} of {} · PgUp/PgDn", rp.scroll + 1, rp.scroll + above, text.len());
+            titles.push(title.clone());
+        }
+        if options.len() > below && !own {
+            titles.push(format!("{title} · option {} of {n}", rp.sel + 1));
+        }
+        titles.reverse();
+        // The frame leaves its title out when it's within 6 columns of the width.
+        (rows, caret, fits(&titles, (inner + 4).saturating_sub(6)))
     }
 
     /// Seconds on the welcome atom's clock; reduced motion holds it at one moment.
@@ -6246,6 +6378,27 @@ fn choice_row(idx: usize, label: &str, picked: bool, danger: bool, w: usize) -> 
     let col = if danger { RED } else if picked { LAVENDER } else { PLUM_MUTED };
     let (lead, bold) = if picked { (format!("{ACCENT}{BOLD}❯{RST} "), BOLD) } else { ("  ".into(), "") };
     touch(Hit::Choice(idx), &glow::bar(if picked { BG_SELECT } else { "" }, &format!("{lead}{col}{bold}{what}{RST}{keys}{RST}"), w))
+}
+
+/// An answer the model suggests, whole: numbered, its rows under each other, what explains it quieter.
+fn option_rows(idx: usize, count: usize, option: &str, picked: bool, w: usize) -> Vec<String> {
+    let digits = count.to_string().len();
+    let left = digits + 4;
+    let (lit, bg) = if picked { (format!("{LAVENDER}{BOLD}"), BG_SELECT) } else { (String::new(), "") };
+    let clean = reveal(option);
+    let mut rows = vec![];
+    for line in clean.lines().filter(|l| !l.trim().is_empty()) {
+        let ends = [": ", " — ", " – ", " - "].iter().filter_map(|sep| line.find(sep)).filter(|at| *at > 0).min();
+        let (label, rest) = if rows.is_empty() { line.split_at(ends.unwrap_or(line.len())) } else { ("", line) };
+        rows.extend(wrap(&format!("{lit}{label}{RST}{PLUM_MUTED}{rest}{RST}"), w.saturating_sub(left).max(1)));
+    }
+    let mark = if picked { format!("{ACCENT}{BOLD}❯{RST} ") } else { "  ".into() };
+    let number = format!("{mark}{lit}{:>digits$}.{RST} ", idx + 1);
+    let row = |(i, row): (usize, String)| {
+        let lead = if i == 0 { number.clone() } else { " ".repeat(left) };
+        touch(Hit::Answer(idx), &glow::bar(bg, &(lead + &row), w))
+    };
+    rows.into_iter().enumerate().map(row).collect()
 }
 
 /// Truncate an already-ANSI-styled string cleanly to `max_w` display columns, closing with `RST`.
@@ -7984,11 +8137,172 @@ mod tests {
         assert_eq!(sent.trim_end(), long.trim_end());
     }
 
+    fn question(text: &str, options: &[&str], tx: mpsc::Sender<Option<String>>) -> Ev {
+        Ev::Input(tools::Question { text: text.into(), options: options.iter().map(|o| o.to_string()).collect() }, tx)
+    }
+
+    /// Moves the open question past `ASK_ENTER_GUARD`.
+    fn settle(ui: &mut Ui) {
+        ui.reply.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(1);
+    }
+
+    fn typed(ui: &mut Ui, text: &str) {
+        text.chars().for_each(|c| ui.on_key(key(KeyCode::Char(c), KeyModifiers::NONE)));
+    }
+
+    fn click_answer(ui: &mut Ui, n: usize) {
+        let spot = *ui.pointer.spots.iter().find(|s| s.hit == Hit::Answer(n)).expect("answer on screen");
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            mouse(ui, kind, spot.from + 3, spot.y);
+        }
+    }
+
+    const PLANS: [&str; 3] = [
+        "2 agents (recommended): one per part, then I join",
+        "4 agents: read / write / test / review, each in a checkout of its own so nobody waits",
+        "just me",
+    ];
+
+    #[test]
+    fn a_picked_option_comes_back_whole() {
+        let (mut ui, _crx) = test_ui();
+        ui.set_input("my draft");
+        for (n, plan) in PLANS.iter().enumerate() {
+            for way in ["digit", "arrows", "click"] {
+                let (tx, rx) = mpsc::channel();
+                ui.on_ev(question("How many agents (roughly)?", &PLANS, tx));
+                ui.frame(60, 24);
+                let answer = |ui: &mut Ui| {
+                    if way == "click" {
+                        return click_answer(ui, n);
+                    }
+                    if way == "digit" {
+                        typed(ui, &(n + 1).to_string());
+                    } else {
+                        ui.reply.as_mut().unwrap().pick(0);
+                        (0..n).for_each(|_| ui.on_key(key(KeyCode::Down, KeyModifiers::NONE)));
+                    }
+                    ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+                };
+                answer(&mut ui);
+                ui.reply.as_mut().unwrap().digits = None;
+                assert!(rx.try_recv().is_err(), "a {way} answered a question that just came up");
+                settle(&mut ui);
+                answer(&mut ui);
+                assert_eq!(rx.try_recv().ok(), Some(Some(plan.to_string())), "{way}");
+                assert_eq!(ui.input.iter().collect::<String>(), "my draft");
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_takes_an_own_answer() {
+        let (mut ui, _crx) = test_ui();
+        ui.set_input("my draft");
+        let mut ask = |write: &dyn Fn(&mut Ui)| {
+            let (tx, rx) = mpsc::channel();
+            ui.on_ev(question("How many?", &PLANS, tx));
+            settle(&mut ui);
+            ui.frame(60, 24);
+            write(&mut ui);
+            ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+            let answer = rx.try_recv().ok().flatten();
+            ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+            answer
+        };
+        // Digits that pick an option still start a longer answer.
+        for text in ["20", "2 agents, 1 tester", "7", "no: 3 / 4"] {
+            assert_eq!(ask(&|ui| typed(ui, text)).as_deref(), Some(text));
+        }
+        assert_eq!(ask(&|ui| { click_answer(ui, 3); typed(ui, "2") }).as_deref(), Some("2"));
+        assert_eq!(ask(&|ui| ui.paste("one\r\ntwo\n")).as_deref(), Some("one two"));
+        // An option picked after all goes before what was typed; an empty answer isn't sent.
+        assert_eq!(ask(&|ui| { typed(ui, "x"); ui.on_key(key(KeyCode::Up, KeyModifiers::NONE)) }).as_deref(), Some("just me"));
+        assert_eq!(ask(&|ui| click_answer(ui, 3)), None);
+    }
+
+    #[test]
+    fn every_option_can_be_reached_and_read() {
+        let options: Vec<String> = (1..=12).map(|n| format!("choice number {n}: {}", "words that explain it ".repeat(n))).collect();
+        let options: Vec<&str> = options.iter().map(|o| o.trim()).collect();
+        for (w, h) in [(20, 6), (40, 9), (80, 24), (120, 50)] {
+            let (mut ui, _crx) = test_ui();
+            let (tx, rx) = mpsc::channel();
+            ui.on_ev(question(&"Which of these many choices is it? ".repeat(6), &options, tx));
+            settle(&mut ui);
+            let mut seen = String::new();
+            for _ in 0..700 {
+                let (rows, caret) = ui.frame(w, h);
+                let plain: Vec<String> = rows.iter().map(|r| strip_ansi(r)).collect();
+                assert!(rows.len() == h && rows.iter().all(|r| vis(r) <= w), "{plain:#?}");
+                assert!((caret.1 as usize) < h && plain.iter().any(|r| r.contains("> type")), "{plain:#?}");
+                assert!(ui.reply.as_ref().unwrap().own() || plain.iter().any(|r| r.contains('❯')) || ui.reply.as_ref().unwrap().cut.0, "{plain:#?}");
+                assert!(plain.iter().any(|r| r.contains("esc")), "{plain:#?}");
+                seen += &plain.concat();
+                ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+            }
+            for n in 1..=12 {
+                assert!(seen.contains(&format!("{n:>2}. choice")), "{n} at {w}x{h}");
+            }
+            typed(&mut ui, "x");
+            ui.on_key(key(KeyCode::Up, KeyModifiers::NONE));
+            typed(&mut ui, "12");
+            ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(rx.try_recv().ok().flatten().as_deref(), Some(options[11]));
+        }
+    }
+
+    #[test]
+    fn questions_hide_nothing_and_never_keep_a_tool_waiting() {
+        let (mut ui, _crx) = test_ui();
+        ui.set_input("my draft");
+        let (tx, rx) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        ui.on_ev(question("first line\nsecond \x1b[2J\x1b]0;evil\x07 \u{202e}line", &["ok\x1b[8m, delete it all", "a\nb"], tx));
+        ui.on_ev(question("next?", &[], tx2));
+        let raw = ui.frame(70, 24).0.join("\n");
+        let plain = strip_ansi(&raw);
+        assert!(!raw.contains("\x1b[2J") && !raw.contains("\x1b[8m") && !raw.contains('\u{202e}'));
+        assert!(plain.contains("evil") && plain.contains("\\u{202e}line") && plain.contains("delete it all"), "{plain}");
+        // Neither a toast nor streamed text moves the box.
+        let at = |ui: &mut Ui| {
+            ui.frame(70, 24);
+            ui.pointer.spots.iter().find(|s| s.hit == Hit::Answer(0)).unwrap().y
+        };
+        let was = at(&mut ui);
+        ui.show_toast("something", true);
+        ui.on_ev(Ev::Text("more\ntext\n".repeat(9)));
+        assert_eq!(at(&mut ui), was);
+        // Interrupting lets both tools go on.
+        ui.running = true;
+        ui.interrupt();
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(rx2.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert_eq!(ui.input.iter().collect::<String>(), "my draft");
+    }
+
+    #[test]
+    fn a_dismissed_question_makes_way_for_the_next() {
+        let (mut ui, _crx) = test_ui();
+        ui.set_input("my draft");
+        let (tx, rx) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        ui.on_ev(question("one?", &PLANS, tx));
+        ui.on_ev(question("two?", &PLANS, tx2));
+        typed(&mut ui, "half an ans");
+        ui.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().ok(), Some(None));
+        assert!(ui.input.is_empty() && ui.reply.as_ref().unwrap().q.text == "two?");
+        ui.on_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(rx2.try_recv().ok(), Some(None));
+        assert_eq!(ui.input.iter().collect::<String>(), "my draft");
+    }
+
     #[test]
     fn asking_a_question_notifies_user() {
         let (mut ui, _) = test_ui();
         let (tx, _rx) = mpsc::channel();
-        ui.on_ev(Ev::Input { prompt: "Which port?".into(), options: vec!["3000".into(), "8080".into()], tx });
+        ui.on_ev(question("Which port?", &["3000", "8080"], tx));
         let (toast, _, warn) = ui.toast.clone().expect("question toast");
         assert!(warn, "question toast should be marked warning");
         assert!(toast.contains("Which port?"), "{toast}");
@@ -8370,7 +8684,7 @@ See [atom](https://example.com) now.";
         let hist_before = ui.hist.len();
 
         let (tx, rx) = mpsc::channel();
-        ui.on_ev(Ev::Input { prompt: "Password:".into(), options: vec![], tx });
+        ui.on_ev(question("Password:", &[], tx));
 
         // Type a secret.
         for c in "s3cr3t".chars() {
@@ -8397,6 +8711,7 @@ See [atom](https://example.com) now.";
         assert_eq!(ui.input.iter().collect::<String>(), "password!");
 
         // Enter submits ONLY to the reply channel and restores draft.
+        settle(&mut ui);
         ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(rx.try_recv().ok(), Some(Some("password!".into())));
         assert_eq!(ui.input.iter().collect::<String>(), "draft prompt");
@@ -8408,12 +8723,9 @@ See [atom](https://example.com) now.";
     fn reply_mode_options_picker_and_ask_danger_guard() {
         let (mut ui, _crx) = test_ui();
         let (tx, rx) = mpsc::channel();
-        ui.on_ev(Ev::Input {
-            prompt: "Choose strategy:".into(),
-            options: vec!["fast".into(), "thorough".into()],
-            tx,
-        });
+        ui.on_ev(question("Choose strategy:", &["fast", "thorough"], tx));
         ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        settle(&mut ui);
         ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(rx.try_recv().ok(), Some(Some("thorough".into())));
 
@@ -8651,9 +8963,9 @@ See [atom](https://example.com) now.";
 
         let (tx1, rx1) = mpsc::channel();
         let (tx2, rx2) = mpsc::channel();
-        ui.on_ev(Ev::Input { prompt: "First?".into(), options: vec![], tx: tx1 });
-        ui.on_ev(Ev::Input { prompt: "Second?".into(), options: vec!["A".into(), "B".into()], tx: tx2 });
-        assert_eq!(ui.reply.as_ref().unwrap().prompt, "First?");
+        ui.on_ev(question("First?", &[], tx1));
+        ui.on_ev(question("Second?", &["A", "B"], tx2));
+        assert_eq!(ui.reply.as_ref().unwrap().q.text, "First?");
         assert_eq!(ui.reply_queue.len(), 1);
         assert_eq!(ui.set_aside.0.iter().collect::<String>(), "my unsent draft");
 
@@ -8661,19 +8973,21 @@ See [atom](https://example.com) now.";
         for c in "ans1".chars() {
             ui.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
         }
+        settle(&mut ui);
         ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(rx1.try_recv().ok(), Some(Some("ans1".into())));
-        assert_eq!(ui.reply.as_ref().unwrap().prompt, "Second?");
+        assert_eq!(ui.reply.as_ref().unwrap().q.text, "Second?");
         assert!(ui.input.is_empty());
 
         // Short terminal (h=6) with ReplyPrompt options must NOT clip the input row!
         let (rows, _) = ui.frame(60, 6);
         let plain = strip_ansi(&rows.join("\n"));
         assert!(plain.contains("Second?"), "{plain}");
-        assert!(plain.contains("> or type a custom answer"), "short terminal clipped ReplyPrompt input: {plain}");
+        assert!(plain.contains("1. A") && plain.contains("> type your own answer") && plain.contains("esc"), "short terminal clipped ReplyPrompt input: {plain}");
 
         // Answer second prompt -> original draft restored!
         ui.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+        settle(&mut ui);
         ui.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(rx2.try_recv().ok(), Some(Some("B".into())));
         assert!(ui.reply.is_none());
@@ -8700,18 +9014,20 @@ See [atom](https://example.com) now.";
         let (tx, _rx) = mpsc::channel();
         let q = "Which deployment target should I configure for the launcher build, considering the \
                  game server runs on a separate host and the assets live on a network share? END";
-        ui.on_ev(Ev::Input { prompt: q.into(), options: vec!["staging".into(), "production".into()], tx });
+        ui.on_ev(question(q, &["staging", "production"], tx));
         let (rows, _) = ui.frame(50, 30);
         let plain = strip_ansi(&rows.join("\n"));
         for word in ["Which", "separate", "END", "staging", "production", "↑/↓ select"] {
             assert!(plain.contains(word), "missing {word:?} in reply box: {plain}");
         }
         assert!(rows.iter().all(|r| vis(r) <= 50), "row overflowed width");
-        // Tiny terminal: the question is capped but options, input and keys survive.
-        let (rows, _) = ui.frame(50, 10);
+        // Tiny terminal: the question scrolls while options, input and keys stay.
+        let (rows, _) = ui.frame(50, 9);
         let plain = strip_ansi(&rows.join("\n"));
-        assert!(plain.contains("↑/↓ select") && plain.contains("production") && plain.contains("END…") == false, "{plain}");
-        assert!(plain.contains("Which") && plain.contains('…'), "{plain}");
+        assert!(plain.contains("↑/↓ select") && plain.contains("production") && plain.contains("own answer"), "{plain}");
+        assert!(plain.contains("Which") && plain.contains("1-3 of 4 · PgUp/PgDn") && !plain.contains("END"), "{plain}");
+        ui.on_key(key(KeyCode::PageDown, KeyModifiers::NONE));
+        assert!(strip_ansi(&ui.frame(50, 9).0.join("\n")).contains("END"));
 
         // Long approval summaries wrap instead of being cut on one line.
         ui.reply = None;

@@ -939,6 +939,31 @@ export component Composer inherits Rectangle {
     }
 }
 
+// A suggested answer: all of its text, over as many lines as it takes.
+component AnswerRow inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    border-radius: 12px;
+    background: ta.pressed ? Theme.surface4 : ta.has-hover ? Theme.surface3 : Theme.surface2;
+    animate background { duration: Theme.quick; }
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: Theme.fs-md;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component AskCard inherits Rectangle {
     in property <string> summary;
     in property <string> preview;
@@ -979,11 +1004,23 @@ export component AskCard inherits Rectangle {
                 vertical-alignment: center;
             }
         }
-        if root.input-mode: Text {
-            text: root.prompt;
-            color: Theme.text;
-            font-size: Theme.fs-body;
-            wrap: word-wrap;
+        if root.input-mode: Flickable {
+            height: min(320px, asked.preferred-height);
+            content-height: asked.preferred-height;
+            asked := VerticalLayout {
+                width: parent.width;
+                spacing: 8px;
+                Text {
+                    text: root.prompt;
+                    color: Theme.text;
+                    font-size: Theme.fs-body;
+                    wrap: word-wrap;
+                }
+                for o in root.options: AnswerRow {
+                    text: o;
+                    clicked => { root.answer(o); }
+                }
+            }
         }
         if !root.input-mode: Rectangle {
             border-radius: 10px;
@@ -1046,11 +1083,6 @@ export component AskCard inherits Rectangle {
         }
         if root.input-mode: VerticalLayout {
             spacing: 8px;
-            for o in root.options: Btn {
-                text: o;
-                kind: "tonal";
-                clicked => { root.answer(o); }
-            }
             Rectangle {
                 height: Theme.tap + 6px;
                 border-radius: 12px;

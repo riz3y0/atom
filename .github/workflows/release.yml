@@ -9,7 +9,7 @@ on:
       version:
         description: Release tag
         required: true
-        default: v0.3.12
+        default: v0.3.13
 
 permissions:
   actions: read
@@ -78,5 +78,5 @@ jobs:
             grep -F "${TAG#v}" "$script"
           done
           gh release create "$TAG" --draft --target "$SOURCE" --title "Atom $TAG" \
-            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux), and the Atom app for desktop, Android and iOS to run and follow sessions on your computers. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). SHA256SUMS is signed with the release key, which 'atom update' and the installers check. This release fixes many security problems: update every paired computer and the app together, since 0.3.12 encrypts what they send and refuses older versions." \
+            --notes "A terminal coding agent for Linux, macOS, Windows, FreeBSD and Android (Termux), and the Atom app for desktop, Android and iOS to run and follow sessions on your computers. Press F2 for session evidence or Ctrl+R to search prompts. [Install and see demos](https://github.com/$GH_REPO/blob/$TAG/README.md#install). SHA256SUMS is signed with the release key, which 'atom update' and the installers check. New: /swarm offers you numbers of agents for a job and never runs more than you picked, and questions have a clearer, steadier view. Atom now asks before it reads files outside the project or files that usually hold credentials, searches the web or makes a tool, and with the sandbox on, commands don't run where no sandbox is available. Coming from 0.3.11 or older, update every paired computer and the app together: since 0.3.12 they encrypt what they send and refuse older versions." \
             "${files[@]}" SHA256SUMS install.sh install.ps1

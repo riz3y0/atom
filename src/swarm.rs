@@ -11,10 +11,14 @@
 //!   and five errors in a row stop the launch of more
 //! - reports go to files: dependents and the leader get excerpts that fit a fixed budget
 //!
+//! After `/swarm TEXT` the leader first offers numbers of agents; what the user picks is the
+//! most that ever work at once.
+//!
 //! Off until `/swarm` or `"swarm": true` in config.json.
 use crate::agent::{self, Ev, Stats};
 use crate::config::Config;
 use crate::team::Spawn;
+use crate::tools::Question;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -99,7 +103,20 @@ enum Cache {
     Warm,
 }
 
+/// How many agents the user agreed to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plan {
+    /// Never asked: the leader's own number counts.
+    Open,
+    /// Nothing runs before the user has chosen.
+    Due,
+    Chosen(usize),
+}
+
 struct Board {
+    plan: Plan,
+    /// Counts what makes an open question obsolete: a new `/swarm TEXT`, a cleared session.
+    era: u64,
     tasks: Vec<Task>,
     runs: u64,
     room: usize,
@@ -123,9 +140,16 @@ fn board() -> MutexGuard<'static, Board> {
 pub fn def() -> Value {
     json!({
         "name": "swarm",
-        "description": "Lead a swarm: hand over a graph of tasks and up to hundreds of workers do them in parallel. You are the only leader; workers can't start others. For big jobs that split into many independent parts (audit or migrate every module, research many sources, try many variants); for a few parts use `task`, and do small work yourself, because every worker costs tokens.\nPlan first: learn just enough to split well, then make one `run` call with the whole graph.\n- Each task: its own piece, a result you can check, and nothing another task does too. Put facts that all need (goal, conventions, paths) in `brief` once: workers start from nothing and share it cheaply.\n- `items` makes one task into many: `{item}` in the prompt is replaced, ids become id-1, id-2, …; `needs: [\"id\"]` then waits for the whole group.\n- `needs` hands a task the reports of those it names. End wide fans in a task that merges them (a few layers of about 10-25 each for very wide ones), so you read one conclusion instead of a hundred.\n- `files`: paths a task edits; tasks that share one never overlap. Leave repo-wide builds and tests to a last task that needs all edits.\n- effort low and a cheaper model for lookups and mechanical edits; more only where judgement is needed.\nScheduling, rate limits, cache warm-up and one retry are automatic. The result is push-notified when the swarm is through: do NOT poll, go on or end your turn. Then judge it: check what matters yourself, and call `run` again to follow up (new tasks may need finished ones; an id that failed is replaced, and what it blocked goes on; no tasks: go on after a halt).\nstatus: one look at the board. stop: everything, or the task `id`.",
+        "description": "Lead a swarm: hand over a graph of tasks and up to hundreds of workers do them in parallel. You are the only leader; workers can't start others. For big jobs that split into many independent parts (audit or migrate every module, research many sources, try many variants); for a few parts use `task`, and do small work yourself, because every worker costs tokens.\n`offer` first, when a user is there and hasn't given a number: look around just enough to size the job, then give 2-4 `choices`; the user picks one or types another, and that is the most that work at once. Recommend the number that finishes best and soonest: count the pieces that can really go on at the same time, not what is possible. Shared files, a slow build and merging the results limit it; often 1 (you, no swarm) or 2 is best, and hundreds only fit hundreds of independent parts.\nThen learn what a good split needs and make one `run` call with the whole graph.\n- Each task: its own piece, a result you can check, and nothing another task does too. Put facts that all need (goal, conventions, paths) in `brief` once: workers start from nothing and share it cheaply.\n- `items` makes one task into many: `{item}` in the prompt is replaced, ids become id-1, id-2, …; `needs: [\"id\"]` then waits for the whole group.\n- `needs` hands a task the reports of those it names. End wide fans in a task that merges them (a few layers of about 10-25 each for very wide ones), so you read one conclusion instead of a hundred.\n- `files`: paths a task edits; tasks that share one never overlap. Leave repo-wide builds and tests to a last task that needs all edits.\n- effort low and a cheaper model for lookups and mechanical edits; more only where judgement is needed.\nScheduling, rate limits, cache warm-up and one retry are automatic. The result is push-notified when the swarm is through: do NOT poll, go on or end your turn. Then judge it: check what matters yourself, and call `run` again to follow up (new tasks may need finished ones; an id that failed is replaced, and what it blocked goes on; no tasks: go on after a halt).\nstatus: one look at the board. stop: everything, or the task `id`.",
         "input_schema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["run", "status", "stop"]},
+            "action": {"type": "string", "enum": ["offer", "run", "status", "stop"]},
+            "split": {"type": "string", "description": "offer: one sentence for the user on how the job splits"},
+            "choices": {"type": "array", "items": {"type": "object", "properties": {
+                "agents": {"type": "integer"},
+                "why": {"type": "string", "description": "a few words: who does what, or what more would run into"},
+                "time": {"type": "string", "description": "rough time, only if you have a basis for it"},
+                "recommended": {"type": "boolean", "description": "true for exactly one"},
+            }, "required": ["agents", "why"]}},
             "brief": {"type": "string", "description": "what every worker must know"},
             "tasks": {"type": "array", "items": {"type": "object", "properties": {
                 "id": {"type": "string"},
@@ -136,7 +160,7 @@ pub fn def() -> Value {
                 "effort": {"type": "string", "description": "low, medium (most), high, xhigh, max"},
                 "model": {"type": "string"},
             }, "required": ["id", "prompt"]}},
-            "parallel": {"type": "integer", "description": "most workers at once, default 100"},
+            "parallel": {"type": "integer", "description": "most workers at once; the user's number is the upper limit"},
             "id": {"type": "string"},
         }, "required": ["action"]},
     })
@@ -146,13 +170,163 @@ pub fn summary(i: &Value) -> String {
     let n = i["tasks"].as_array().map_or(0, |t| t.iter().map(|t| t["items"].as_array().map_or(1, Vec::len)).sum());
     match i["action"].as_str().unwrap_or("") {
         "run" => format!("run {n} task{}", if n == 1 { "" } else { "s" }),
+        "offer" => {
+            let n: Vec<String> = i["choices"].as_array().into_iter().flatten().filter_map(|c| c["agents"].as_u64()).map(|n| n.to_string()).collect();
+            format!("offer {} agents", n.join(" / "))
+        }
         a => format!("{a} {}", i["id"].as_str().unwrap_or("")).trim().to_string(),
     }
 }
 
-/// The `/swarm TEXT` prompt.
-pub fn lead(goal: &str) -> String {
-    format!("Lead a swarm on this: {goal}\n\nUse the `swarm` tool: look around just enough to split the work well, run the whole graph in one call, then judge what comes back, follow up where it falls short, and check the outcome yourself before you report.")
+/// `/swarm TEXT`: the prompt for the leader, and a note for the user when TEXT has the number
+/// of agents already. Without one the leader has to offer some before anything runs.
+pub fn begin(text: &str) -> Result<(String, Option<String>), String> {
+    let (n, goal) = number_in_command(text);
+    if goal.is_empty() {
+        return Err("say what the swarm should do: /swarm TEXT, or /swarm 20 TEXT for at most 20 agents".into());
+    }
+    let n = n.map(clamp);
+    board().plan_for(n.as_ref().map(|c| c.0));
+    let note = n.as_ref().map(|(n, clamped)| match n {
+        1 => format!("1 agent: no swarm, the model does it itself{clamped}"),
+        n => format!("swarm of at most {n} agents{clamped}"),
+    });
+    Ok((lead(goal, n.map(|c| c.0)), note))
+}
+
+fn lead(goal: &str, agents: Option<usize>) -> String {
+    let how = match agents {
+        Some(1) => return format!("{goal}\n\n[The user wants one agent on this: do it yourself, without a swarm.]"),
+        Some(n) => format!("The user set the number: at most {n} agents at once, so don't `offer`. Look around just enough to split the work well"),
+        None => "First look around just enough to see how the work splits, then `offer` the user numbers of agents, recommending the one that finishes best and soonest, even if that is 1 or 2. With their choice, split the work to fit it".into(),
+    };
+    format!("Lead a swarm on this: {goal}\n\nUse the `swarm` tool. {how}, run the whole graph in one call, then judge what comes back, follow up where it falls short, and check the outcome yourself before you report.")
+}
+
+/// The number within what a swarm can be, and a remark if that changed it.
+fn clamp(n: usize) -> (usize, String) {
+    let to = n.clamp(1, MAX_PARALLEL);
+    (to, if to == n { String::new() } else { format!(" ({n} isn't possible: 1 to {MAX_PARALLEL})") })
+}
+
+/// A word that is a whole number, whatever punctuation is around it.
+fn number(word: &str) -> Option<usize> {
+    let w = word.trim_matches(|c: char| ".,;:!?()\"'~".contains(c)).replace(',', "");
+    // Digits that don't fit are still a number, only far too large.
+    (!w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())).then(|| w.parse().unwrap_or(usize::MAX))
+}
+
+fn bare(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+}
+
+fn means_agents(word: &str) -> bool {
+    matches!(bare(word).as_str(), "agent" | "agents" | "worker" | "workers" | "subagent" | "subagents")
+}
+
+/// The number of agents in `20 migrate …`, `20 agents: migrate …` or `migrate … with 20 agents`,
+/// and the job, without a leading `20 agents`.
+fn number_in_command(text: &str) -> (Option<usize>, &str) {
+    let text = text.trim();
+    let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let rest = rest.trim_start();
+    if let Some(n) = number(first) {
+        let (second, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if means_agents(second) {
+            return (Some(n), after.trim_start());
+        }
+        // A year, say, is no number of agents. A smaller one may still count something in the
+        // job (`3 bugs to fix`), so the job keeps it.
+        if (1..=1000).contains(&n) {
+            return (Some(n), if rest.is_empty() { rest } else { text });
+        }
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let said = words.windows(3).find_map(|w| number(w[1]).filter(|_| means_agents(w[2]) && matches!(bare(w[0]).as_str(), "with" | "use" | "using")));
+    (said, text)
+}
+
+/// What `offer` puts to the user: the options with their numbers, the recommended one first.
+fn choices(i: &Value) -> Result<Vec<(usize, String)>, String> {
+    let list = i["choices"].as_array().map_or(&[][..], Vec::as_slice);
+    if !(2..=4).contains(&list.len()) {
+        return Err("offer 2 to 4 `choices`, each with `agents` and `why`".into());
+    }
+    if list.iter().filter(|c| c["recommended"] == true).count() != 1 {
+        return Err("set `recommended` on exactly one choice".into());
+    }
+    let line = |v: &Value| cut(&v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" "), 200);
+    let mut out: Vec<(usize, String)> = vec![];
+    for c in list {
+        let n = c["agents"].as_u64().filter(|n| (1..=MAX_PARALLEL as u64).contains(n)).ok_or_else(|| format!("`agents` is a number from 1 to {MAX_PARALLEL}"))? as usize;
+        if out.iter().any(|(o, _)| *o == n) {
+            return Err(format!("{n} agents are offered twice"));
+        }
+        let (why, time) = (line(&c["why"]), line(&c["time"]));
+        if why.is_empty() {
+            return Err(format!("say `why` for {n} agents"));
+        }
+        let recommended = c["recommended"] == true;
+        let mut s = format!("{}{}: {why}", agents(n), if recommended { " (recommended)" } else { "" });
+        if !time.is_empty() {
+            s += &format!(" · {time}");
+        }
+        out.insert(if recommended { 0 } else { out.len() }, (n, s));
+    }
+    Ok(out)
+}
+
+fn agents(n: usize) -> String {
+    format!("{n} agent{}", if n == 1 { "" } else { "s" })
+}
+
+/// The number an answer means, if it surely means one: a picked option, `20`, `use 20 please`,
+/// `20 agents, but leave the docs`. Anything else is for the leader to understand.
+fn chosen(answer: &str, options: &[(usize, String)]) -> Option<usize> {
+    let answer = answer.trim();
+    if let Some((n, _)) = options.iter().find(|(_, o)| o == answer) {
+        return Some(*n);
+    }
+    let words: Vec<&str> = answer.split_whitespace().collect();
+    let filler = |w: &str| {
+        ["", "use", "take", "go", "with", "just", "make", "it", "let's", "lets", "do", "try", "ok", "okay", "yes", "please", "i", "want", "thanks"].contains(&bare(w).as_str()) || means_agents(w)
+    };
+    let numbers: Vec<usize> = words.iter().filter_map(|w| number(w)).collect();
+    match numbers[..] {
+        [] if matches!(bare(answer).as_str(), "recommended" | "the recommended one" | "yes" | "ok" | "okay" | "default") => options.first().map(|o| o.0),
+        [n] => {
+            let named = words.windows(2).any(|w| number(w[0]).is_some() && means_agents(w[1]));
+            let unsure = |w: &&str| ["not", "no", "don't", "dont", "than", "under", "over", "or", "why", "most", "least"].contains(&bare(w).as_str()) || w.contains('?');
+            (words.iter().all(|w| number(w).is_some() || filler(w)) || named && !words.iter().any(|w| unsure(&w))).then_some(n)
+        }
+        _ => None,
+    }
+}
+
+/// Lets the user choose how many agents work at once.
+fn offer(i: &Value, crew: &Spawn, wait: bool, cancel: &AtomicBool) -> Result<String, String> {
+    let options = choices(i)?;
+    let era = {
+        let mut b = board();
+        b.plan = Plan::Due;
+        b.era
+    };
+    let answer = crew.ctx.ask.as_ref().filter(|_| !wait).and_then(|ask| {
+        let split = i["split"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut text = format!("How many agents should work on this? {}", cut(&split, 400)).trim_end().to_string();
+        if !crew.auto.load(Relaxed) {
+            text += "\nAuto-accept is off, so the agents of a swarm can only read, not change anything.";
+        }
+        ask(&Question { text, options: options.iter().map(|o| o.1.clone()).collect() })
+    });
+    if cancel.load(Relaxed) {
+        return Err("interrupted before the user chose".into());
+    }
+    let mut b = board();
+    if b.era != era {
+        return Err("this offer is out of date: the user started something else".into());
+    }
+    b.answered(answer.as_deref(), &options, wait)
 }
 
 /// A `swarm` call. `crew` is None for anyone but the leader. With `wait` it returns when the
@@ -162,6 +336,7 @@ pub fn act(i: &Value, crew: Option<Spawn>, wait: bool, cancel: &AtomicBool) -> (
         return (false, "Only the main agent leads a swarm; do the task yourself.".into());
     };
     let r = match i["action"].as_str().unwrap_or("") {
+        "offer" => offer(i, &crew, wait, cancel),
         "run" => run(i, crew).map(|started| {
             if !wait {
                 return started + "\nYou'll get the result when the swarm is through; do NOT poll. Go on with other work or end your turn.";
@@ -178,7 +353,7 @@ pub fn act(i: &Value, crew: Option<Spawn>, wait: bool, cancel: &AtomicBool) -> (
                 t.told = true;
             }
         }),
-        a => Err(format!("unknown action {a:?}: run, status or stop")),
+        a => Err(format!("unknown action {a:?}: offer, run, status or stop")),
     };
     match r {
         Ok(s) => (true, s),
@@ -195,6 +370,7 @@ fn run(i: &Value, crew: Spawn) -> Result<String, String> {
     let brief: Arc<str> = i["brief"].as_str().unwrap_or("").trim().into();
     let list = i["tasks"].as_array().map_or(&[][..], Vec::as_slice);
     let mut b = board();
+    let max = b.most(i["parallel"].as_u64())?;
     // Checked as a whole before anything changes.
     let mut tasks = b.tasks.clone();
     let mut added: Vec<(usize, Vec<String>)> = vec![];
@@ -292,7 +468,7 @@ fn run(i: &Value, crew: Spawn) -> Result<String, String> {
     }
     b.tasks = tasks;
     b.halted = None;
-    b.max = i["parallel"].as_u64().map_or(PARALLEL, |n| n as usize).clamp(1, MAX_PARALLEL);
+    b.max = max;
     b.room = b.room.min(b.max);
     b.settle();
     b.launch();
@@ -356,6 +532,8 @@ fn cut(s: &str, max: usize) -> String {
 impl Board {
     const fn new() -> Self {
         Board {
+            plan: Plan::Open,
+            era: 0,
             tasks: Vec::new(),
             runs: 0,
             room: FIRST_ROOM,
@@ -367,6 +545,58 @@ impl Board {
             used: Stats { ctx: 0, limit: 0, hit: 0, fresh: 0, cache_write: 0, cached: 0, out: 0, reasoning: 0, cost: 0.0, saved_tokens: 0 },
             aside: None,
         }
+    }
+
+    /// A new job: the user's number, or none yet.
+    fn plan_for(&mut self, agents: Option<usize>) {
+        self.era += 1;
+        self.plan = Plan::Due;
+        if let Some(n) = agents {
+            self.choose(n);
+        }
+    }
+
+    fn choose(&mut self, n: usize) {
+        self.plan = Plan::Chosen(n);
+        // For what is at work already, too.
+        self.max = self.max.min(n);
+        self.room = self.room.min(self.max);
+    }
+
+    /// The most workers a run may have at once.
+    fn most(&self, wanted: Option<u64>) -> Result<usize, String> {
+        let wanted = wanted.map(|n| n.clamp(1, MAX_PARALLEL as u64) as usize);
+        match self.plan {
+            Plan::Open => Ok(wanted.unwrap_or(PARALLEL)),
+            Plan::Due => Err("The user hasn't chosen how many agents may work on this: call `offer` first.".into()),
+            Plan::Chosen(1) => Err("The user chose one agent: do the job yourself, without a swarm. `offer` again if it turns out to need more.".into()),
+            Plan::Chosen(n) => Ok(wanted.map_or(n, |w| w.min(n))),
+        }
+    }
+
+    /// Settles an offer with what the user answered, or with the recommended number.
+    fn answered(&mut self, answer: Option<&str>, options: &[(usize, String)], nobody: bool) -> Result<String, String> {
+        let answer = answer.map(str::trim).filter(|a| !a.is_empty());
+        let (n, how) = match answer {
+            Some(a) => {
+                let Some(n) = chosen(a, options) else {
+                    return Ok(format!("The user answered without settling on a number: {a}\nTake that into account and `offer` again; nothing can run before."));
+                };
+                let (n, clamped) = clamp(n);
+                let words = if options.iter().any(|o| o.1 == a) { String::new() } else { format!(" In their words: {a}") };
+                (n, format!("The user chose {}{clamped}.{words}", agents(n)))
+            }
+            None => {
+                let n = options[0].0;
+                let why = if nobody { "Nobody is there to ask" } else { "The user closed the question without choosing" };
+                (n, format!("{why}, so your recommendation counts: {}. Say so in your report.", agents(n)))
+            }
+        };
+        self.choose(n);
+        Ok(match n {
+            1 => format!("{how}\nDo the job yourself now, without a swarm."),
+            n => format!("{how}\nAt most {n} work at once, follow-ups included. `run` the whole graph now."),
+        })
     }
 
     fn count(&self, s: State) -> usize {
@@ -651,8 +881,8 @@ pub fn clear() {
     for t in &b.tasks {
         t.cancel.store(true, Relaxed);
     }
-    let runs = b.runs;
-    *b = Board { runs, ..Board::new() };
+    let (runs, era) = (b.runs, b.era + 1);
+    *b = Board { runs, era, ..Board::new() };
     CHANGED.notify_all();
 }
 
@@ -810,5 +1040,114 @@ mod tests {
         b.throttled();
         b.throttled();
         assert_eq!(b.room, 30, "one moment counts once");
+    }
+
+    fn offered() -> Vec<(usize, String)> {
+        let i = json!({"choices": [
+            {"agents": 6, "why": "one per folder"},
+            {"agents": 20, "why": "one per\nmodule", "time": "about 10 min", "recommended": true},
+            {"agents": 1, "why": "no merging"},
+        ]});
+        choices(&i).unwrap()
+    }
+
+    #[test]
+    fn an_offer_puts_the_recommended_number_first() {
+        let texts: Vec<String> = offered().into_iter().map(|o| o.1).collect();
+        assert_eq!(texts, ["20 agents (recommended): one per module · about 10 min", "6 agents: one per folder", "1 agent: no merging"]);
+        let c = |n: u64, rec: bool| json!({"agents": n, "why": "w", "recommended": rec});
+        for bad in [json!([c(2, true)]), json!([c(2, true), c(3, true)]), json!([c(2, false), c(3, false)]), json!([c(2, true), c(2, false)]), json!([c(0, true), c(2, false)]), json!([c(257, true), c(2, false)])] {
+            assert!(choices(&json!({"choices": bad})).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_clear_answer_is_a_number() {
+        let o = offered();
+        for (answer, n) in [
+            (o[0].1.as_str(), Some(20)), (o[1].1.as_str(), Some(6)), (o[2].1.as_str(), Some(1)),
+            ("20", Some(20)), (" 20 agents ", Some(20)), ("use 20 please", Some(20)), ("Let's go with 12.", Some(12)), ("1,000", Some(1000)),
+            ("30 agents, but leave the docs alone", Some(30)), ("recommended", Some(20)), ("99999999999999999999999", Some(usize::MAX)),
+            ("split it by file", None), ("option 2", None), ("20 minutes at most", None), ("not 20 agents", None), ("why 20 agents?", None),
+            ("10 or 20", None), ("fewer than 20 agents", None), ("20-30", None),
+        ] {
+            assert_eq!(chosen(answer, &o), n, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_runs_before_the_choice_and_never_more_than_it() {
+        let o = offered();
+        let mut b = Board::new();
+        assert_eq!((b.most(None), b.most(Some(300))), (Ok(PARALLEL), Ok(MAX_PARALLEL)), "a swarm of the model's own");
+        b.plan_for(None);
+        assert!(b.most(Some(2)).unwrap_err().contains("offer"));
+        assert!(b.answered(Some("split it by file"), &o, false).unwrap().contains("split it by file"));
+        assert_eq!(b.plan, Plan::Due, "words settle nothing");
+
+        assert!(b.answered(Some("use 12"), &o, false).unwrap().contains("chose 12 agents"));
+        assert_eq!((b.most(None), b.most(Some(200)), b.most(Some(3))), (Ok(12), Ok(12), Ok(3)));
+        for _ in 0..200 {
+            b.flowing();
+        }
+        assert_eq!(b.room, 12);
+
+        b.plan_for(None);
+        assert!(b.most(None).is_err(), "a new job, a new choice");
+        let r = b.answered(Some("5000"), &o, false).unwrap();
+        assert!(r.contains("5000 isn't possible") && b.plan == Plan::Chosen(MAX_PARALLEL), "{r}");
+
+        b.plan_for(None);
+        assert!(b.answered(None, &o, false).unwrap().contains("closed the question"));
+        assert_eq!(b.plan, Plan::Chosen(20));
+        assert!(b.answered(None, &o, true).unwrap().contains("Nobody is there"));
+
+        assert!(b.answered(Some(&o[2].1), &o, false).unwrap().contains("yourself"));
+        assert!(b.most(None).unwrap_err().contains("yourself"));
+    }
+
+    #[test]
+    fn a_number_in_the_command_is_taken() {
+        for (text, n, goal) in [
+            ("20 migrate the tests", Some(20), "20 migrate the tests"),
+            ("3 bugs to fix", Some(3), "3 bugs to fix"),
+            ("20 agents: migrate", Some(20), "migrate"),
+            ("5000 agents migrate", Some(5000), "migrate"),
+            ("migrate it with 20 agents", Some(20), "migrate it with 20 agents"),
+            ("migrate all 20 modules", None, "migrate all 20 modules"),
+            ("make the pool take 20 workers", None, "make the pool take 20 workers"),
+            ("2026 roadmap research", None, "2026 roadmap research"),
+            ("20", Some(20), ""),
+        ] {
+            assert_eq!(number_in_command(text), (n, goal), "{text}");
+        }
+        assert_eq!((clamp(5000).0, clamp(0).0, clamp(7)), (MAX_PARALLEL, 1, (7, String::new())));
+        assert!(lead("x", None).contains("`offer`") && lead("x", Some(9)).contains("at most 9") && lead("x", Some(1)).contains("yourself"));
+    }
+
+    #[test]
+    fn an_interrupted_or_outdated_question_settles_nothing() {
+        let i = json!({"action": "offer", "choices": [{"agents": 9, "why": "w", "recommended": true}, {"agents": 3, "why": "w"}]});
+        let cancel = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(Mutex::new(None));
+        let mut crew = Arc::into_inner(crew()).unwrap();
+        let (c, q) = (cancel.clone(), asked.clone());
+        crew.ctx.ask = Some(Arc::new(move |question: &Question| {
+            *q.lock().unwrap() = Some(question.clone());
+            c.store(true, Relaxed);
+            None
+        }));
+        assert!(offer(&i, &crew, false, &cancel).unwrap_err().contains("interrupted"));
+        let q = asked.lock().unwrap().clone().unwrap();
+        assert!(q.text.contains("Auto-accept is off") && q.options[0].starts_with("9 agents (recommended)"), "{q:?}");
+
+        cancel.store(false, Relaxed);
+        crew.ctx.ask = Some(Arc::new(|_: &Question| {
+            clear();
+            Some("9".into())
+        }));
+        assert!(offer(&i, &crew, false, &cancel).unwrap_err().contains("out of date"));
+        assert!(!act(&i, None, false, &cancel).0, "only the leader offers");
+        clear();
     }
 }
