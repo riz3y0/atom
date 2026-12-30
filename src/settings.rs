@@ -59,7 +59,6 @@ pub const SETTINGS: &[Setting] = &[
     restart("auto_accept", Kind::Toggle, "off", "start with auto-accept on: no approval prompts (like --yolo)"),
     live("sandbox", Kind::Toggle, "off", "run commands inside the OS sandbox"),
     live("lsp", Kind::Toggle, "on", "language servers and diagnostics"),
-    live("swarm", Kind::Toggle, "off", "let the model start a swarm of agents"),
     restart("code_mode", Kind::Toggle, "off", "tools only through python (needs python3)"),
     restart("mods", Kind::Toggle, "on", "load installed mods"),
     live("context_mode", Kind::Choice(&["auto", "slim", "cache"]), "auto", "pruning of stale tool output"),

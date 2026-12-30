@@ -192,7 +192,7 @@ pub fn act(who: &str, i: &Value, spawn: Option<Spawn>) -> (bool, String) {
     let main = who == "main";
     let r = match i["action"].as_str().unwrap_or("") {
         "spawn" => match spawn {
-            Some(sp) if main => start(&s("name"), &s("prompt"), &s("model"), &s("effort"), i["fork"] == true, sp),
+            Some(sp) if main => crate::swarm::may_start().and_then(|()| start(&s("name"), &s("prompt"), &s("model"), &s("effort"), i["fork"] == true, sp)),
             _ => Err("only the main agent can spawn agents; message main if you need help".into()),
         },
         "message" => deliver(who, &s("to"), &s("text")),
@@ -350,10 +350,25 @@ fn work(name: String, tid: u64, mut a: Agent, mut next: Option<String>) {
             }
             let Some(m) = find(&mut t, &name).filter(|m| m.thread_id == tid) else { return };
             m.status = Status::Running;
-            m.doing = "thinking".into();
+            m.doing = "waiting for a free place".into();
             (m.w.files, m.w.steps, m.w.fails, m.w.alerted) = (vec![], 0, 0, false);
             m.turn_gen
         };
+        let place = crate::swarm::place(&a.cancel);
+        {
+            let mut t = team();
+            let Some(m) = find(&mut t, &name).filter(|m| m.thread_id == tid) else { return };
+            if place.is_none() {
+                // Paused, stopped or redirected before it got to work: the input is still to do.
+                m.inbox.insert(0, input);
+                m.w.redirect = false;
+                if m.status == Status::Running {
+                    m.status = Status::Idle;
+                }
+                continue;
+            }
+            m.doing = "thinking".into();
+        }
         let before_stats = a.stats();
         let (mut last, mut err) = (String::new(), None);
         let mut pending_files: HashMap<String, Vec<String>> = HashMap::new();
@@ -445,6 +460,7 @@ fn work(name: String, tid: u64, mut a: Agent, mut next: Option<String>) {
             Ev::Error(e) => err = Some(e),
             _ => {}
         });
+        drop(place);
         // Roll teammate token & cost usage into the main session's totals.
         let after_stats = a.stats();
         let d_fresh = after_stats.fresh.saturating_sub(before_stats.fresh);
@@ -712,6 +728,25 @@ fn halt(name: &str, to: Status) -> Result<String, String> {
     m.cancel.store(true, Relaxed);
     save_meta(&t);
     Ok(format!("{name} {}; its conversation is kept, resume it any time", to.name()))
+}
+
+/// The user stops every working agent; main hears about it with the next prompt, not right now.
+pub fn stop_all() -> usize {
+    let mut t = team();
+    let mut names = vec![];
+    for m in t.mates.iter_mut().filter(|m| m.status == Status::Running) {
+        m.status = Status::Stopped;
+        m.w.redirect = false;
+        m.turn_gen = m.turn_gen.wrapping_add(1);
+        m.cancel.store(true, Relaxed);
+        names.push(m.name.clone());
+    }
+    if !names.is_empty() {
+        t.notice = Some(format!("[atom: the user stopped these agents: {}. Their conversations are kept, but don't resume them unless asked.]", names.join(", ")));
+        save_meta(&t);
+    }
+    CHANGED.notify_all();
+    names.len()
 }
 
 fn resume(name: &str, sp: Spawn) -> Result<String, String> {

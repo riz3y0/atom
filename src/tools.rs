@@ -1266,7 +1266,6 @@ pub fn summary(name: &str, i: &Value) -> String {
             if s == "{}" { "show".into() } else { s.chars().take(120).collect() }
         }
         "agent" => crate::team::summary(i),
-        "swarm" => crate::swarm::summary(i),
         "search" => i["query"].as_str().unwrap_or("").to_string(),
         "python" => i["code"].as_str().unwrap_or("").lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string(),
         "patch" => format!("{} files", i["diff"].as_str().unwrap_or("").lines().filter(|l| l.starts_with("+++ ")).count()),
@@ -5159,9 +5158,14 @@ fn ask(i: &Value, ctx: &Ctx) -> Res<String> {
     let options = i["options"].as_array().into_iter().flatten().filter_map(|o| o.as_str());
     let options = options.filter(|o| !o.trim().is_empty()).map(str::to_string).collect();
     let q = Question { text: arg(i, "question")?.trim().to_string(), options };
-    Ok(match ctx.ask.as_ref().and_then(|a| a(&q)) {
-        Some(r) if !r.trim().is_empty() => format!("The user answered: {}", r.trim()),
-        _ => "The user didn't answer; decide yourself and say what you chose.".into(),
+    let answer = ctx.ask.as_ref().and_then(|a| a(&q));
+    let answer = answer.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if let Some(settled) = crate::swarm::answered(&q.text, &q.options, answer) {
+        return Ok(settled);
+    }
+    Ok(match answer {
+        Some(r) => format!("The user answered: {r}"),
+        None => "The user didn't answer; decide yourself and say what you chose.".into(),
     })
 }
 

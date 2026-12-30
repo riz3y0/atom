@@ -536,7 +536,7 @@ const COMMANDS: [(&str, &str, bool); 51] = [
     ("forget", "delete a project decision · KEY", true),
     ("jobs", "list background shell jobs", false),
     ("agents", "the agent team: who is doing what", false),
-    ("swarm", "do TEXT with a swarm of agents; you choose how many · on, off, stop", true),
+    ("swarm", "do TEXT with a team of agents; you choose how many · stop", true),
     ("palette", "search actions and sessions · Ctrl+P", false),
     ("settings", "view and change saved settings · KEY VALUE", false),
     ("fast", "toggle fast output mode (supported models, premium price)", false),
@@ -3062,7 +3062,6 @@ impl Ui {
             "expand_tools" if self.expand_tools != settings::on(&raw, s.key) => self.toggle_expand_tools(),
             "expand_thinking" | "expand_tools" => {}
             "theme" => self.theme = val.as_str().unwrap_or_default().into(),
-            "swarm" => crate::swarm::enable(settings::on(&raw, s.key)),
             "discord" => self.share_on_discord(settings::on(&raw, s.key)),
             _ => {
                 if let Some(c) = &mut self.cfg {
@@ -3475,6 +3474,11 @@ impl Ui {
     }
 
     fn start(&mut self, t: String) {
+        crate::swarm::next_prompt(&t, crate::team::running() + crate::agent::bg_subagents_count() > 0);
+        self.start_turn(t);
+    }
+
+    fn start_turn(&mut self, t: String) {
         self.fire("turn_start", "", &t);
         self.turn_chars = 0;
         self.interrupted = false;
@@ -3630,22 +3634,25 @@ impl Ui {
             "goal" => self.goal_cmd(arg),
             "swarm" => match arg {
                 "" => {
-                    for l in crate::swarm::status().lines() {
+                    self.note(crate::swarm::status());
+                    for l in crate::team::list().lines() {
                         self.note(l.to_string());
                     }
-                    self.note(format!("swarms are {} · /swarm TEXT starts one, /swarm 20 TEXT with at most 20 agents, /swarm on|off|stop", if crate::swarm::enabled() { "on" } else { "off" }));
+                    self.note("/swarm TEXT starts one, /swarm 20 TEXT with at most 20 agents, /swarm stop ends it");
                 }
-                "on" | "off" => {
-                    crate::swarm::enable(arg == "on");
-                    self.note(if arg == "on" { "swarms on: the model may start one when a job is big enough" } else { "swarms off" });
+                "on" | "off" => self.note("nothing to switch: the model always has its agent and task tools; /swarm TEXT starts a swarm"),
+                "stop" => {
+                    let n = crate::team::stop_all() + crate::agent::stop_bg_subagents();
+                    self.note(if n == 0 { "no agents are at work".to_string() } else { format!("stopped {n} agent{}", if n == 1 { "" } else { "s" }) });
                 }
-                "stop" => self.note(crate::swarm::stop_by_user()),
                 _ if self.running => self.note("busy; press esc to interrupt first"),
                 text => match crate::swarm::begin(text) {
                     Ok((prompt, agents)) => {
-                        crate::swarm::enable(true);
                         agents.into_iter().for_each(|n| self.note(n));
-                        self.start(prompt);
+                        if !self.auto.load(Relaxed) {
+                            self.note("auto-accept is off: the agents can only read, not change anything · shift+tab turns it on");
+                        }
+                        self.start_turn(prompt);
                     }
                     Err(e) => self.note(e),
                 },
@@ -4190,9 +4197,6 @@ impl Ui {
         if jobs > 0 {
             parts.push(format!("{jobs} job{}", if jobs == 1 { "" } else { "s" }));
         }
-        if let Some((done, all, at_work)) = crate::swarm::progress() {
-            parts.push(format!("swarm {done}/{all}, {at_work} at work"));
-        }
         let bg_tasks = crate::agent::bg_subagents_count();
         if bg_tasks > 0 {
             parts.push(format!("{bg_tasks} bg task{}", if bg_tasks == 1 { "" } else { "s" }));
@@ -4230,7 +4234,7 @@ impl Ui {
         let marked = |mark: &str, col: &str, words: &str| trunc_styled(&format!("  {mark}{RST} {col}{}{RST}", trunc(words, w.saturating_sub(5))), w);
         // 1. Double-Ctrl+C quit warning takes highest priority.
         if self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_WINDOW) {
-            let bg_count = crate::team::running() + crate::agent::bg_subagents_count() + crate::swarm::running() + tools::jobs_running_count();
+            let bg_count = crate::team::running() + crate::agent::bg_subagents_count() + tools::jobs_running_count();
             let msg = if bg_count > 0 {
                 format!("press Ctrl+C again to exit ({bg_count} background task{} running)", if bg_count == 1 { "" } else { "s" })
             } else {
@@ -4478,7 +4482,7 @@ impl Ui {
             }
             if max_h >= choices.len() + 3 {
                 let mut room = max_h - choices.len() - 3;
-                let agents = crate::team::running() + crate::agent::bg_subagents_count() + crate::swarm::running();
+                let agents = crate::team::running() + crate::agent::bg_subagents_count();
                 let agents = match agents {
                     0 => None,
                     1 => Some("1 agent at work stops either way".to_string()),

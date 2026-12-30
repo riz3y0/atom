@@ -49,7 +49,7 @@ impl Tier {
     pub fn offers(self, name: &str) -> bool {
         match self {
             Tier::Tiny => matches!(name, "read" | "write" | "edit" | "grep" | "glob" | "bash" | "job"),
-            Tier::Small => !matches!(name, "agent" | "task" | "swarm" | "peer" | "batch" | "make_tool" | "settings" | "present"),
+            Tier::Small => !matches!(name, "agent" | "task" | "peer" | "batch" | "make_tool" | "settings" | "present"),
             Tier::Full => true,
         }
     }

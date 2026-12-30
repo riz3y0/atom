@@ -146,7 +146,7 @@ A hook is a line of text to show, an object, or a list of both:
 
 Commands get `$ATOM_EVENT`, `$ATOM_MOD`, `$ATOM_TOOL`, `$ATOM_PATH`, `$ATOM_COMMAND`, `$ATOM_OK` and `$ATOM_MESSAGE` (your prompt, the reply, the question or the error, up to 4,000 characters). The whole event is on standard input as JSON, with the tool's `input` and `output`.
 
-Tool hooks also run in print mode, in the app and for subagents, and the tool waits for them. Tools that start agents or change the session itself (`task`, `agent`, `swarm`, `settings`, `present`) don't have them. The other events belong to the terminal interface and run in the background. A blocking hook is a guard rail, not a sandbox: a script can do the same thing another way.
+Tool hooks also run in print mode, in the app and for subagents, and the tool waits for them. Tools that start agents or change the session itself (`task`, `agent`, `settings`, `present`) don't have them. The other events belong to the terminal interface and run in the background. A blocking hook is a guard rail, not a sandbox: a script can do the same thing another way.
 
 ### Keys
 

@@ -377,7 +377,6 @@ fn main() {
     }
     mods::start(&mut cfg, opts.no_mods);
     lsp::set_enabled(cfg.lsp_enabled());
-    swarm::enable(cfg.raw["swarm"].as_bool().unwrap_or(false));
     // Python-only code mode is opt-in: `--code-mode`, or `"code_mode": true` in
     // config.json. By default the model has both: every tool directly (several
     // per response, run in parallel) and the same tools as `atom.*` in python

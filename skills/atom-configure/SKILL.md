@@ -39,7 +39,7 @@ Flags and environment variables win over the file, the file over what mods bring
 ## Settings
 
 - Model: `model`, `subagent_model`, `effort` (low, medium, high, xhigh, max), `adaptive_effort`, `fast`, `show_thinking`, `max_tokens`, `model_tier` (tiny, small, full).
-- Behaviour: `auto_accept`, `sandbox`, `lsp`, `swarm`, `code_mode`, `mods`, `reminder_every`.
+- Behaviour: `auto_accept`, `sandbox`, `lsp`, `code_mode`, `mods`, `reminder_every`.
 - Context: `context_mode` (auto, slim, cache), `compact_at`, `compact_cap`, `working_set`, `context_window`, `output_cap`, `read_lines`, `keepalive_min`, `cache_ttl`, `cache_retention`.
 - Protocol: `wire`, `threads`, `fallbacks`, `eager_tools`.
 - Looks: `theme`, `reduced_motion`, `expand_thinking`, `expand_tools`.

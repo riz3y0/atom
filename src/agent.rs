@@ -615,9 +615,19 @@ pub fn cancel_bg_subagents() {
     crate::swarm::clear();
 }
 
+/// The user stops the background subagents: their reports don't wake the model.
+pub fn stop_bg_subagents() -> usize {
+    let mut g = AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let running = g.iter_mut().filter(|a| a.report.is_none() && !a.reported);
+    running.map(|a| {
+        a.cancel.store(true, Relaxed);
+        a.reported = true;
+    }).count()
+}
+
 /// Notes for background work that finished since the model last heard.
 fn finished_work() -> Vec<Value> {
-    let mut v: Vec<Value> = tools::finished_jobs().into_iter().chain(crate::team::take_main()).chain(crate::swarm::take_news()).map(text).collect();
+    let mut v: Vec<Value> = tools::finished_jobs().into_iter().chain(crate::team::take_main()).map(text).collect();
     for a in AGENTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
         if let (Some((ok, r)), false) = (&a.report, a.reported) {
             a.reported = true;
@@ -630,14 +640,13 @@ fn finished_work() -> Vec<Value> {
 
 /// Background work is still going (the UI keeps checking for news).
 pub fn background_running() -> bool {
-    tools::jobs_running() || crate::team::running() > 0 || bg_subagents_count() > 0 || crate::swarm::progress().is_some()
+    tools::jobs_running() || crate::team::running() > 0 || bg_subagents_count() > 0
 }
 
 /// Finished background work the model hasn't heard about.
 pub fn news() -> bool {
     tools::unreported_jobs()
         || crate::team::main_news()
-        || crate::swarm::news()
         || AGENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|a| a.report.is_some() && !a.reported)
 }
 
@@ -702,13 +711,15 @@ fn writes_call_as_text(text: &str) -> bool {
 
 /// What a call touches. Calls on different files run in parallel; a write
 /// waits for calls on its file, tree-wide searches, and running commands;
-/// commands serialize against each other and against writes.
+/// commands serialize against each other and against writes. Subagents wait for
+/// commands and writes too, but run beside each other.
 #[derive(Clone, PartialEq)]
 enum Use {
     Read(PathBuf),
     ReadAll,
     Write(PathBuf),
     Opaque,
+    Subagent,
     Free,
 }
 
@@ -732,7 +743,8 @@ fn use_of(cwd: &Path, c: &Value) -> Use {
         }
         "grep" | "glob" | "map" | "symbol" => Use::ReadAll,
         "write" | "edit" => Use::Write(file()),
-        "bash" | "elevate" | "python" | "task" | "peer" | "ask" | "memory" | "todo" => Use::Opaque,
+        "bash" | "elevate" | "python" | "peer" | "ask" | "memory" | "todo" => Use::Opaque,
+        "task" => Use::Subagent,
         n if n.starts_with("my_") || crate::mods::is_tool(n) => Use::Opaque,
         n if crate::mcp::is_mcp(n) => Use::Opaque,
         _ => Use::Free,
@@ -745,7 +757,8 @@ fn clash(a: &Use, b: &Use) -> bool {
         (Use::Read(p), Use::Read(q)) => p == q,
         (Use::Write(p), Use::Read(q) | Use::Write(q)) | (Use::Read(q), Use::Write(p)) => p == q,
         (Use::Write(_), Use::ReadAll) | (Use::ReadAll, Use::Write(_)) => true,
-        (Use::Write(_), Use::Opaque) | (Use::Opaque, Use::Write(_)) => true,
+        (Use::Write(_), Use::Opaque | Use::Subagent) | (Use::Opaque | Use::Subagent, Use::Write(_)) => true,
+        (Use::Subagent, Use::Opaque) | (Use::Opaque, Use::Subagent) => true,
         (Use::Opaque, Use::Opaque) => true,
         _ => false,
     }
@@ -810,7 +823,7 @@ impl Exec {
             (Use::ReadAll, _) => "waiting for the search to finish".into(),
             (_, "bash" | "elevate") => "waiting for the command to finish".into(),
             (_, "python") => "waiting for the script to finish".into(),
-            (_, "task" | "agent" | "swarm") => "waiting for the subagent to finish".into(),
+            (_, "task" | "agent") => "waiting for the subagent to finish".into(),
             (_, "ask") => "waiting for your answer".into(),
             (_, n) => format!("waiting for {n} to finish"),
         })
@@ -919,15 +932,6 @@ impl Exec {
             });
             return;
         }
-        if name == "swarm" {
-            let (home, models) = (self.home.clone(), self.models.clone());
-            let crew = self.sub.clone().map(|cfg| crate::team::Spawn { cfg, ctx: ctx.clone(), auto: auto.clone(), providers: self.providers.clone(), fork: None, parent, home, models });
-            thread::spawn(move || {
-                let (ok, out) = crate::swarm::act(&input, crew, !ctx.is_interactive(), &cancel);
-                let _ = tx.send(Job::Done(i, ok, out));
-            });
-            return;
-        }
         // A fork keeps the parent's model (to share its cache) unless told otherwise.
         let sub = self.sub.clone().filter(|_| name == "task").map(|mut cfg| {
             if let Some(f) = &fork {
@@ -952,7 +956,9 @@ impl Exec {
             let tail = move |s| {
                 let _ = t.send(Job::Tail(i, s));
             };
+            let refused = sub.as_ref().and_then(|_| crate::swarm::may_start().err());
             let (ok, out) = match sub {
+                Some(_) if refused.is_some() => (false, refused.unwrap_or_default()),
                 Some(cfg) if input["background"] != true => {
                     subagent(cfg, input["prompt"].as_str().unwrap_or(""), ctx, cancel, auto, fork.as_deref(), parent, &tail)
                 }
@@ -1006,7 +1012,7 @@ impl Exec {
             self.deferred.push(u);
             return;
         }
-        let non_early_tool = matches!(name, "settings" | "ask" | "todo" | "make_tool" | "files" | "task" | "agent" | "swarm" | "job" | "memory");
+        let non_early_tool = matches!(name, "settings" | "ask" | "todo" | "make_tool" | "files" | "task" | "agent" | "job" | "memory");
         let read_only = !non_early_tool && !tools::must_ask(name, &b["input"], &self.ctx);
         let blocked_by_deferred = self.deferred_barrier || self.deferred.iter().any(|d| clash(&u, d));
         let clear = !self.busy(&u) && !blocked_by_deferred && self.pending < MAX_PARALLEL;
@@ -2620,8 +2626,7 @@ impl Agent {
             .wrapping_add(mods.generation.wrapping_mul(1_000_000_007))
             .wrapping_add(tools::custom_generation(&self.tctx.cwd))
             .wrapping_add(crate::cluster::reachable().len() as u64 * 7919)
-            .wrapping_add(self.tier() as u64 * 104_729)
-            .wrapping_add(u64::from(crate::swarm::enabled()) * 15_485_863);
+            .wrapping_add(self.tier() as u64 * 104_729);
         if self.mcp == Some(generation) {
             return;
         }
@@ -2631,9 +2636,6 @@ impl Agent {
         let mut t = tools::defs(eager, !self.sub);
         let arr = t.as_array_mut().unwrap();
         if self.interactive && !self.sub { arr.push(present::definition(eager)); }
-        if !self.sub && crate::swarm::enabled() {
-            arr.push(crate::swarm::def());
-        }
         if self.sub {
             // A `task` subagent has no team to talk to.
             arr.retain(|t| t["name"] != "agent" || self.who != "subagent");
@@ -7223,8 +7225,11 @@ fn subagent(
     parent: Option<Config>,
     tail: &dyn Fn(String),
 ) -> (bool, String) {
+    let Some(_place) = crate::swarm::place(&cancel) else {
+        return (false, "stopped before it started".into());
+    };
     let spill = ctx.spill.clone();
-    let r = run_sub(cfg, prompt, ctx, cancel, auto, fork, parent, "", &|e, steps| {
+    let r = run_sub(cfg, prompt, ctx, cancel, auto, fork, parent, &|e, steps| {
         if let Ev::Tool { name, input, .. } = e {
             tail(format!("{steps} steps · {name}({})", tools::summary(name, input)));
         }
@@ -7259,20 +7264,19 @@ pub(crate) fn capped_report(report: String, spill: &Path) -> String {
 }
 
 /// How a subagent ended.
-pub(crate) struct SubRun {
-    pub ok: bool,
+struct SubRun {
+    ok: bool,
     /// Its last message, or the error with what there was of one.
-    pub report: String,
-    pub steps: usize,
-    pub stats: Stats,
+    report: String,
+    steps: usize,
+    stats: Stats,
     /// The model it fell back to.
     note: Option<String>,
 }
 
-/// The work behind `task` and a swarm's workers. `role` joins the system prompt of one that
-/// starts fresh; `watch` sees every event with the number of tool calls so far.
+/// The work behind `task`. `watch` sees every event with the number of tool calls so far.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sub(
+fn run_sub(
     cfg: Config,
     prompt: &str,
     ctx: Ctx,
@@ -7280,7 +7284,6 @@ pub(crate) fn run_sub(
     auto: Arc<AtomicBool>,
     fork: Option<&Snapshot>,
     parent: Option<Config>,
-    role: &str,
     watch: &dyn Fn(&Ev, usize),
 ) -> SubRun {
     // turn() appends the prompt to the forked history's last user message.
@@ -7290,9 +7293,6 @@ pub(crate) fn run_sub(
         a.slim_fork(f);
     }
     a.fallback = fallback_for(&a.api.cfg, parent);
-    if !role.is_empty() {
-        a.system += &format!("\n\n{role}");
-    }
     let (mut last, mut err, mut steps) = (String::new(), None, 0);
     a.turn(prompt, &mut |e| {
         steps += usize::from(matches!(e, Ev::Tool { .. }));
@@ -7451,12 +7451,6 @@ pub fn print_mode(cfg: Config, mut prompt: String, resume: bool, json_out: bool)
 /// with. A pipe or file gets it unchanged.
 fn for_terminal(s: &str, tty: bool) -> String {
     s.chars().filter(|c| !tty || !c.is_control() || matches!(c, '\n' | '\t')).collect()
-}
-
-/// A config that reaches nothing.
-#[cfg(test)]
-pub(crate) fn test_config() -> Config {
-    tests::mock(|_, _| unreachable!()).0
 }
 
 #[cfg(test)]
@@ -8215,6 +8209,51 @@ mod tests {
         assert!(b[0]["tools"].as_array().unwrap().iter().any(|d| d["function"]["name"]=="present"));
         let result=b[1]["messages"].as_array().unwrap().iter().rfind(|m| m["role"]=="tool").unwrap().to_string();
         assert!(result.contains("View opened") && !result.contains("private preview content"));
+    }
+
+    #[test]
+    fn a_swarm_starts_no_agent_before_the_user_chose() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (cfg, bodies) = mock(|n, _| match n {
+            1 => (200, task_call("{\"prompt\":\"look around\"}")),
+            _ => (200, sse(json!({"content": "done"}), "stop")),
+        });
+        crate::swarm::begin("look at every module").unwrap();
+        let (ok, out) = crate::team::act("main", &json!({"action": "spawn", "name": "early", "prompt": "x"}), Some(spawner(&cfg, vec![])));
+        let mut a = parent(cfg, "swarm-early");
+        a.run(&mut |_| {});
+        crate::swarm::clear();
+        assert!(!ok && out.contains("hasn't chosen"), "{out}");
+        let b = bodies.lock().unwrap();
+        assert_eq!(b.len(), 2, "no request of a subagent");
+        assert!(b[1]["messages"].to_string().contains("hasn't chosen"));
+    }
+
+    #[test]
+    fn tasks_of_one_reply_run_side_by_side() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Each subagent's reply waits until the other one has asked, too.
+        let both = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let met = Arc::new(AtomicBool::new(false));
+        let (seen, m) = (both.clone(), met.clone());
+        let (cfg, _bodies) = mock(move |_, b| {
+            let msgs = b["messages"].to_string();
+            if msgs.contains("PIECE") && !msgs.contains("tool_calls") {
+                let mut n = seen.0.lock().unwrap();
+                *n += 1;
+                seen.1.notify_all();
+                let (n, _) = seen.1.wait_timeout_while(n, Duration::from_secs(20), |n| *n < 2).unwrap();
+                m.store(*n == 2, Relaxed);
+                return (200, sse(json!({"content": "piece done"}), "stop"));
+            }
+            if msgs.contains("piece done") {
+                return (200, sse(json!({"content": "done"}), "stop"));
+            }
+            let call = |i: usize| json!({"index": i, "id": format!("t{i}"), "type": "function", "function": {"name": "task", "arguments": format!("{{\"prompt\":\"PIECE {i}\"}}")}});
+            (200, sse(json!({"tool_calls": [call(0), call(1)]}), "tool_calls"))
+        });
+        parent(cfg, "side-by-side").run(&mut |_| {});
+        assert!(met.load(Relaxed));
     }
 
     #[test]
