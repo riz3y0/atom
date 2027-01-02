@@ -35,9 +35,10 @@ usage: atom [options]        interactive session
        atom models           list models across all configured and discovered providers
        atom mcp              connect the configured MCP servers and list their tools
        atom selftest         visibly benchmark fake model tool calls (1–100,000 TPS)
-       atom serve [--addr IP[:PORT]]  let a paired machine or the Atom apps use this one (Tailscale address by default)
+       atom serve [--addr IP[:PORT]] [--read-only]  let a paired machine or the Atom apps use this one (Tailscale address by default)
        atom serve --local [--port N]  serve the desktop app on this computer (loopback only)
        atom pair ADDRESS CODE  pair with a machine running atom serve
+       atom unpair NAME      forget a paired machine or device: it can't connect here any more
        atom background NAME     start a detached Atom session
        atom attach NAME         reconnect to a running session
        atom background list     list detached and attached sessions
@@ -69,9 +70,10 @@ enum Action {
     Models,
     Mcp,
     Selftest,
-    Serve(Option<String>),
+    Serve(Option<String>, bool),
     ServeLocal(u16),
     Pair(String, String),
+    Unpair(String),
     Skills(Vec<String>),
     Update,
     Mods(Vec<String>),
@@ -161,12 +163,13 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                     return Ok(Action::Update);
                 }
                 "serve" => {
-                    let (mut addr, mut local, mut port) = (None, false, 0u16);
+                    let (mut addr, mut local, mut read_only, mut port) = (None, false, false, 0u16);
                     while let Some(a) = args.next() {
                         let (k, inline) = split_flag(&a);
                         match k {
                             "--addr" => addr = Some(take_val("--addr", inline, &mut args, false)?),
                             "--local" => local = true,
+                            "--read-only" => read_only = true,
                             "--port" => port = take_val("--port", inline, &mut args, false)?.parse().map_err(|_| "bad --port".to_string())?,
                             "-h" | "--help" => return Ok(Action::Help),
                             _ => return Err(format!("unknown argument: {a}")),
@@ -176,9 +179,19 @@ fn parse_args(iter: impl IntoIterator<Item = String>) -> Result<Action, String> 
                         if addr.is_some() {
                             return Err("--local listens on 127.0.0.1 only; drop --addr".into());
                         }
+                        if read_only {
+                            return Err("--read-only is for paired machines; the desktop app needs full access".into());
+                        }
                         return Ok(Action::ServeLocal(port));
                     }
-                    return Ok(Action::Serve(addr));
+                    return Ok(Action::Serve(addr, read_only));
+                }
+                "unpair" => {
+                    let name = args.next().ok_or_else(|| "usage: atom unpair <name>".to_string())?;
+                    if let Some(extra) = args.next() {
+                        return Err(format!("unknown argument for unpair: {extra}"));
+                    }
+                    return Ok(Action::Unpair(name));
                 }
                 "pair" => {
                     let addr = args.next().ok_or_else(|| "usage: atom pair <address> <code>".to_string())?;
@@ -324,9 +337,10 @@ fn main() {
         Action::Models => return check(list_models()),
         Action::Mcp => return list_mcp(),
         Action::Selftest => return check(agent::selftest()),
-        Action::Serve(addr) => return check(cluster::serve(addr)),
+        Action::Serve(addr, read_only) => return check(cluster::serve(addr, read_only)),
         Action::ServeLocal(port) => return check(cluster::serve_local(port)),
         Action::Pair(addr, code) => return check(cluster::pair(&addr, &code)),
+        Action::Unpair(name) => return check(cluster::unpair(&name)),
         Action::Mods(a) => return check(mods::cli(&a)),
         Action::Skills(a) => return check(skills::cli(&a)),
         Action::Update => return check(update::run()),
@@ -545,7 +559,11 @@ mod tests {
         assert!(!o.pick && o.resume_id.as_deref() == Some("abc"));
 
         // `serve --addr` strict parsing
-        assert_eq!(parse(&["serve", "--addr=127.0.0.1:7477"]).unwrap(), Action::Serve(Some("127.0.0.1:7477".into())));
+        assert_eq!(parse(&["serve", "--addr=127.0.0.1:7477"]).unwrap(), Action::Serve(Some("127.0.0.1:7477".into()), false));
+        assert_eq!(parse(&["serve", "--read-only"]).unwrap(), Action::Serve(None, true));
+        assert!(parse(&["serve", "--local", "--read-only"]).is_err());
+        assert_eq!(parse(&["unpair", "phone"]).unwrap(), Action::Unpair("phone".into()));
+        assert!(parse(&["unpair"]).is_err());
         assert!(parse(&["serve", "--addr"]).is_err());
         assert!(parse(&["serve", "--addr="]).is_err());
 

@@ -10,8 +10,8 @@
 //! that is signed with the shared secret (HMAC-SHA256), valid for 60 seconds
 //! and never accepted twice, and its body and answer are encrypted
 //! (ChaCha20-Poly1305, a fresh key for each). A paired machine has full access
-//! to the serving one (commands, files, its model): pair only machines you
-//! control. The network still sees who talks, when, how much and which path.
+//! to the serving one (commands, files, its model) unless it runs `atom serve
+//! --read-only`: pair only machines you control. The network still sees who talks, when, how much and which path.
 
 use crate::Res;
 use crate::agent::{Agent, Ev};
@@ -170,6 +170,8 @@ struct Server {
     ctxs: Mutex<HashMap<String, Ctx>>,
     cfg: Option<Config>,
     cwd: std::path::PathBuf,
+    /// Paired machines may only read the files in `cwd`.
+    read_only: bool,
 }
 
 /// The Tailscale address, when Tailscale is up.
@@ -196,6 +198,7 @@ pub fn serve_local(port: u16) -> Res<()> {
         ctxs: Mutex::default(),
         cfg: config::load(),
         cwd: std::env::current_dir().map_err(|e| e.to_string())?,
+        read_only: false,
     });
     println!("{}", json!({"url": format!("http://{addr}"), "peer": "local-app", "secret": hex(&secret), "name": host_name(), "version": env!("CARGO_PKG_VERSION")}));
     let _ = std::io::stdout().flush();
@@ -209,7 +212,7 @@ pub fn serve_local(port: u16) -> Res<()> {
     Ok(())
 }
 
-pub fn serve(addr: Option<String>) -> Res<()> {
+pub fn serve(addr: Option<String>, read_only: bool) -> Res<()> {
     let addr = match addr {
         Some(a) if a.contains(':') => a,
         Some(a) => format!("{a}:{PORT}"),
@@ -224,13 +227,22 @@ pub fn serve(addr: Option<String>) -> Res<()> {
         ctxs: Mutex::default(),
         cfg: config::load(),
         cwd: std::env::current_dir().map_err(|e| e.to_string())?,
+        read_only,
     });
     let code = new_code()?;
     *srv.code.lock().unwrap() = Some((code.clone(), Instant::now(), 0));
     println!("atom serving {} on {addr} ({})", host_name(), std::env::consts::OS);
     println!("pair another machine within 5 minutes:  atom pair {addr} {code}");
-    println!("or, in the Atom app: Add computer → address {addr}, code {code}");
-    println!("paired machines get full access here (commands, files, the model). ctrl+c stops.");
+    if read_only {
+        println!("paired machines can only read files in {}. ctrl+c stops.", srv.cwd.display());
+    } else {
+        println!("or, in the Atom app: Add computer → address {addr}, code {code}");
+        println!("paired machines get full access here (commands, files, the model). ctrl+c stops.");
+    }
+    let allowed: Vec<String> = peers().into_iter().filter(|(_, p)| accepted(p).is_some()).map(|(n, _)| n).collect();
+    if !allowed.is_empty() {
+        println!("already paired: {} (atom unpair NAME removes one)", allowed.join(", "));
+    }
     accept(listener, srv);
     Ok(())
 }
@@ -416,6 +428,9 @@ fn handle(srv: &Server, s: TcpStream) -> Res<()> {
         send(w, code, "application/octet-stream", &body)
     };
     let i: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if srv.read_only && (path == "/ask" || path.starts_with("/app/")) {
+        return reply(&mut w, 400, &json!({"error": "this computer only shares its files (atom serve --read-only)"}));
+    }
     if path.starts_with("/app/") {
         let _ = peer;
         return match crate::app::route(&path, &i, &srv.cwd) {
@@ -437,7 +452,11 @@ fn handle(srv: &Server, s: TcpStream) -> Res<()> {
                     })
                     .clone()
             };
-            let (ok, out) = tools::run(i["tool"].as_str().unwrap_or(""), &i["input"], &ctx, &AtomicBool::new(false), &|_| {});
+            let tool = i["tool"].as_str().unwrap_or("");
+            if srv.read_only && !tools::stays_in_folder(tool, &i["input"], &ctx) {
+                return reply(&mut w, 200, &json!({"ok": false, "out": "not allowed: this computer only shares reading the files in its folder (atom serve --read-only)"}));
+            }
+            let (ok, out) = tools::run(tool, &i["input"], &ctx, &AtomicBool::new(false), &|_| {});
             json!({"ok": ok, "out": out})
         }
         "/ask" => match ask_here(srv, &peer, i["text"].as_str().unwrap_or("")) {
@@ -646,6 +665,18 @@ pub fn pair(addr: &str, code: &str) -> Res<()> {
     Ok(())
 }
 
+/// `atom unpair <name>`: works at once, also for an `atom serve` that is running.
+pub fn unpair(name: &str) -> Res<()> {
+    let mut v = config::read_config(&config_path())?;
+    if v["peers"].as_object_mut().and_then(|p| p.remove(name)).is_none() {
+        let names: Vec<String> = peers().into_iter().map(|(n, _)| n).collect();
+        return Err(format!("no paired machine {name}; paired: {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
+    }
+    config::save_config(&config_path(), &v)?;
+    println!("removed {name}: it can't use this machine any more, nor this machine it");
+    Ok(())
+}
+
 // ---- the client side: the model's `peer` tool ----
 
 pub fn def() -> Value {
@@ -797,6 +828,7 @@ mod tests {
             ctxs: Mutex::default(),
             cfg: None,
             cwd: dir.clone(),
+            read_only: false,
         });
         thread::spawn(move || accept(listener, srv));
 
@@ -869,6 +901,41 @@ mod tests {
         let sig = hex(&mac(&secret, &[me.as_bytes(), b"/run", time.as_bytes(), b"n", b"{}"]));
         let r = crate::api::shared_http().post(&format!("{url}/run")).set("x-atom-peer", &me).set("x-atom-time", &time).set("x-atom-nonce", "n").set("x-atom-sig", &sig).send_string(r#"{"tool":"bash","input":{"command":"echo hi"}}"#);
         assert!(matches!(r, Err(crate::http::Error::Status(401, _))));
+
+        // Read-only: the same peer may look at this folder and do nothing else.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ro = format!("http://{}", listener.local_addr().unwrap());
+        let srv = Arc::new(Server {
+            started: now,
+            code: Mutex::new(None),
+            seen: Mutex::default(),
+            agents: Mutex::default(),
+            ctxs: Mutex::default(),
+            cfg: None,
+            cwd: dir.clone(),
+            read_only: true,
+        });
+        thread::spawn(move || accept(listener, srv));
+        let run = |tool: &str, input: Value| post_with_nonce(&ro, "/run", &me, &secret, &json!({"tool": tool, "input": input}).to_string(), now, &format!("{tool} {input}")).unwrap();
+        assert!(run("read", json!({"path": "hello.txt"}))["out"].as_str().unwrap().contains("from afar"));
+        for (tool, input) in [
+            ("read", json!({"path": "../x"})),
+            ("read", json!({"path": config::scratch_root()})),
+            ("read", json!({"path": ".env"})),
+            ("bash", json!({"command": "echo hi"})),
+            ("write", json!({"path": "a", "content": "b"})),
+            ("python", json!({"code": "1"})),
+        ] {
+            assert!(run(tool, input)["out"].as_str().unwrap().contains("not allowed"), "{tool}");
+        }
+        for path in ["/ask", "/app/info"] {
+            assert!(post(&ro, path, &me, &secret, r#"{"text":"hi"}"#, now).unwrap_err().1.contains("only shares its files"));
+        }
+
+        // Unpaired: refused at once, by a server that is already running too.
+        assert!(unpair("nobody").unwrap_err().contains(&me));
+        unpair(&me).unwrap();
+        assert_eq!(post(&url, "/info", &me, &secret, "{}", now + 6).unwrap_err().1, "unknown peer; pair first");
         *DIR.lock().unwrap() = None;
         let _ = fs::remove_dir_all(&dir);
     }

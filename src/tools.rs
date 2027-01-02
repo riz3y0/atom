@@ -860,24 +860,34 @@ pub fn must_ask(name: &str, i: &Value, ctx: &Ctx) -> bool {
     needs_ok(name, i) || private_read(name, i, ctx).is_some()
 }
 
+/// Whether this call only looks at files in the working folder itself, for
+/// `atom serve --read-only`.
+pub fn stays_in_folder(name: &str, i: &Value, ctx: &Ctx) -> bool {
+    matches!(name, "read" | "grep" | "glob" | "map") && private_read_in(name, i, ctx, &[normalize_path(&ctx.cwd, ".")]).is_none()
+}
+
 /// Why a call to a reading tool isn't free. Text in a repository can steer the
 /// model, so what it reads unasked stays inside the project.
 fn private_read(name: &str, i: &Value, ctx: &Ctx) -> Option<String> {
+    private_read_in(name, i, ctx, &free_roots(ctx))
+}
+
+fn private_read_in(name: &str, i: &Value, ctx: &Ctx, roots: &[PathBuf]) -> Option<String> {
     if !matches!(name, "read" | "grep" | "glob" | "map" | "symbol") {
         return None;
     }
     let paths = i["paths"].as_array().into_iter().flatten().chain([&i["path"], &i["paths"]]);
-    paths.filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).find_map(|p| private_path(ctx, p))
+    paths.filter_map(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).find_map(|p| private_path(ctx, p, roots))
 }
 
-fn private_path(ctx: &Ctx, raw: &str) -> Option<String> {
+fn private_path(ctx: &Ctx, raw: &str, roots: &[PathBuf]) -> Option<String> {
     let p = path(ctx, raw);
     let outside = |p: &Path| Some(format!("reads outside the project: {}", p.display()));
     let secret = |p: &Path| (credential_path(p) || holds_atom_keys(p)).then(|| format!("reads a file that usually holds credentials: {}", p.display()));
     if let Some(why) = secret(&p) {
         return Some(why);
     }
-    let mut roots = free_roots(ctx);
+    let mut roots = roots.to_vec();
     let real_roots: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
     roots.extend(real_roots.iter().cloned());
     // Compared as text first: on Windows, only looking at \\host\share sends the user's login there.

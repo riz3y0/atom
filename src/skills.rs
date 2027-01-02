@@ -68,7 +68,8 @@ fn project_roots(cwd: &Path) -> Vec<PathBuf> {
 /// {project folder: fingerprint of the skills accepted there}
 fn trust_file() -> PathBuf {
     if cfg!(test) {
-        return std::env::temp_dir().join(format!("atom-trusted-skills-{}.json", std::process::id()));
+        // One per test: they run at the same time, and would overwrite each other's entries.
+        return std::env::temp_dir().join(format!("atom-trusted-skills-{}-{:?}.json", std::process::id(), std::thread::current().id()));
     }
     config::data_dir().join("trusted-skills.json")
 }
@@ -585,6 +586,7 @@ mod tests {
         assert!(out.contains("Do X.") && out.contains("refs/more.md") && !out.contains("description:"), "{out}");
         assert!(load(&json!({"name": "nope"}), &cwd).unwrap_err().contains("tidy"));
         let _ = fs::remove_dir_all(&cwd);
+        let _ = fs::remove_file(trust_file());
     }
 
     #[test]
@@ -612,5 +614,6 @@ mod tests {
         assert!(load(&json!({"name": "atom-code"}), &cwd).unwrap().contains("Tabs only."));
         assert_eq!(prompt_section(&cwd, false).matches("\n- atom-code:").count(), 1);
         let _ = fs::remove_dir_all(&cwd);
+        let _ = fs::remove_file(trust_file());
     }
 }

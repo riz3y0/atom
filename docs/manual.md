@@ -68,7 +68,7 @@ Commands: `/status`, `/tools`, `/model`, `/effort`, `/fast`, `/compact`, `/prune
 - `/lsp` inspects active/detected language servers and current diagnostic counts.
 - `/memory` lists persistent project lessons learned for the current repository.
 
-From the shell: `atom -c` continues the last session here, `atom -r [ID]` picks or resumes a session, `-m provider:model` and `--effort LEVEL` override model and reasoning effort, `--wire auto|responses|completions` selects the OpenAI wire protocol, `--sandbox` isolates shell commands and `python` inside an OS sandbox (`bwrap` on Linux / `sandbox-exec` on macOS), `--no-lsp` disables the built-in LSP client, `--slim` starts in aggressive context-diet mode, `atom -p "prompt"` runs once and prints (reads piped stdin; add `--json` for structured output), `atom models` lists models across all configured and discovered providers, `atom mcp` lists MCP tools, and `atom serve` / `atom pair` connect machines (below).
+From the shell: `atom -c` continues the last session here, `atom -r [ID]` picks or resumes a session, `-m provider:model` and `--effort LEVEL` override model and reasoning effort, `--wire auto|responses|completions` selects the OpenAI wire protocol, `--sandbox` isolates shell commands and `python` inside an OS sandbox (`bwrap` on Linux / `sandbox-exec` on macOS), `--no-lsp` disables the built-in LSP client, `--slim` starts in aggressive context-diet mode, `atom -p "prompt"` runs once and prints (reads piped stdin; add `--json` for structured output), `atom models` lists models across all configured and discovered providers, `atom mcp` lists MCP tools, and `atom serve` / `atom pair` / `atom unpair` connect machines (below).
 
 ## Workspace and previews
 
@@ -244,7 +244,9 @@ The model then has a `peer` tool: `run` runs any of its tools there (`bash`, `re
 
 The [Atom app](app.md) pairs the same way and uses the same port: on a phone, run `atom serve` and enter the address and code in the app. `atom serve --local` is what the desktop app starts for this computer: it listens on 127.0.0.1 only, with a key it hands to the app.
 
-A paired machine has full access to the serving one: commands, files and its model. Pair only machines you control. Pairing is an X25519 key exchange authenticated by the code (valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request is signed with the shared secret, expires after 60 seconds and is never accepted twice. Requests and answers are encrypted, so others on the network see only that two machines talk, when, how much and which kind of request. Both sides need atom 0.3.12 or newer. `atom serve` never listens on every interface by itself.
+A paired machine has full access to the serving one: commands, files and its model. Pair only machines you control. `atom serve --read-only` limits every paired machine to `read`, `grep`, `glob` and `map` in the folder it was started in (the app needs full access). `atom serve` lists the machines already paired, and `atom unpair NAME` removes one at once.
+
+Pairing is an X25519 key exchange authenticated by the code (valid for 5 minutes and 5 tries), so neither the code nor the secret crosses the network. Every request is signed with the shared secret, expires after 60 seconds and is never accepted twice. Requests and answers are encrypted, so others on the network see only that two machines talk, when, how much and which kind of request. Both sides need atom 0.3.12 or newer. `atom serve` never listens on every interface by itself.
 
 ## Sessions
 
